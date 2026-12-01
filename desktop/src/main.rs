@@ -303,6 +303,35 @@ mod backend {
     }
 }
 
+/// Writes a new key file and creates an empty vault, like `vault genkey`
+/// and `vault init`. An empty decoy leaves the second slot random.
+fn create_vault(dir: &Path, key: &Path, pass: Zeroizing<String>, decoy: Zeroizing<String>) -> Result<String, String> {
+    if pass.is_empty() {
+        return Err("Choose a passphrase.".into());
+    }
+    if *pass == *decoy {
+        return Err("The decoy passphrase must differ from the passphrase.".into());
+    }
+    if key.exists() {
+        return Err(format!("{} already exists; choose another key file.", key.display()));
+    }
+    if dir.join(vault::store::MARKER_NAME).exists() {
+        return Err(format!("{} is already a vault.", dir.display()));
+    }
+    if let Some(parent) = key.parent() {
+        vault::platform::fs::create_private_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    vault::keyfile::write(key, pass.as_bytes(), decoy.as_bytes()).map_err(|e| e.to_string())?;
+    drop((pass, decoy));
+    let pool = Arc::new(vault::pipeline::Pool::new(vault::pipeline::Pool::default_workers()));
+    vault::store::Store::init(dir, 0, pool).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "Created a vault at {} with its key at {}. Keep the key file off the storage that holds the vault.",
+        dir.display(),
+        key.display()
+    ))
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Mounts,
@@ -310,6 +339,19 @@ enum Page {
     Diagnostics,
     Activity,
     Settings,
+}
+
+#[cfg(target_os = "linux")]
+type TrayHandle = Arc<shell::tray::Tray>;
+#[cfg(not(target_os = "linux"))]
+type TrayHandle = ();
+
+/// Emergency-locks every mount; the number that could not be locked.
+fn lock_all_now() -> usize {
+    backend::mounts()
+        .iter()
+        .filter(|r| backend::control(&r.mountpoint, "emergency").is_err())
+        .count()
 }
 
 struct App {
@@ -335,7 +377,11 @@ struct App {
     activity: Vec<String>,
     notify_on: Arc<AtomicBool>,
     discreet: Arc<AtomicBool>,
-    tray: Result<String, String>,
+    tray: Result<TrayHandle, String>,
+    #[cfg(target_os = "linux")]
+    shortcut: shell::shortcut::State,
+    creating: bool,
+    new_pass: [Zeroizing<String>; 4],
     hardened: bool,
 }
 
@@ -365,6 +411,9 @@ impl App {
         let notify_on = Arc::new(AtomicBool::new(settings.notifications));
         let discreet = Arc::new(AtomicBool::new(settings.discreet));
         let mounts = Arc::new(Mutex::new(Vec::new()));
+        let tray = Self::start_tray(&ctx);
+        #[cfg(target_os = "linux")]
+        let tray_menu = tray.as_ref().ok().cloned();
         // Status comes from the helpers' sockets, off the UI thread; the
         // window repaints only when something changed.
         {
@@ -384,6 +433,25 @@ impl App {
                             }
                         }
                     }
+                    #[cfg(target_os = "linux")]
+                    if let Some(t) = &tray_menu {
+                        let discreet = discreet.load(Ordering::Relaxed);
+                        t.set_mounts(
+                            rows.iter()
+                                .enumerate()
+                                .map(|(n, r)| {
+                                    let label = if discreet {
+                                        format!("vault {}", n + 1)
+                                    } else {
+                                        r.mountpoint
+                                            .file_name()
+                                            .map_or_else(|| r.mountpoint.display().to_string(), |f| f.to_string_lossy().into_owned())
+                                    };
+                                    (r.mountpoint.clone(), label)
+                                })
+                                .collect(),
+                        );
+                    }
                     before = now;
                     let mut cur = shared.lock().unwrap_or_else(|e| e.into_inner());
                     if *cur != rows {
@@ -395,7 +463,19 @@ impl App {
                 }
             });
         }
-        let tray = Self::start_tray(&ctx);
+        #[cfg(target_os = "linux")]
+        let shortcut: shell::shortcut::State = Arc::new(Mutex::new(Err("waiting for the desktop".into())));
+        #[cfg(target_os = "linux")]
+        match zbus::blocking::Connection::session() {
+            Ok(c) => shell::shortcut::start(
+                c,
+                Arc::new(|| {
+                    std::thread::spawn(lock_all_now);
+                }),
+                Arc::clone(&shortcut),
+            ),
+            Err(e) => *shortcut.lock().unwrap_or_else(|e| e.into_inner()) = Err(format!("no session bus ({e})")),
+        }
         let p = profile(&settings.profile);
         let mut app = App {
             settings,
@@ -420,6 +500,10 @@ impl App {
             notify_on,
             discreet,
             tray,
+            #[cfg(target_os = "linux")]
+            shortcut,
+            creating: false,
+            new_pass: std::array::from_fn(|_| Zeroizing::new(String::with_capacity(PASS_CAPACITY))),
             hardened,
         };
         app.apply_profile(p);
@@ -427,25 +511,34 @@ impl App {
     }
 
     #[cfg(target_os = "linux")]
-    fn start_tray(ctx: &egui::Context) -> Result<String, String> {
+    fn start_tray(ctx: &egui::Context) -> Result<TrayHandle, String> {
+        use shell::tray::Action;
         let conn = zbus::blocking::Connection::session().map_err(|e| format!("no session bus ({e})"))?;
         let c = ctx.clone();
-        let r = shell::tray::start(
+        let t = shell::tray::start(
             &conn,
             shell::tray::argb(ICON, 64, 64),
-            Box::new(move || {
-                c.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                c.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                c.send_viewport_cmd(egui::ViewportCommand::Focus);
+            Arc::new(move |a| match a {
+                Action::Open => {
+                    c.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    c.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    c.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                // Off the D-Bus thread: a lock can take a while.
+                Action::LockAll => {
+                    std::thread::spawn(lock_all_now);
+                }
+                Action::Lock(m) => {
+                    std::thread::spawn(move || backend::control(&m, "lock"));
+                }
+                Action::Quit => c.send_viewport_cmd(egui::ViewportCommand::Close),
             }),
-        );
-        // The icon lasts as long as its connection: the app's lifetime.
-        std::mem::forget(conn);
-        r
+        )?;
+        Ok(Arc::new(t))
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn start_tray(_: &egui::Context) -> Result<String, String> {
+    fn start_tray(_: &egui::Context) -> Result<TrayHandle, String> {
         Err("not available on this platform yet".into())
     }
 
@@ -618,6 +711,75 @@ impl App {
                 "Mounting is available on Linux only in this version (see docs/PLATFORM_SUPPORT.md). The command-line vault works here."
             };
             ui.label(theme::muted(ui, note).small());
+        });
+    }
+
+    fn create_card(&mut self, ui: &mut egui::Ui) {
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Create a vault").heading());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button(if self.creating { "Cancel" } else { "Start" }).clicked() {
+                        self.creating = !self.creating;
+                        for p in &mut self.new_pass {
+                            p.clear();
+                        }
+                    }
+                });
+            });
+            if !self.creating {
+                ui.label(theme::muted(ui, "A new key file and an empty vault, at the folder and key file paths above.").small());
+                return;
+            }
+            egui::Grid::new("create")
+                .num_columns(2)
+                .spacing([theme::SP[1], theme::SP[0] + 2.0])
+                .show(ui, |ui| {
+                    for (i, label) in ["Passphrase", "Again", "Decoy passphrase (optional)", "Decoy again"]
+                        .iter()
+                        .enumerate()
+                    {
+                        ui.label(theme::muted(ui, label));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut *self.new_pass[i])
+                                .password(true)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.end_row();
+                    }
+                });
+            let [p, p2, d, d2] = &self.new_pass;
+            let problem = if p.is_empty() {
+                Some("Choose a passphrase.")
+            } else if p != p2 {
+                Some("The passphrases do not match.")
+            } else if d != d2 {
+                Some("The decoy passphrases do not match.")
+            } else if !d.is_empty() && d == p {
+                Some("The decoy passphrase must differ.")
+            } else {
+                None
+            };
+            ui.label(
+                theme::muted(
+                    ui,
+                    problem.unwrap_or("The decoy passphrase opens a second, separate set of files that cannot be told apart from the first. Leave it empty for none."),
+                )
+                .small(),
+            );
+            if ui
+                .add_enabled(problem.is_none() && self.task.is_none(), theme::primary(ui, "Create"))
+                .clicked()
+            {
+                let take = |z: &mut Zeroizing<String>| std::mem::replace(z, Zeroizing::new(String::with_capacity(PASS_CAPACITY)));
+                let (pass, decoy) = (take(&mut self.new_pass[0]), take(&mut self.new_pass[2]));
+                self.new_pass[1].clear();
+                self.new_pass[3].clear();
+                self.creating = false;
+                let (dir, key) = (PathBuf::from(&self.settings.vault_dir), PathBuf::from(&self.settings.key));
+                let _ = self.settings.save();
+                self.run(ui.ctx(), move || create_vault(&dir, &key, pass, decoy));
+            }
         });
     }
 
@@ -875,14 +1037,23 @@ impl App {
             if let Err(e) = &self.tray {
                 ui.label(theme::muted(ui, e).small());
             }
-            theme::status_row(ui, "Global shortcut", theme::Status::Unsupported);
-            ui.label(
-                theme::muted(
-                    ui,
-                    "Not implemented; use vault lock --all --emergency from a keyboard shortcut set up in your desktop's settings.",
-                )
-                .small(),
-            );
+            #[cfg(target_os = "linux")]
+            let sc = self.shortcut.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            #[cfg(not(target_os = "linux"))]
+            let sc: Result<String, String> = Err("not available on this platform yet".into());
+            match sc {
+                Ok(t) => theme::status_row(ui, "Emergency-lock shortcut", theme::Status::Active(t)),
+                Err(e) => {
+                    theme::status_row(ui, "Emergency-lock shortcut", theme::Status::Unsupported);
+                    ui.label(
+                        theme::muted(
+                            ui,
+                            &format!("{e}. The desktop's GlobalShortcuts portal is needed (KDE Plasma, GNOME 48 or later); otherwise bind vault lock --all --emergency to a key in the desktop's settings."),
+                        )
+                        .small(),
+                    );
+                }
+            }
             ui.add_space(theme::SP[1]);
             ui.label(
                 theme::muted(
@@ -959,13 +1130,9 @@ impl eframe::App for App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let n = mounts.len();
                     if n > 0 && ui.add(theme::danger(ui, "Lock all")).clicked() {
-                        let all: Vec<PathBuf> = mounts.iter().map(|r| r.mountpoint.clone()).collect();
-                        self.run(ui.ctx(), move || {
-                            let failed = all.iter().filter(|m| backend::control(m, "emergency").is_err()).count();
-                            match failed {
-                                0 => Ok("Every vault was locked.".into()),
-                                n => Err(format!("{n} could not be locked; see vault mounts.")),
-                            }
+                        self.run(ui.ctx(), move || match lock_all_now() {
+                            0 => Ok("Every vault was locked.".into()),
+                            n => Err(format!("{n} could not be locked; see vault mounts.")),
                         });
                     }
                     ui.label(theme::muted(
@@ -996,6 +1163,8 @@ impl eframe::App for App {
                             ui.add_space(theme::SP[1]);
                         }
                         self.unlock_card(ui);
+                        ui.add_space(theme::SP[1]);
+                        self.create_card(ui);
                     }
                     Page::Devices => self.devices_page(ui),
                     Page::Diagnostics => self.diagnostics_page(ui),
@@ -1204,6 +1373,22 @@ mod theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_vault_writes_key_and_store() {
+        let d = std::env::temp_dir().join(format!("vault-desktop-create-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (dir, key) = (d.join("store"), d.join("keys").join("key"));
+        let z = |s: &str| Zeroizing::new(s.to_string());
+        assert!(create_vault(&dir, &key, z("pw"), z("pw")).is_err(), "decoy must differ");
+        create_vault(&dir, &key, z("pw"), z("decoy")).unwrap();
+        assert!(dir.join(vault::store::MARKER_NAME).exists());
+        assert!(vault::keyfile::unlock(&key, b"pw").is_ok());
+        assert!(vault::keyfile::unlock(&key, b"decoy").is_ok());
+        assert!(vault::keyfile::unlock(&key, b"wrong").is_err());
+        assert!(create_vault(&dir, &key, z("pw"), z("")).unwrap_err().contains("already exists"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn clock_format() {
