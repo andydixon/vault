@@ -9,6 +9,7 @@ pub mod lifeboat;
 pub mod objects;
 pub mod ops;
 pub mod tree;
+pub mod upgrade;
 pub mod vault;
 
 use crate::error::{Error, Result};
