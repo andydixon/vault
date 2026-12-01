@@ -426,7 +426,11 @@ impl fuser::Filesystem for Fs {
     fn destroy(&mut self) {
         // Unmounted normally: commit what is left, if the session still allows it.
         let live = || self.session.check().is_none();
-        let _ = self.vfs.lock().unwrap_or_else(|e| e.into_inner()).commit_all(&live);
+        let mut v = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = v.commit_all(&live);
+        // Whatever still failed (a full disk) can never be named by a record
+        // once this process ends: remove its own uncommitted objects.
+        v.discard_all();
     }
 
     fn lookup(&self, _: &fuser::Request, parent: fuser::INodeNo, name: &OsStr, reply: fuser::ReplyEntry) {

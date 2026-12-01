@@ -146,8 +146,8 @@ registration; settings persisted without secrets; notifications
 tray icon (StatusNotifierItem over zbus; click opens the window).
 
 Verified: build, unit tests, the tray against a stand-in
-StatusNotifierWatcher on a private bus. Not verified: the window itself
-since this rewrite (no display here), notifications and the tray in a real
+StatusNotifierWatcher on a private bus, the window under Xvfb (unlock form,
+hardened dashboard). Not verified: notifications and the tray in a real
 desktop. Not done: tray menu (needs dbusmenu), global shortcut, creating a
 vault from the window (the CLI does it).
 
@@ -179,9 +179,10 @@ Nothing implemented: the format is frozen.
 
 Done: fuzz target `control` (options, status replies, uevents, escaping)
 alongside the existing seven; `vault verify` with explicit repair;
-watchdog and logind failure paths tested. Not done: crash injection at
-every commit step by killing the worker, ENOSPC tests on a real full
-filesystem, mount benchmarks (`docs/PERFORMANCE.md`).
+watchdog and logind failure paths tested. Crash injection (SIGKILL at seven
+points during a save, `tests/mount.rs`); full disk checked by hand on a
+tmpfs, which led to removing a failed draft's own objects at unmount. Not
+done: mount benchmarks (`docs/PERFORMANCE.md`), power-loss tests.
 
 ## CLI added in this pass
 
@@ -209,5 +210,5 @@ vault unmount DIR|--all [--emergency]
 | Hardware removal revokes | done (Linux): USB presence, tested by deauthorisation |
 | Mandatory key memory protection verified | done (mount aborts if hardening fails) |
 | Emergency lock does not wait for open handles | done |
-| Desktop application | Linux: builds and unit-tested; window not re-verified since the rewrite |
+| Desktop application | Linux: unit-tested and checked under Xvfb; tray and notifications not seen in a real desktop |
 | Distribution artefacts | `build.sh --all`: Linux CLI, desktop and packages verified; macOS and Windows installers written, never run |

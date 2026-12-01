@@ -235,6 +235,27 @@ fn failed_commit_keeps_the_old_version() {
 }
 
 #[test]
+fn uncommitted_drafts_are_removed_at_the_end() {
+    let v = V::new("vfs-discard");
+    v.add("f", b"old");
+    let before = v.objects();
+    let mut fs = v.fs(true);
+    let f = ino(&fs, "f");
+    let h = fs.open(f, true, false).unwrap();
+    let body = pattern(CHUNK_DATA as usize * 3, 3);
+    for (k, piece) in body.chunks(1 << 20).enumerate() {
+        fs.write(f, (k << 20) as u64, piece).unwrap();
+    }
+    assert!(v.objects() > before, "spilled to the store");
+    // Saving fails (here: the session ended), as on a full disk.
+    assert_eq!(fs.release(h, &no), Err(E::Io));
+    fs.discard_all();
+    assert_eq!(v.objects(), before, "only the draft's own objects were removed");
+    drop(fs);
+    assert_eq!(read_all(&mut v.fs(false), "f"), b"old");
+}
+
+#[test]
 fn unlink_while_open_and_reclaim() {
     let v = V::new("vfs-unlink");
     let before = v.objects();

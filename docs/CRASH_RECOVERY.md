@@ -31,6 +31,19 @@ reports the count and size only.
 - `src/verify.rs`: interrupted replaces repaired; damaged newest record
   needs `--keep-older`; unreferenced objects left alone.
 
+- `tests/mount.rs` `killed_worker_leaves_old_or_new_version`: the worker is
+  killed with SIGKILL at seven points while a 9 MiB file is rewritten;
+  each time the vault holds exactly the old or the new version, `vault
+  verify` passes and the watchdog detaches the dead mount.
+- By hand: a vault on a 48 MiB tmpfs, a 64 MiB write through the mount:
+  `ENOSPC` to the writer, the old version intact, and the failed draft's
+  spilled objects removed at unmount (disk use back to where it was).
+
 Not yet tested: power loss on real hardware (the order relies on `fsync`
-and directory sync behaving as POSIX describes), and full-disk failure at
-every step of a commit.
+and directory sync behaving as POSIX describes).
+
+A save that fails (a full disk) keeps its draft for the rest of the
+session, so a later close or `fsync` can retry once space is freed. At a
+normal unmount, drafts that still cannot be saved are dropped and their
+own objects deleted, since no record could ever name them. After an
+emergency lock or a crash they stay, unreferenced, as in the table above.

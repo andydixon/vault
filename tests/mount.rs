@@ -504,3 +504,73 @@ fn forensic_mount_writes_nothing() {
     assert!(e.vault(&["unmount", "m"]).status.success());
     assert_eq!(all_bytes(&e.dir.join("s")), before, "the vault directory is unchanged");
 }
+
+/// The PID of the mount worker serving `e`'s vault.
+fn worker_pid(e: &Env) -> Option<String> {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|d| d.ok())
+        .find(|d| {
+            std::fs::read(d.path().join("cmdline")).is_ok_and(|c| {
+                c.split(|&b| b == 0).nth(1) == Some(b"__mount")
+                    && c.windows(e.dir.as_os_str().len())
+                        .any(|w| w == e.dir.as_os_str().as_encoded_bytes())
+            })
+        })
+        .map(|d| d.file_name().into_string().unwrap())
+}
+
+/// Crash injection: the worker is killed (SIGKILL) at several points while
+/// a file is being rewritten and saved. Afterwards the vault holds exactly
+/// the old or the new version, `vault verify` finds nothing damaged, and
+/// the watchdog has detached the dead mount.
+#[test]
+fn killed_worker_leaves_old_or_new_version() {
+    if !fuse_available() {
+        return common::skip("FUSE is not available");
+    }
+    let e = Env::new("crash");
+    let old: Vec<u8> = (0..9u32 << 20).map(|i| (i % 251) as u8).collect();
+    let new: Vec<u8> = (0..9u32 << 20).map(|i| (i % 241) as u8 ^ 0x5a).collect();
+    std::fs::write(e.dir.join("f.bin"), &old).unwrap();
+    assert!(e.vault(&["add", "f.bin"]).status.success());
+    let mut saw = (0, 0);
+    for delay_ms in [0u64, 20, 60, 120, 250, 500, 900] {
+        assert!(e.vault(&["mount", "m"]).status.success(), "mount at {delay_ms} ms");
+        let pid = worker_pid(&e).expect("worker");
+        let target = e.m().join("f.bin");
+        let body = new.clone();
+        let writer = std::thread::spawn(move || {
+            // Errors are expected once the worker is gone.
+            let _ = std::fs::write(&target, &body);
+        });
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        assert!(Command::new("kill").args(["-KILL", &pid]).status().unwrap().success());
+        writer.join().unwrap();
+        assert!(
+            wait_unmounted(&e.m(), Duration::from_secs(10)),
+            "the watchdog did not detach the dead mount"
+        );
+        let got = get(&e, "f.bin");
+        if got == old {
+            saw.0 += 1;
+        } else if got == new {
+            saw.1 += 1;
+        } else {
+            panic!("killed at {delay_ms} ms: neither the old nor the new version ({} bytes)", got.len());
+        }
+        let v = e.vault(&["verify"]);
+        assert!(
+            v.status.success(),
+            "verify after a kill at {delay_ms} ms: {}",
+            String::from_utf8_lossy(&v.stdout)
+        );
+        // Put the old version back for the next round.
+        if got == new {
+            std::fs::write(e.dir.join("f.bin"), &old).unwrap();
+            assert!(e.vault(&["rm", "f.bin", "-f"]).status.success());
+            assert!(e.vault(&["add", "f.bin"]).status.success());
+        }
+    }
+    eprintln!("crash rounds: old version {} times, new version {} times", saw.0, saw.1);
+}

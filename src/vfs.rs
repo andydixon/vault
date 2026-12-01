@@ -981,6 +981,16 @@ impl Vfs {
 
     /// Drops (and so zeroes) every cached object and every draft's
     /// in-memory data, without committing anything.
+    /// Drops every uncommitted draft, deleting the objects it had written
+    /// (only this session's own draft objects; nothing a record names).
+    pub fn discard_all(&mut self) {
+        for ino in 1..=self.nodes.len() as u64 {
+            if self.file(ino).is_ok_and(|f| f.draft.is_some()) {
+                self.discard(ino);
+            }
+        }
+    }
+
     pub fn clear(&mut self) {
         self.cache.clear();
         self.work.clear();
