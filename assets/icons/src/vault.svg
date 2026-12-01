@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Vault (original artwork): a vault door with a keyhole, monochrome.
+       Edit this file; scripts/make-icons.sh renders every size, the .ico and the .icns. -->
+  <rect x="14" y="14" width="228" height="228" rx="50" ry="50" style="fill:#1e2024;stroke:#3c4046;stroke-width:6"/>
+  <!-- Rings as stacked discs: renders the same in every SVG renderer. -->
+  <circle cx="128" cy="128" r="87" style="fill:#f3f4f7"/>
+  <circle cx="128" cy="128" r="73" style="fill:#1e2024"/>
+  <circle cx="128" cy="128" r="58" style="fill:#a8aeb8"/>
+  <circle cx="128" cy="128" r="54" style="fill:#1e2024"/>
+  <rect x="123" y="28" width="10" height="20" rx="5" style="fill:#f3f4f7"/>
+  <rect x="123" y="208" width="10" height="20" rx="5" style="fill:#f3f4f7"/>
+  <rect x="28" y="123" width="20" height="10" rx="5" style="fill:#f3f4f7"/>
+  <rect x="208" y="123" width="20" height="10" rx="5" style="fill:#f3f4f7"/>
+  <circle cx="128" cy="114" r="18" style="fill:#f3f4f7"/>
+  <path d="M118 120 L110 160 L146 160 L138 120 Z" style="fill:#f3f4f7"/>
+</svg>
