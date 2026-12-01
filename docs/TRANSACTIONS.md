@@ -38,6 +38,19 @@ other vault command interleaves.
 - `fsync` returns after the new version is durable.
 - Writes not yet committed when access is revoked are lost by design.
 
+## Every close saves
+
+A save happens at *every* `close` of a descriptor of the file (FUSE
+`FLUSH`), not only the last, so that `close` can report a failed save
+(for example a full disk) to the program. A descriptor inherited by a
+child process counts: if a program forks while writing a file, the
+child's exit or `exec` saves the file as written so far. Each save is a
+complete, consistent version, and the writer's own close saves the final
+one; but if the writer then crashes or the session is revoked before
+that, the vault keeps the intermediate version rather than the old one.
+Found by the crash-injection test, which now signals the worker without
+forking.
+
 ## Not provided
 
 Multi-file transactions, `O_DIRECT`-style partial durability, file locks

@@ -545,7 +545,11 @@ fn killed_worker_leaves_old_or_new_version() {
             let _ = std::fs::write(&target, &body);
         });
         std::thread::sleep(Duration::from_millis(delay_ms));
-        assert!(Command::new("kill").args(["-KILL", &pid]).status().unwrap().success());
+        // Signalled directly: a forked `kill` would inherit the writer's
+        // descriptor and close it, which saves the partial file (see
+        // docs/TRANSACTIONS.md, "Every close saves").
+        let pid = rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
         writer.join().unwrap();
         assert!(
             wait_unmounted(&e.m(), Duration::from_secs(10)),
