@@ -500,6 +500,20 @@ impl Store {
         Ok(())
     }
 
+    /// Object `i` of `rec`, fully authenticated, as its padded plaintext:
+    /// the ID prefix, then `rec.part(i)` bytes of file data, then padding.
+    /// For random access; nothing unauthenticated is ever returned.
+    pub fn object(&self, rec: &Record, i: u64) -> Result<SecretVec> {
+        if i >= object_count(rec.size) {
+            crate::bail!("object index out of range");
+        }
+        let part = rec.part(i);
+        let padded = padded_size(ID_SIZE as u64 + part) as usize;
+        let mut buf = SecretVec::with_capacity(fury::max_ciphertext(padded) + 1);
+        self.inner.read_object_into(rec.seed.object_id(i), part, &mut buf)?;
+        Ok(buf)
+    }
+
     fn extract_into(&self, rec: &Record, out: &mut std::fs::File) -> Result<()> {
         let mut pending: VecDeque<(u64, Ticket<Result<Lease>>)> = VecDeque::new();
         let count = object_count(rec.size);
@@ -535,6 +549,11 @@ impl Store {
 }
 
 impl Catalogue {
+    /// The current record of every name, sorted by name, by value.
+    pub fn into_current(self) -> impl Iterator<Item = Record> {
+        self.by_name.into_values().filter_map(|v| v.into_iter().next())
+    }
+
     /// Every record, duplicates included.
     fn iter_all(&self) -> impl Iterator<Item = (&str, &Record)> {
         self.by_name.iter().flat_map(|(n, v)| v.iter().map(move |r| (n.as_str(), r)))
@@ -634,22 +653,27 @@ impl Inner {
     /// Decrypts object `id` and checks it leads with its own ID and holds
     /// `part` bytes padded to their bucket. Returns the plaintext buffer.
     fn read_object(&self, id: Id, part: u64, mut lease: Lease) -> Result<Lease> {
+        self.read_object_into(id, part, lease.buf())?;
+        Ok(lease)
+    }
+
+    fn read_object_into(&self, id: Id, part: u64, buf: &mut SecretVec) -> Result<()> {
         let p = self.path(OBJECTS, &id);
         let f = std::fs::File::open(&p).map_err(|e| Error::io("open", &p, &e))?;
         let padded = padded_size(ID_SIZE as u64 + part) as usize;
-        match fury::decrypt_bounded_into(std::io::BufReader::new(f), &self.id, padded, lease.buf()) {
+        match fury::decrypt_bounded_into(std::io::BufReader::new(f), &self.id, padded, buf) {
             Ok(()) => {}
             Err(fury::Error::TooLarge) => crate::bail!("object size does not match its catalogue record"),
             Err(e) => return Err(Error::new(e.to_string())),
         }
-        let b = lease.buf().expose();
+        let b = buf.expose();
         if b.len() < ID_SIZE || b[..ID_SIZE] != id.0 {
             crate::bail!("object does not match its catalogue record");
         }
         if b.len() != padded {
             crate::bail!("object size does not match its catalogue record");
         }
-        Ok(lease)
+        Ok(())
     }
 
     /// Removes `dir/<id>` and re-pins its shard's time. For records the
