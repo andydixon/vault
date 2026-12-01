@@ -1,0 +1,148 @@
+.TH VAULT-VERIFY 1 "December 2026" "vault" "User Commands"
+.SH NAME
+vault-verify \- check the vault's integrity and finish interrupted replaces
+.SH SYNOPSIS
+.B vault verify
+.RB [ \-\-keep\-older ]
+.RB [ \-\-json ]
+.RB [ \-\-names ]
+.RB [ \-\-key
+.IR PATH ]
+.RB [ \-\-vault
+.IR DIR ]
+.br
+.B vault verify \-\-repair
+.RB [ \-f ]
+.RB [ \-\-keep\-older ]
+.RB [ \-\-json ]
+.RB [ \-\-names ]
+.SH DESCRIPTION
+Reads every catalogue record in the vault and, for every record the key
+opens, reads and fully authenticates every encrypted object it names,
+checking that each object leads with its own ID and has the size its record
+expects. It then reports, on standard output:
+.TP
+.B records
+How many record files there are, how many this key reads, and how many it
+does not.
+Records the key cannot open are filler, or files of the other passphrase
+(decoy or real): they are part of how the vault hides what it holds, so they
+are only counted, never reported as errors.
+.TP
+.B objects
+How many objects were checked, and how many were missing, corrupt or could
+not be read.
+.TP
+.B unreferenced objects
+Objects that no record of this key names, with their total size. They may be
+filler, another key's files, or left by an interrupted write; nothing shows
+whose they are, so they are never deleted.
+.TP
+.B temporary files
+Files left by writes that were interrupted before they were published.
+They are counted and kept.
+.TP
+.B problems
+Each one is classed as
+.B corrupt
+(this key opened it, but it failed authentication or does not match its
+record),
+.B missing
+(an object a record names is not there),
+.B invalid
+(a record authenticated, but its contents are not a valid record),
+.B unreadable
+(a record damaged before any key could open it, so whose it is is unknown),
+.B unsupported
+(a record in a format this version does not read) or
+.B error
+(reading failed, for example for lack of permission).
+Each names the record by its opaque ID and, for an object, its index in the
+file; file names appear only with
+.BR \-\-names .
+.TP
+.B interrupted replaces
+Names with more than one record. Replacing a file writes its new record
+before removing the old one, so an interruption leaves both; the newest is
+the current one. Each is listed newest first, with whether each version's
+objects all authenticate, and what
+.B \-\-repair
+would do.
+.SH REPAIR
+Without
+.BR \-\-repair ,
+nothing is changed: the report doubles as a preview of the repair.
+With
+.BR \-\-repair ,
+the vault is locked exclusively, the report is made, and the repairs are
+listed and asked about on the terminal; anything but
+.B y
+or
+.B yes
+changes nothing, and so does having no terminal to ask on.
+.PP
+The one repair is finishing an interrupted replace. When the newest record
+of a name authenticates in full, the older ones are removed. When it does
+not but an older one does, it is only reported; with
+.B \-\-keep\-older
+the intact older record is kept instead and the others are removed. When
+no version authenticates, nothing is done.
+.PP
+After removing records, the repair deletes the objects that only they used,
+never one that any remaining record of this key names (copies share
+objects). If any record could not be read, the repair keeps those objects
+too, since that record might use them. Records and objects that this key
+cannot read are never touched.
+.SH OPTIONS
+.TP
+.B \-\-json
+Print the report as JSON, for scripts and for keeping.
+.TP
+.B \-\-names
+Include file names in the report. Without it, the report holds only counts
+and opaque record IDs, so it can be shared.
+.TP
+.B \-\-repair
+Finish interrupted replaces, after asking.
+.TP
+.B \-f
+With
+.BR \-\-repair ,
+do not ask.
+.TP
+.B \-\-keep\-older
+Where the newest record of a name is damaged but an older one is intact,
+repair by keeping the older one; without
+.BR \-\-repair ,
+only previews that.
+.TP
+.BI \-\-key " PATH"
+Key file. Default: $VAULT_KEY, else ~/.vault/key.
+.TP
+.BI \-\-vault " DIR"
+Vault directory. Default: $VAULT_DIR, else ~/.vault/store.
+.TP
+.BI \-\-workers " N"
+Threads for decryption, 1 to 256.
+.SH ENVIRONMENT
+.TP
+.B VAULT_PASSPHRASE
+Passphrase, instead of prompting on the terminal.
+.SH EXIT STATUS
+0 if nothing corrupt, missing or invalid was found and every file could be
+read (unreadable and unsupported records, unreferenced objects and
+interrupted replaces are reported but do not count); 1 otherwise, or if the
+check or a repair fails.
+.SH EXAMPLES
+.RS
+vault verify
+.br
+vault verify \-\-json > report.json
+.br
+vault verify \-\-repair        # previews, then asks
+.RE
+.SH SEE ALSO
+.BR vault (1),
+.BR vault\-rm (1)
+.SH AUTHOR
+Andy Dixon <vault@dixon.cx>, https://www.dixon.cx

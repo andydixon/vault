@@ -23,8 +23,8 @@
 
 pub mod types;
 
-use crate::crypto::fury;
 use crate::crypto::kem::{Identity, Recipient};
+use crate::crypto::{fury, header};
 use crate::error::{Error, Kind, Result};
 use crate::pipeline::{Buffers, Lease, OBJECT_BUFFERS, Pool, Ticket};
 use crate::platform::fs as pfs;
@@ -110,11 +110,7 @@ impl Catalogue {
             .collect()
     }
 
-    fn records(&self, name: &str) -> &[Record] {
-        self.by_name.get(name).map_or(&[], Vec::as_slice)
-    }
-
-    fn insert(&mut self, r: Record) {
+    pub(crate) fn insert(&mut self, r: Record) {
         let v = self.by_name.entry(r.name.as_str().to_string()).or_default();
         v.push(r);
         v.sort_by(|a, b| b.added.cmp(&a.added).then(a.id.cmp(&b.id)));
@@ -217,6 +213,18 @@ impl Store {
     /// different key are skipped silently: they are simply not ours.
     /// Unreadable ones of ours are reported and skipped.
     pub fn catalogue(&self) -> Result<Catalogue> {
+        let mut cat = Catalogue::default();
+        self.scan_records(&mut |id, r| match r {
+            Ok(rec) => cat.insert(rec),
+            Err(RecordFault::Foreign) => {}
+            Err(f) => eprintln!("vault: skipping unreadable record {}: {}", id.hex(), f.message()),
+        })?;
+        Ok(cat)
+    }
+
+    /// Reads every record file in turn, in parallel, calling `f` with what
+    /// each held, in ID order.
+    pub fn scan_records(&self, f: &mut dyn FnMut(Id, std::result::Result<Record, RecordFault>)) -> Result<()> {
         let dir = self.inner.root.join(RECORDS);
         let mut ids = Vec::new();
         for shard in sorted_dir(&dir)? {
@@ -232,26 +240,23 @@ impl Store {
                 }
             }
         }
-        let mut cat = Catalogue::default();
         let window = self.pool.workers() * 2;
-        let mut pending: VecDeque<(Id, Ticket<std::result::Result<Record, ReadRecordError>>)> = VecDeque::new();
-        let collect = |id: Id, r: std::result::Result<std::result::Result<Record, ReadRecordError>, String>, cat: &mut Catalogue| match r {
-            Ok(Ok(rec)) => cat.insert(rec),
-            Ok(Err(ReadRecordError::Foreign)) => {}
-            Ok(Err(ReadRecordError::Other(e))) | Err(e) => eprintln!("vault: skipping unreadable record {}: {e}", id.hex()),
+        let mut pending: VecDeque<(Id, Ticket<std::result::Result<Record, RecordFault>>)> = VecDeque::new();
+        let mut collect = |id: Id, r: std::result::Result<std::result::Result<Record, RecordFault>, String>| {
+            f(id, r.unwrap_or_else(|e| Err(RecordFault::Io(e))))
         };
         for id in ids {
             if pending.len() == window {
                 let (i, t) = pending.pop_front().expect("non-empty");
-                collect(i, t.wait(), &mut cat);
+                collect(i, t.wait());
             }
             let inner = Arc::clone(&self.inner);
             pending.push_back((id, self.pool.submit(move || inner.read_record(id))));
         }
         for (i, t) in pending {
-            collect(i, t.wait(), &mut cat);
+            collect(i, t.wait());
         }
-        Ok(cat)
+        Ok(())
     }
 
     /// Stores the regular file at `src` as `name`, replacing any file of
@@ -645,6 +650,54 @@ impl Store {
         Ok(())
     }
 
+    /// Reads and authenticates every object of `rec`, in parallel, calling
+    /// `f` with each index and its outcome in order. Failures carry
+    /// [`Kind::NotFound`], [`Kind::Corrupt`] or (operational) [`Kind::Other`].
+    pub fn check_objects(&self, rec: &Record, f: &mut dyn FnMut(u64, Result<()>)) {
+        let mut pending: VecDeque<(u64, Ticket<Result<Lease>>)> = VecDeque::new();
+        let mut done = |i: u64, t: Ticket<Result<Lease>>| f(i, t.wait().map_err(Error::new).and_then(|r| r.map(drop)));
+        for i in 0..object_count(rec.size) {
+            if pending.len() == OBJECT_BUFFERS {
+                let (j, t) = pending.pop_front().expect("non-empty");
+                done(j, t);
+            }
+            let lease = self.buffers().take();
+            let inner = Arc::clone(&self.inner);
+            let (id, part) = (rec.seed.object_id(i), rec.part(i));
+            pending.push_back((i, self.pool.submit(move || inner.read_object(id, part, lease))));
+        }
+        for (j, t) in pending {
+            done(j, t);
+        }
+    }
+
+    /// Removes every record of `name` but the one with ID `keep`, durably;
+    /// returns them, objects intact, for [`Store::reclaim`].
+    pub fn prune(&self, cat: &mut Catalogue, name: &str, keep: &Id) -> Result<Vec<Record>> {
+        let mut old = Vec::new();
+        let Some(v) = cat.by_name.remove(name) else { return Ok(old) };
+        let mut iter = v.into_iter();
+        while let Some(r) = iter.next() {
+            if r.id == *keep {
+                cat.insert(r);
+                continue;
+            }
+            if let Err(e) = self.inner.remove_record(&r.id) {
+                cat.insert(r);
+                iter.for_each(|r| cat.insert(r));
+                return Err(e);
+            }
+            old.push(r);
+        }
+        Ok(old)
+    }
+
+    /// Test hook: writes a record as it is, as an interrupted replace leaves.
+    #[cfg(test)]
+    pub(crate) fn put_record(&self, r: &Record) -> Result<()> {
+        self.inner.write_record(r)
+    }
+
     fn extract_into(&self, rec: &Record, out: &mut std::fs::File) -> Result<()> {
         let mut pending: VecDeque<(u64, Ticket<Result<Lease>>)> = VecDeque::new();
         let count = object_count(rec.size);
@@ -685,15 +738,54 @@ impl Catalogue {
         self.by_name.into_values().filter_map(|v| v.into_iter().next())
     }
 
+    /// Every record of `name`, newest first.
+    pub(crate) fn records(&self, name: &str) -> &[Record] {
+        self.by_name.get(name).map_or(&[], Vec::as_slice)
+    }
+
     /// Every record, duplicates included.
-    fn iter_all(&self) -> impl Iterator<Item = (&str, &Record)> {
+    pub(crate) fn iter_all(&self) -> impl Iterator<Item = (&str, &Record)> {
         self.by_name.iter().flat_map(|(n, v)| v.iter().map(move |r| (n.as_str(), r)))
     }
 }
 
-enum ReadRecordError {
+/// Why a record file did not yield a record.
+pub enum RecordFault {
+    /// Sealed to another key, or filler: expected, not an error.
     Foreign,
-    Other(String),
+    /// The header cannot be parsed, so whose it is cannot be told.
+    Unreadable(String),
+    /// Not a format this version reads.
+    Unsupported(String),
+    /// This key opened it, but it failed authentication.
+    Corrupt(String),
+    /// Authenticated, but its contents are not a valid record.
+    Invalid(String),
+    /// Reading it failed.
+    Io(String),
+}
+
+impl RecordFault {
+    pub fn message(&self) -> &str {
+        match self {
+            RecordFault::Foreign => "no identity matched any of the recipients",
+            RecordFault::Unreadable(m)
+            | RecordFault::Unsupported(m)
+            | RecordFault::Corrupt(m)
+            | RecordFault::Invalid(m)
+            | RecordFault::Io(m) => m,
+        }
+    }
+}
+
+/// Whether a decryption failure means damaged data rather than a failed
+/// read: stream failures are `InvalidData` or `UnexpectedEof`.
+fn damaged(e: &fury::Error) -> bool {
+    use std::io::ErrorKind as K;
+    match e {
+        fury::Error::Io(e) | fury::Error::Header(header::ParseError::Io(e)) => matches!(e.kind(), K::InvalidData | K::UnexpectedEof),
+        _ => true,
+    }
 }
 
 impl Inner {
@@ -764,26 +856,34 @@ impl Inner {
         self.write_ciphertext(RECORDS, &r.id, plain.expose())
     }
 
-    fn read_record(&self, id: Id) -> std::result::Result<Record, ReadRecordError> {
+    fn read_record(&self, id: Id) -> std::result::Result<Record, RecordFault> {
         let p = self.path(RECORDS, &id);
         let f = self
             .open_read(&p)
-            .map_err(|e| ReadRecordError::Other(crate::util::io_msg("open", &p, &e)))?;
+            .map_err(|e| RecordFault::Io(crate::util::io_msg("open", &p, &e)))?;
         let plain = match fury::decrypt_bounded(std::io::BufReader::new(f), &self.id, RECORD_SIZE) {
             Ok(p) => p,
-            Err(fury::Error::NoIdentityMatch) => return Err(ReadRecordError::Foreign),
-            Err(fury::Error::TooLarge) => return Err(ReadRecordError::Other("wrong record size".into())),
-            Err(e) => return Err(ReadRecordError::Other(e.to_string())),
+            Err(fury::Error::NoIdentityMatch) => return Err(RecordFault::Foreign),
+            Err(fury::Error::TooLarge) => return Err(RecordFault::Invalid("wrong record size".into())),
+            Err(e @ fury::Error::Header(header::ParseError::Malformed(_))) if e.to_string().ends_with("unexpected intro") => {
+                return Err(RecordFault::Unsupported(e.to_string()));
+            }
+            // Damage before any stanza opens: whose record it is cannot be told.
+            Err(e @ (fury::Error::Header(_) | fury::Error::Stanza(_))) if damaged(&e) => {
+                return Err(RecordFault::Unreadable(e.to_string()));
+            }
+            Err(e) if damaged(&e) => return Err(RecordFault::Corrupt(e.to_string())),
+            Err(e) => return Err(RecordFault::Io(e.to_string())),
         };
         let b = plain.expose();
         if b.len() != RECORD_SIZE {
-            return Err(ReadRecordError::Other("wrong record size".into()));
+            return Err(RecordFault::Invalid("wrong record size".into()));
         }
         let n = u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize;
         if n > RECORD_SIZE - 4 {
-            return Err(ReadRecordError::Other("malformed record".into()));
+            return Err(RecordFault::Invalid("malformed record".into()));
         }
-        Record::from_json(&b[4..4 + n], id).map_err(ReadRecordError::Other)
+        Record::from_json(&b[4..4 + n], id).map_err(RecordFault::Invalid)
     }
 
     /// Decrypts object `id` and checks it leads with its own ID and holds
@@ -807,19 +907,28 @@ impl Inner {
 
     fn read_object_into(&self, id: Id, part: u64, buf: &mut SecretVec) -> Result<()> {
         let p = self.path(OBJECTS, &id);
-        let f = self.open_read(&p).map_err(|e| Error::io("open", &p, &e))?;
+        let f = self.open_read(&p).map_err(|e| {
+            let err = Error::io("open", &p, &e);
+            if e.kind() == std::io::ErrorKind::NotFound {
+                err.with_kind(Kind::NotFound)
+            } else {
+                err
+            }
+        })?;
+        let corrupt = |m: &str| Error::new(m).with_kind(Kind::Corrupt);
         let padded = padded_size(ID_SIZE as u64 + part) as usize;
         match fury::decrypt_bounded_into(std::io::BufReader::new(f), &self.id, padded, buf) {
             Ok(()) => {}
-            Err(fury::Error::TooLarge) => crate::bail!("object size does not match its catalogue record"),
+            Err(fury::Error::TooLarge) => return Err(corrupt("object size does not match its catalogue record")),
+            Err(e) if damaged(&e) => return Err(corrupt(&e.to_string())),
             Err(e) => return Err(Error::new(e.to_string())),
         }
         let b = buf.expose();
         if b.len() < ID_SIZE || b[..ID_SIZE] != id.0 {
-            crate::bail!("object does not match its catalogue record");
+            return Err(corrupt("object does not match its catalogue record"));
         }
         if b.len() != padded {
-            crate::bail!("object size does not match its catalogue record");
+            return Err(corrupt("object size does not match its catalogue record"));
         }
         Ok(())
     }

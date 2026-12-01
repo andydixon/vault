@@ -328,7 +328,10 @@ struct FakeLogind {
 impl FakeLogind {
     fn start() -> Option<FakeLogind> {
         use std::io::BufRead;
-        let ok = Command::new("python3").args(["-c", "import dbus, gi"]).output().is_ok_and(|o| o.status.success());
+        let ok = Command::new("python3")
+            .args(["-c", "import dbus, gi"])
+            .output()
+            .is_ok_and(|o| o.status.success());
         if !ok {
             return None;
         }
@@ -355,7 +358,13 @@ impl FakeLogind {
 
     fn call(&self, method: &str, arg: Option<&str>) -> String {
         let mut c = Command::new("dbus-send");
-        c.args([&format!("--bus={}", self.addr), "--print-reply", "--dest=org.freedesktop.login1", "/test", &format!("org.vault.Test.{method}")]);
+        c.args([
+            &format!("--bus={}", self.addr),
+            "--print-reply",
+            "--dest=org.freedesktop.login1",
+            "/test",
+            &format!("org.vault.Test.{method}"),
+        ]);
         if let Some(a) = arg {
             c.arg(format!("string:{a}"));
         }
@@ -400,12 +409,21 @@ fn logind_events_lock_the_mount() {
         assert!(st.contains("screen-lock            active"), "{st}");
         assert!(st.contains("sleep-before-suspend   active"), "{st}");
         assert_eq!(std::fs::read(e.m().join("a.txt")).unwrap(), b"hello");
-        assert!(fake.call("Inhibitors", None).contains("uint32 1"), "the worker holds a sleep delay inhibitor");
+        assert!(
+            fake.call("Inhibitors", None).contains("uint32 1"),
+            "the worker holds a sleep delay inhibitor"
+        );
         fake.call("Emit", Some(event));
         assert!(wait_unmounted(&e.m(), Duration::from_secs(5)), "{event} did not lock the mount");
         let log = std::fs::read_to_string(e.dir.join("state/vault/activity.log")).unwrap();
-        assert!(log.lines().last().unwrap().ends_with(&format!("mount ended: {reason}")), "{event}: {log}");
-        assert!(!log.contains("a.txt") && !log.contains(e.m().to_str().unwrap()), "the log names no files or paths");
+        assert!(
+            log.lines().last().unwrap().ends_with(&format!("mount ended: {reason}")),
+            "{event}: {log}"
+        );
+        assert!(
+            !log.contains("a.txt") && !log.contains(e.m().to_str().unwrap()),
+            "the log names no files or paths"
+        );
     }
     // Every sleep inhibitor was released when its worker ended.
     std::thread::sleep(Duration::from_millis(200));
@@ -440,15 +458,21 @@ fn watchdog_ends_a_stalled_worker() {
         .unwrap()
         .filter_map(|d| d.ok())
         .find(|d| {
-            std::fs::read(d.path().join("cmdline"))
-                .is_ok_and(|c| c.split(|&b| b == 0).nth(1) == Some(b"__mount") && c.windows(e.dir.as_os_str().len()).any(|w| w == e.dir.as_os_str().as_encoded_bytes()))
+            std::fs::read(d.path().join("cmdline")).is_ok_and(|c| {
+                c.split(|&b| b == 0).nth(1) == Some(b"__mount")
+                    && c.windows(e.dir.as_os_str().len())
+                        .any(|w| w == e.dir.as_os_str().as_encoded_bytes())
+            })
         })
         .map(|d| d.file_name().into_string().unwrap())
         .expect("worker");
     // A stopped worker answers nothing; the watchdog (5 s pings, 4 misses)
     // kills it and detaches the mount.
     assert!(Command::new("kill").args(["-STOP", &pid]).status().unwrap().success());
-    assert!(wait_unmounted(&e.m(), Duration::from_secs(35)), "the watchdog did not end the stalled mount");
+    assert!(
+        wait_unmounted(&e.m(), Duration::from_secs(35)),
+        "the watchdog did not end the stalled mount"
+    );
     assert!(!Path::new(&format!("/proc/{pid}")).exists() || std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap().contains(") Z"));
 }
 
