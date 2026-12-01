@@ -172,7 +172,9 @@ enum Src {
 }
 
 pub struct Vfs {
-    store: std::sync::Arc<Store>,
+    store: Option<std::sync::Arc<Store>>,
+    /// A VAULT 3 vault: every operation goes there instead.
+    v3: Option<Box<crate::v3::fs::V3Fs>>,
     cat: Catalogue,
     nodes: Vec<Option<Node>>,
     arena: SecureArena,
@@ -204,7 +206,8 @@ impl Vfs {
         let arena = SecureArena::new(cache + dirty + 1, crate::store::OBJECT_BUF)?;
         let work = SecretVec::in_slot(arena.alloc().expect("a fresh arena has slots"));
         let mut v = Vfs {
-            store: std::sync::Arc::new(store),
+            store: Some(std::sync::Arc::new(store)),
+            v3: None,
             cat: Catalogue::default(),
             nodes: vec![Some(Node {
                 parent: ROOT,
@@ -250,6 +253,40 @@ impl Vfs {
             }
         }
         Ok(v)
+    }
+
+    /// A filesystem over a VAULT 3 vault (`crate::v3::fs`).
+    pub fn new_v3(vault: crate::v3::Vault, writable: bool) -> std::io::Result<Vfs> {
+        let arena = SecureArena::new(1, crate::store::OBJECT_BUF)?;
+        let work = SecretVec::in_slot(arena.alloc().expect("a fresh arena has slots"));
+        Ok(Vfs {
+            store: None,
+            v3: Some(Box::new(crate::v3::fs::V3Fs::new(vault, writable))),
+            cat: Catalogue::default(),
+            nodes: Vec::new(),
+            arena,
+            work,
+            cache: VecDeque::new(),
+            cache_cap: 0,
+            inflight: Default::default(),
+            epoch: 0,
+            dirty_cap: 0,
+            dirty_order: VecDeque::new(),
+            handles: HashMap::new(),
+            next_fh: 1,
+            writable,
+            hidden: 0,
+        })
+    }
+
+    pub fn is_v2(&self) -> bool {
+        self.v3.is_none()
+    }
+
+    /// The publication gate of a VAULT 3 vault, for revoking without
+    /// taking the filesystem lock.
+    pub fn gate(&self) -> Option<std::sync::Arc<crate::v3::vault::Gate>> {
+        self.v3.as_ref().map(|x| std::sync::Arc::clone(&x.vault.gate))
     }
 
     /// What the plaintext buffers got from the system.
@@ -342,10 +379,16 @@ impl Vfs {
     }
 
     pub fn lookup(&self, dir: u64, name: &str) -> R<u64> {
+        if let Some(x) = &self.v3 {
+            return x.lookup(dir, name);
+        }
         self.children(dir)?.get(name).copied().ok_or(E::NotFound)
     }
 
     pub fn attr(&self, ino: u64) -> R<Attr> {
+        if let Some(x) = &self.v3 {
+            return x.attr(ino);
+        }
         let n = self.node(ino).ok_or(E::NotFound)?;
         let ro = if self.writable { 0o777 } else { 0o555 };
         Ok(match &n.kind {
@@ -380,6 +423,9 @@ impl Vfs {
 
     /// Entries of a directory, `.` and `..` first, as (inode, name, is_dir).
     pub fn entries(&self, dir: u64) -> R<Vec<(u64, String, bool)>> {
+        if let Some(x) = &self.v3 {
+            return x.entries(dir);
+        }
         let c = self.children(dir)?;
         let parent = self.node(dir).map_or(ROOT, |n| n.parent);
         let mut v = vec![(dir, ".".to_string(), true), (parent, "..".to_string(), true)];
@@ -388,11 +434,17 @@ impl Vfs {
     }
 
     pub fn file_count(&self) -> u64 {
+        if let Some(x) = &self.v3 {
+            return x.file_count();
+        }
         self.cat.len() as u64
     }
 
     /// Opens a file; returns a handle. `truncate` empties it first.
     pub fn open(&mut self, ino: u64, write: bool, truncate: bool) -> R<u64> {
+        if let Some(x) = &mut self.v3 {
+            return x.open(ino, write, truncate);
+        }
         if (write || truncate) && !self.writable {
             return Err(E::ReadOnly);
         }
@@ -409,6 +461,9 @@ impl Vfs {
 
     /// Creates and opens a new, empty file.
     pub fn create(&mut self, dir: u64, name: &str, mode: u32) -> R<(u64, u64)> {
+        if let Some(x) = &mut self.v3 {
+            return x.create(dir, name, mode);
+        }
         if !self.writable {
             return Err(E::ReadOnly);
         }
@@ -418,7 +473,7 @@ impl Vfs {
             return Err(E::Exists);
         }
         let draft = Draft {
-            seed: self.store.new_seed(),
+            seed: self.store.as_deref().expect("VAULT 2 only").new_seed(),
             size: 0,
             mode: mode & 0o777,
             mtime: Instant::now(),
@@ -440,6 +495,9 @@ impl Vfs {
     }
 
     pub fn mkdir(&mut self, dir: u64, name: &str) -> R<u64> {
+        if let Some(x) = &mut self.v3 {
+            return x.mkdir(dir, name);
+        }
         if !self.writable {
             return Err(E::ReadOnly);
         }
@@ -457,7 +515,7 @@ impl Vfs {
                 Some(r) => (Some((r.seed.duplicate(), r.size)), r.size, r.mode, r.modified),
                 None => (None, 0, 0o600, Instant::now()),
             };
-            let seed = self.store.new_seed();
+            let seed = self.store.as_deref().expect("VAULT 2 only").new_seed();
             self.file_mut(ino)?.draft = Some(Draft {
                 seed,
                 size,
@@ -493,7 +551,11 @@ impl Vfs {
     /// work buffer.
     fn decrypt_to_work(&mut self, seed: &ObjectSeed, i: u64, part: u64) -> R<()> {
         self.work.clear();
-        self.store.object_into(seed, i, part, &mut self.work).map_err(io)
+        self.store
+            .as_deref()
+            .expect("VAULT 2 only")
+            .object_into(seed, i, part, &mut self.work)
+            .map_err(io)
     }
 
     /// Object `i` of a committed version: through the cache if `cached`
@@ -516,7 +578,11 @@ impl Vfs {
         } else {
             self.alloc()?
         };
-        self.store.object_into(seed, i, part, &mut buf).map_err(io)?;
+        self.store
+            .as_deref()
+            .expect("VAULT 2 only")
+            .object_into(seed, i, part, &mut buf)
+            .map_err(io)?;
         self.cache.push_front((id, buf));
         Ok(Src::Cache(valid))
     }
@@ -560,6 +626,9 @@ impl Vfs {
 
     /// Reads up to `size` bytes at `offset`; fewer only at end of file.
     pub fn read(&mut self, ino: u64, offset: u64, size: u32) -> R<zeroize::Zeroizing<Vec<u8>>> {
+        if let Some(x) = &self.v3 {
+            return x.read(ino, offset, size);
+        }
         let f = self.file(ino)?;
         let len = match (&f.draft, self.record(ino)) {
             (Some(d), _) => d.size,
@@ -594,7 +663,7 @@ impl Vfs {
 
     /// The store, for running a [`Fetch`] without the lock.
     pub fn store(&self) -> std::sync::Arc<Store> {
-        std::sync::Arc::clone(&self.store)
+        std::sync::Arc::clone(self.store.as_ref().expect("VAULT 2 only"))
     }
 
     /// [`Vfs::read`], except that a committed object missing from the
@@ -603,6 +672,9 @@ impl Vfs {
     /// Files being changed, mounts without a cache and reads across two
     /// objects are read here, as by [`Vfs::read`].
     pub fn plan(&mut self, ino: u64, offset: u64, size: u32) -> R<Plan> {
+        if let Some(x) = &self.v3 {
+            return x.read(ino, offset, size).map(|d| Plan::Ready(d, None));
+        }
         let f = self.file(ino)?;
         let sequential = f.next_read == offset;
         let committed = match (&f.draft, self.record(ino)) {
@@ -682,6 +754,9 @@ impl Vfs {
     /// Takes back a [`Fetch`]: cached if it `ok` decrypted and nothing was
     /// cleared meanwhile, otherwise dropped (and so zeroed).
     pub fn finish(&mut self, f: Fetch, ok: bool) {
+        if self.v3.is_some() {
+            return;
+        }
         self.inflight.remove(&f.id);
         if ok && f.epoch == self.epoch {
             while self.cache.len() >= self.cache_cap {
@@ -693,6 +768,9 @@ impl Vfs {
 
     /// Writes `data` at `offset`, extending the file as needed.
     pub fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> R<u32> {
+        if let Some(x) = &mut self.v3 {
+            return x.write(ino, offset, data);
+        }
         if !self.writable {
             return Err(E::ReadOnly);
         }
@@ -736,7 +814,7 @@ impl Vfs {
     fn parts(&mut self, ino: u64) -> (&Store, &mut SecretVec, &mut Draft) {
         let Vfs { store, nodes, work, .. } = self;
         match nodes[(ino - 1) as usize].as_mut().map(|n| &mut n.kind) {
-            Some(Kind::File(File { draft: Some(d), .. })) => (&**store, work, d),
+            Some(Kind::File(File { draft: Some(d), .. })) => (store.as_deref().expect("VAULT 2 only"), work, d),
             _ => unreachable!("no draft"),
         }
     }
@@ -793,13 +871,20 @@ impl Vfs {
         }
         self.dirty_order.retain(|&(n, i)| n != ino || i < count);
         for i in gone {
-            self.store.remove_object(&store_seed, i).map_err(io)?;
+            self.store
+                .as_deref()
+                .expect("VAULT 2 only")
+                .remove_object(&store_seed, i)
+                .map_err(io)?;
         }
         Ok(())
     }
 
     /// Changes size, mode or modification time.
     pub fn setattr(&mut self, ino: u64, size: Option<u64>, mode: Option<u32>, mtime: Option<std::time::SystemTime>) -> R<Attr> {
+        if let Some(x) = &mut self.v3 {
+            return x.setattr(ino, size, mode, mtime);
+        }
         if self.is_dir(ino) {
             if size.is_some() {
                 return Err(E::IsDir);
@@ -826,7 +911,7 @@ impl Vfs {
             } else if !self.file(ino)?.unlinked {
                 // Metadata only: a new record sharing the same objects.
                 let name = VaultName::new(&self.path(ino)).ok_or(E::Invalid)?;
-                let id = self.store.new_record_id(name.as_str().as_bytes());
+                let id = self.store.as_deref().expect("VAULT 2 only").new_record_id(name.as_str().as_bytes());
                 let r = self.record(ino).expect("record");
                 let mut new = r.copy_as(name, id);
                 new.added = Instant::now();
@@ -836,7 +921,12 @@ impl Vfs {
                 if let Some(t) = mtime {
                     new.modified = Instant::from_system(t);
                 }
-                let old = self.store.replace(&mut self.cat, new).map_err(io)?;
+                let old = self
+                    .store
+                    .as_deref()
+                    .expect("VAULT 2 only")
+                    .replace(&mut self.cat, new)
+                    .map_err(io)?;
                 self.retire(ino, old)?;
             }
         }
@@ -851,13 +941,16 @@ impl Vfs {
                 f.orphans.splice(0..0, old);
                 Ok(())
             }
-            _ => self.store.reclaim(&self.cat, &old).map_err(io),
+            _ => self.store.as_deref().expect("VAULT 2 only").reclaim(&self.cat, &old).map_err(io),
         }
     }
 
     /// Commits the draft of `ino`, if any. `live` is asked last, just
     /// before the record is published: false aborts the commit.
     pub fn commit(&mut self, ino: u64, live: &dyn Fn() -> bool) -> R<()> {
+        if let Some(x) = &mut self.v3 {
+            return x.commit(ino, live);
+        }
         let f = self.file(ino)?;
         if f.draft.is_none() || f.unlinked {
             return Ok(());
@@ -920,15 +1013,27 @@ impl Vfs {
             mode: d.mode,
             modified: d.mtime,
             added: Instant::now(),
-            id: self.store.new_record_id(&d.seed.object_id(u64::MAX).0),
+            id: self
+                .store
+                .as_deref()
+                .expect("VAULT 2 only")
+                .new_record_id(&d.seed.object_id(u64::MAX).0),
         };
-        let old = self.store.replace(&mut self.cat, rec).map_err(io)?;
+        let old = self
+            .store
+            .as_deref()
+            .expect("VAULT 2 only")
+            .replace(&mut self.cat, rec)
+            .map_err(io)?;
         self.file_mut(ino)?.draft = None;
         self.retire(ino, old)
     }
 
     /// Commits every draft (at unmount).
     pub fn commit_all(&mut self, live: &dyn Fn() -> bool) -> R<()> {
+        if let Some(x) = &mut self.v3 {
+            return x.commit_all(live);
+        }
         let mut first = Ok(());
         for ino in 1..=self.nodes.len() as u64 {
             if self.file(ino).is_ok_and(|f| f.draft.is_some())
@@ -942,11 +1047,17 @@ impl Vfs {
 
     /// The file an open handle refers to.
     pub fn handle(&self, fh: u64) -> Option<u64> {
+        if let Some(x) = &self.v3 {
+            return x.handle(fh);
+        }
         self.handles.get(&fh).copied()
     }
 
     /// Closes a handle; the last close of a file commits it.
     pub fn release(&mut self, fh: u64, live: &dyn Fn() -> bool) -> R<()> {
+        if let Some(x) = &mut self.v3 {
+            return x.release(fh, live);
+        }
         let Some(ino) = self.handles.remove(&fh) else { return Ok(()) };
         let r = self.commit(ino, live);
         let f = self.file_mut(ino)?;
@@ -958,7 +1069,11 @@ impl Vfs {
                 self.discard(ino);
                 self.nodes[(ino - 1) as usize] = None;
             }
-            self.store.reclaim(&self.cat, &orphans).map_err(io)?;
+            self.store
+                .as_deref()
+                .expect("VAULT 2 only")
+                .reclaim(&self.cat, &orphans)
+                .map_err(io)?;
         }
         r
     }
@@ -969,19 +1084,27 @@ impl Vfs {
         let Ok(f) = self.file_mut(ino) else { return };
         if let Some(d) = f.draft.take() {
             for &i in d.staged.keys() {
-                let _ = self.store.remove_object(&d.seed, i);
+                let _ = self.store.as_deref().expect("VAULT 2 only").remove_object(&d.seed, i);
             }
         }
     }
 
     pub fn unlink(&mut self, dir: u64, name: &str) -> R<()> {
+        if let Some(x) = &mut self.v3 {
+            return x.unlink(dir, name);
+        }
         if !self.writable {
             return Err(E::ReadOnly);
         }
         let ino = self.lookup(dir, name)?;
         self.file(ino)?;
         let path = self.path(ino);
-        let old = self.store.detach(&mut self.cat, &path).map_err(io)?;
+        let old = self
+            .store
+            .as_deref()
+            .expect("VAULT 2 only")
+            .detach(&mut self.cat, &path)
+            .map_err(io)?;
         self.discard(ino);
         if let Some(Kind::Dir(c)) = self.node_mut(dir).map(|n| &mut n.kind) {
             c.remove(name);
@@ -993,11 +1116,14 @@ impl Vfs {
             Ok(())
         } else {
             self.nodes[(ino - 1) as usize] = None;
-            self.store.reclaim(&self.cat, &old).map_err(io)
+            self.store.as_deref().expect("VAULT 2 only").reclaim(&self.cat, &old).map_err(io)
         }
     }
 
     pub fn rmdir(&mut self, dir: u64, name: &str) -> R<()> {
+        if let Some(x) = &mut self.v3 {
+            return x.rmdir(dir, name);
+        }
         if !self.writable {
             return Err(E::ReadOnly);
         }
@@ -1026,6 +1152,9 @@ impl Vfs {
     /// renamed one file at a time: an interruption leaves some files under
     /// each name, none lost.
     pub fn rename(&mut self, dir: u64, name: &str, newdir: u64, newname: &str, noreplace: bool) -> R<()> {
+        if let Some(x) = &mut self.v3 {
+            return x.rename(dir, name, newdir, newname, noreplace);
+        }
         if !self.writable {
             return Err(E::ReadOnly);
         }
@@ -1090,17 +1219,31 @@ impl Vfs {
                 continue;
             }
             let name = VaultName::new(new).expect("checked");
-            let id = self.store.new_record_id(new.as_bytes());
+            let id = self.store.as_deref().expect("VAULT 2 only").new_record_id(new.as_bytes());
             let mut rec = self.cat.current(old).expect("current").copy_as(name, id);
             rec.added = Instant::now();
-            let replaced = self.store.replace(&mut self.cat, rec).map_err(io)?;
+            let replaced = self
+                .store
+                .as_deref()
+                .expect("VAULT 2 only")
+                .replace(&mut self.cat, rec)
+                .map_err(io)?;
             if let Some(t) = target.filter(|t| !self.is_dir(*t)) {
                 self.retire(t, replaced)?;
             } else {
-                self.store.reclaim(&self.cat, &replaced).map_err(io)?;
+                self.store
+                    .as_deref()
+                    .expect("VAULT 2 only")
+                    .reclaim(&self.cat, &replaced)
+                    .map_err(io)?;
             }
-            let gone = self.store.detach(&mut self.cat, old).map_err(io)?;
-            self.store.reclaim(&self.cat, &gone).map_err(io)?;
+            let gone = self
+                .store
+                .as_deref()
+                .expect("VAULT 2 only")
+                .detach(&mut self.cat, old)
+                .map_err(io)?;
+            self.store.as_deref().expect("VAULT 2 only").reclaim(&self.cat, &gone).map_err(io)?;
         }
         if let Some(t) = target {
             if self.is_dir(t) {
@@ -1130,6 +1273,9 @@ impl Vfs {
     /// Drops every uncommitted draft, deleting the objects it had written
     /// (only this session's own draft objects; nothing a record names).
     pub fn discard_all(&mut self) {
+        if let Some(x) = &mut self.v3 {
+            return x.discard_all();
+        }
         for ino in 1..=self.nodes.len() as u64 {
             if self.file(ino).is_ok_and(|f| f.draft.is_some()) {
                 self.discard(ino);
@@ -1138,6 +1284,11 @@ impl Vfs {
     }
 
     pub fn clear(&mut self) {
+        if let Some(x) = &self.v3 {
+            // Revocation: the vault refuses everything from now on.
+            x.vault.revoke();
+            return;
+        }
         self.epoch += 1;
         self.cache.clear();
         self.work.clear();

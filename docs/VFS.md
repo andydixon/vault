@@ -51,3 +51,16 @@ draft, which no record names yet.
 | file larger than the format allows | `EFBIG` |
 | authentication failure on read | `EIO` |
 | read-only or forensic mount | `EROFS` |
+
+## VAULT 3
+
+For a VAULT 3 vault, `Vfs` delegates every operation to `v3::fs::V3Fs`,
+which works directly on the vault's metadata tree: inode numbers are the
+vault's own (stable), directories are real and persist, reads decrypt the
+chunks they need (under the filesystem lock; no read-ahead thread), and
+writes go to in-memory dirty chunks (up to 64 MiB before they are written
+early as unreachable objects). Directory operations commit at once; file
+data commits on the last close, `fsync`, and any directory operation.
+Revocation closes the vault's publication gate from the monitor thread,
+without taking the filesystem lock. Forensic and read-only mounts open the
+vault read-only.

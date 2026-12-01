@@ -42,3 +42,19 @@ the key file's secrets; the fact that a second (decoy) identity exists.
   `unsupported` and only the countdown and other monitors apply.
 - Mounting outside Linux is implemented but untested (`PLATFORM_SUPPORT.md`);
   every protection there reports what it could establish, never more.
+
+## VAULT 3 changes
+
+- Compromise of a key's VAULT 3 root key (memory of a mounted session,
+  for example) exposes all of that key's data until it is re-keyed; in
+  VAULT 2 the KEM private key, present in the same places, had the same
+  effect. The root key never leaves memory unwrapped.
+- New observable behaviour for the storage host: root slots rewritten in
+  place at each commit; smaller, more frequent changes; compression and
+  deduplication side channels (off in hardened profiles). Full table:
+  INFORMATION_LEAKAGE.md.
+- Rollback to an older complete copy of the vault is not detected.
+- A decoy key's VAULT 3 data is separate and indistinguishable from
+  filler to the other key; garbage collection by one key never touches
+  the other's objects (ownership tags).
+- Backups and the upgrade's legacy layer contain only ciphertext.

@@ -223,6 +223,24 @@ SHA-2 and SHA-3 are RustCrypto crates; TLS is rustls with `ring`. A Rust
 rewrite is not stronger cryptography: the algorithms and parameters are
 unchanged.
 
+## VAULT 3 (not yet independently reviewed)
+
+- One random root key per key (identity), sealed by the same hybrid KEM,
+  and HKDF-derived purpose keys replace VAULT 2's per-object KEM: whoever
+  obtains that root key (for instance from a mounted session's memory)
+  reads all of that key's data until it is re-keyed. See
+  `docs/CRYPTOGRAPHIC_DESIGN.md`.
+- Objects bind vault ID, object ID, class and owner tag as associated
+  data; random 192-bit nonces; padding to buckets. Rollback of the whole
+  vault to an older copy is not detectable by the format.
+- Compression and deduplication leak size and equality information to the
+  storage host; both are off in the hardened profile
+  (`docs/INFORMATION_LEAKAGE.md`).
+- Garbage collection deletes only objects carrying this key's ownership
+  tag; other keys' data, filler and `legacy/` are never touched.
+- `vault recover --plain` writes plaintext; the default writes a new
+  encrypted vault.
+
 ## Reporting
 
 Please report vulnerabilities privately to andy@dixon.cx.

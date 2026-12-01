@@ -47,3 +47,19 @@ session, so a later close or `fsync` can retry once space is freed. At a
 normal unmount, drafts that still cannot be saved are dropped and their
 own objects deleted, since no record could ever name them. After an
 emergency lock or a crash they stay, unreferenced, as in the table above.
+
+## VAULT 3
+
+| Interrupted during | Left behind | Effect | Clean-up |
+|---|---|---|---|
+| writing chunks or pages | unreachable objects with this key's tag | none; the last commit is current | `vault gc` |
+| writing the root's temporary file | `.pending-*` in a shard | none | `vault gc` removes temporaries |
+| the root rename itself | old or new slot, never a mix | that commit or the one before | none |
+| a damaged newer root slot | – | the older slot is used | none; the next commit rewrites it |
+| both slots or pages damaged | – | `vault` reports corruption | `vault recover` |
+| `vault gc` | some unreachable objects remain | none | run it again |
+| `vault upgrade` | see MIGRATION_RECOVERY.md | | |
+
+Tested: `src/v3/vault/tests.rs` (damaged newer root falls back,
+conflicting writers, revocation before commit), `tests/mount.rs`
+(`vault3_mount`: emergency revoke keeps committed data only).

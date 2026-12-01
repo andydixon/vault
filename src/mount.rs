@@ -44,7 +44,7 @@ use crate::error::{Error, Result};
 use crate::platform::ipc;
 use crate::sentinel::{Options, Status as Prot};
 use crate::session::{Phase, Reason, Session};
-use crate::store::{MARKER_CONTENT, MARKER_NAME, Store};
+use crate::store::Store;
 use crate::vfs::{E, R, Vfs};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -684,7 +684,7 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
     // Out of the caller's session, so closing its terminal does not end us.
     #[cfg(unix)]
     let _ = rustix::process::setsid();
-    if std::fs::read(vault.join(MARKER_NAME)).ok().as_deref() != Some(MARKER_CONTENT) {
+    if crate::v3::detect(vault).is_err() {
         crate::bail!("{} is not a vault; run vault init", vault.display());
     }
     // Before the key: a busy vault is refused, never waited for. Writable
@@ -722,17 +722,29 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
         ))
     };
     crate::platform::memory::lock_region(reauth.expose()).map_err(key_mem)?;
-    let store = Store::open(
-        vault,
-        id,
-        Arc::new(crate::pipeline::Pool::new(crate::pipeline::Pool::default_workers())),
-    )?;
-    store.lock_key_memory().map_err(key_mem)?;
-    if o.forensic {
-        store.set_no_atime();
+    let vfs = match crate::v3::detect(vault)? {
+        crate::v3::Format::V3 { id: vid } => {
+            let mut v = crate::v3::Vault::open(vault, vid, &id, None)?;
+            v.keys().lock_memory().map_err(key_mem)?;
+            v.read_only = !o.writable;
+            drop(id);
+            Vfs::new_v3(v, o.writable)
+        }
+        crate::v3::Format::V2 => {
+            let store = Store::open(
+                vault,
+                id,
+                Arc::new(crate::pipeline::Pool::new(crate::pipeline::Pool::default_workers())),
+            )?;
+            store.lock_key_memory().map_err(key_mem)?;
+            if o.forensic {
+                store.set_no_atime();
+            }
+            let cat = store.catalogue()?;
+            Vfs::new(store, cat, o.cache, o.dirty, o.writable)
+        }
     }
-    let cat = store.catalogue()?;
-    let vfs = Vfs::new(store, cat, o.cache, o.dirty, o.writable).map_err(|e| Error::new(format!("cannot set up plaintext memory: {e}")))?;
+    .map_err(|e| Error::new(format!("cannot set up plaintext memory: {e}")))?;
     let mem = vfs.memory();
     if o.locked_buffers && !mem.locked {
         crate::bail!(
@@ -742,6 +754,7 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
         );
     }
     let hidden = vfs.hidden;
+    let gate = vfs.gate();
     let vfs = Arc::new(Mutex::new(vfs));
     // Drops decrypted data without waiting for a request in progress.
     let clear = |v: &Mutex<Vfs>| {
@@ -757,6 +770,10 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
         let tx = tx.clone();
         Arc::new(move |r| {
             session.revoke(r);
+            // VAULT 3: no commit is published from now on, without waiting.
+            if let Some(g) = &gate {
+                g.revoke();
+            }
             let _ = tx.send(Msg::Wake);
         })
     };
@@ -798,9 +815,13 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
     let (uid, gid) = (0, 0);
     let ready = Arc::new(std::sync::Condvar::new());
     let (ahead, jobs) = std::sync::mpsc::sync_channel::<crate::vfs::Fetch>(1);
-    {
+    // VAULT 3 reads under the lock and plans no fetches: no thread.
+    let v2_store = {
+        let v = vfs.lock().unwrap_or_else(|e| e.into_inner());
+        v.is_v2().then(|| v.store())
+    };
+    if let Some(store) = v2_store {
         let (vfs, ready, session) = (Arc::clone(&vfs), Arc::clone(&ready), Arc::clone(&session));
-        let store = vfs.lock().unwrap_or_else(|e| e.into_inner()).store();
         std::thread::Builder::new()
             .name("read-ahead".into())
             .spawn(move || {

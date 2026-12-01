@@ -109,6 +109,14 @@ impl Keys {
         }
     }
 
+    /// Keeps the purpose keys out of swap (mounts).
+    pub fn lock_memory(&self) -> std::io::Result<()> {
+        for k in [&self.root, &self.page, &self.chunk, &self.owner, &self.dedup] {
+            crate::platform::memory::lock_region(k.expose())?;
+        }
+        Ok(())
+    }
+
     fn key(&self, c: Class) -> &SecretArray<32> {
         match c {
             Class::Root => &self.root,

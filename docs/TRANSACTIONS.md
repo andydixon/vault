@@ -55,3 +55,43 @@ forking.
 
 Multi-file transactions, `O_DIRECT`-style partial durability, file locks
 shared with other machines, and version history (see `STORAGE_FORMAT.md`).
+
+## VAULT 3
+
+One commit point per transaction: the durable rename of a root slot.
+
+1. Dirty chunks are encrypted and written as new objects (never over an
+   existing name); chunk maps and the metadata tree are written as new
+   pages, bottom up.
+2. Every shard directory that received an entry is synced.
+3. On the first commit of a key, its two key records are written.
+4. The root (generation g+1, tree root, counters, settings) is written to
+   a temporary file, synced, renamed over slot (g+1) mod 2, and the shard
+   is synced. Before the rename, the slots are re-read: if the newest
+   generation is no longer the one this view started from, the commit is
+   refused ("another process changed this vault").
+5. In a mount, the rename happens only after passing the session's
+   publication gate (`Gate::enter`): revocation closes the gate without
+   waiting, so a commit either was decided before revocation (and
+   completes) or is refused.
+
+A crash before step 4's rename leaves the previous root current and some
+unreachable objects (reclaimed by `vault gc`); after it, the new root.
+Recovery needs no replay: opening reads both slots and takes the valid
+one with the higher generation, so a torn or damaged newer slot falls back
+to the previous commit.
+
+**Why there is no separate write-ahead journal.** Everything a commit
+needs is written before the one rename that makes it visible, so there is
+nothing to redo or undo; unreachable objects are provably this key's
+(owner tag) and harmless. Multi-step operations that span commits record
+their progress in the tree (upgrade import state, the scrub cursor) or
+are idempotent (restore takes a protective snapshot first; gc can stop
+anywhere). The spec's journal requirements (bounded records, no replay
+across vaults or keys, unambiguous commit point, idempotent recovery) are
+met by this design rather than by a journal file, which would also be an
+extra, identifiable object.
+
+Filesystem assumptions: rename is atomic and durable after the directory
+is synced; `fsync` reaches stable storage. See FILESYSTEM_COMPATIBILITY.md
+for where that fails.

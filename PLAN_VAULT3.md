@@ -79,17 +79,17 @@ no history, snapshots, backups, recovery tool or upgrade path.
 |---|---|---|
 | 0 | assessment, this plan | done |
 | 1 | format and cryptographic design, leakage analysis (vectors with stage 3) | done (design; review outstanding) |
-| 2 | storage engine API, format detection, VAULT 2 adapter | not started |
-| 3 | object engine: chunks, manifests, sparse files, range reads | not started |
-| 4 | metadata B+tree, persistent directories, transactions, recovery | not started |
-| 5 | Sentinel publish gate, VFS adapter, mounts | not started |
-| 6 | compression, deduplication, accounting, quotas | not started |
-| 7 | Time Machine: snapshots, versions, recycle bin | not started |
-| 8 | Observatory: statistics, metrics, scrub, garbage collection | not started |
-| 9 | backups | not started |
-| 10 | Lifeboat | not started |
-| 11 | upgrade from VAULT 2 | not started |
-| 12 | CLI parity and desktop | not started |
+| 2 | storage engine API, format detection, VAULT 2 adapter | done (detection, dispatch, capability table; no single engine trait, see docs/STORAGE_ARCHITECTURE.md) |
+| 3 | object engine: chunks, manifests, sparse files, range reads | done |
+| 4 | metadata B+tree, persistent directories, transactions, recovery | done |
+| 5 | Sentinel publish gate, VFS adapter, mounts | done (mount on Linux, both backends, tested; snapshot mount not implemented; other platforms unverified) |
+| 6 | compression, deduplication, accounting, quotas | done (quotas, compression, per-key dedup; evaluation numbers outstanding, stage 13) |
+| 7 | Time Machine: snapshots, versions, recycle bin | done (CLI; desktop views outstanding) |
+| 8 | Observatory: statistics, metrics, scrub, garbage collection | done (CLI; desktop views outstanding) |
+| 9 | backups | done |
+| 10 | Lifeboat | done |
+| 11 | upgrade from VAULT 2 | done |
+| 12 | CLI parity and desktop | CLI done; desktop not started |
 | 13 | hardening: fuzzing, crash tests, leakage review, benchmarks | not started |
 | 14 | release: builds, docs, report | not started |
 

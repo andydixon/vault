@@ -17,12 +17,16 @@ struct Env {
 
 impl Env {
     fn new(tag: &str) -> Env {
+        Env::with(tag, &["init", "--filler", "0"])
+    }
+
+    fn with(tag: &str, init: &[&str]) -> Env {
         let dir = std::env::temp_dir().join(format!("vault-mount-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("m")).unwrap();
         let e = Env { dir };
         assert!(e.vault(&["genkey"]).status.success());
-        assert!(e.vault(&["init", "--filler", "0"]).status.success());
+        assert!(e.vault(init).status.success());
         e
     }
 
@@ -603,4 +607,62 @@ fn killed_worker_leaves_old_or_new_version() {
         }
     }
     eprintln!("crash rounds: old version {} times, new version {} times", saw.0, saw.1);
+}
+
+/// VAULT 3 through a real mount: directories persist (empty ones too),
+/// small writes into a large file, rename over, unlink while open, and an
+/// emergency unmount that loses only what was not yet committed.
+#[test]
+fn vault3_mount() {
+    use std::io::{Seek, SeekFrom, Write};
+    if !fuse_available() {
+        return common::skip("FUSE is not available");
+    }
+    let e = Env::with("v3", &["init", "--format", "3"]);
+    std::fs::write(e.dir.join("keep.txt"), b"keep me\n").unwrap();
+    assert!(e.vault(&["add", "keep.txt"]).status.success());
+    let o = e.vault(&["mount", "m", "--for", "10m"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let m = e.m();
+    std::fs::create_dir_all(m.join("a/empty")).unwrap();
+    let big: Vec<u8> = (0..6_000_000u32).map(|i| (i * 7 % 253) as u8).collect();
+    std::fs::write(m.join("a/big.bin"), &big).unwrap();
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).open(m.join("a/big.bin")).unwrap();
+        f.seek(SeekFrom::Start(3_000_000)).unwrap();
+        f.write_all(b"HELLO").unwrap();
+        f.sync_all().unwrap();
+    }
+    let mut big2 = big.clone();
+    big2[3_000_000..3_000_005].copy_from_slice(b"HELLO");
+    assert_eq!(std::fs::read(m.join("a/big.bin")).unwrap(), big2);
+    std::fs::write(m.join("a/.x.swp"), b"two").unwrap();
+    std::fs::write(m.join("a/x"), b"one").unwrap();
+    std::fs::rename(m.join("a/.x.swp"), m.join("a/x")).unwrap();
+    assert_eq!(std::fs::read(m.join("a/x")).unwrap(), b"two");
+    let mut f = std::fs::File::open(m.join("keep.txt")).unwrap();
+    std::fs::remove_file(m.join("keep.txt")).unwrap();
+    let mut s = String::new();
+    f.read_to_string(&mut s).unwrap();
+    assert_eq!(s, "keep me\n");
+    drop(f);
+    std::fs::rename(m.join("a"), m.join("b")).unwrap();
+    assert!(e.vault(&["unmount", "m"]).status.success());
+    assert!(wait_unmounted(&m, Duration::from_secs(5)));
+    assert_eq!(String::from_utf8(e.vault(&["ls", "b"]).stdout).unwrap(), "big.bin\nempty/\nx\n");
+    assert_eq!(get(&e, "b/big.bin"), big2);
+    assert!(String::from_utf8(e.vault(&["trash"]).stdout).unwrap().contains("keep.txt"));
+
+    // Committed survives an emergency unmount; an unclosed write does not.
+    assert!(e.vault(&["mount", "m"]).status.success());
+    std::fs::write(m.join("committed"), b"yes").unwrap();
+    let mut open = std::fs::File::create(m.join("uncommitted")).unwrap();
+    open.write_all(b"half").unwrap();
+    // Over the socket: a child process would inherit `open` and close it.
+    let reply = vault::mount::control(&std::fs::canonicalize(e.m()).unwrap(), "emergency").unwrap();
+    assert_eq!(reply, "ok");
+    drop(open);
+    assert!(wait_unmounted(&m, Duration::from_secs(5)));
+    assert_eq!(get(&e, "committed"), b"yes");
+    assert_eq!(get(&e, "uncommitted"), b"", "created, but the data was never committed");
 }

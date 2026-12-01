@@ -49,3 +49,12 @@ The same types run everywhere through a small per-OS layer
   There is no dump exclusion and no way to stop a process of the same
   user reading memory: `not-debuggable` is reported unsupported.
   Unverified.
+
+## VAULT 3 gaps
+
+In a VAULT 3 mount the purpose keys are locked in memory. Dirty chunk
+buffers, the decrypted page cache and zstd's working memory are ordinary
+heap memory: cleared on drop (zstd's excepted) but not locked, so they may
+reach swap. The maximum profile's locked-buffer check covers VAULT 2's
+arena only. Encrypted swap removes the risk; otherwise use VAULT 2 for the
+maximum profile until this is closed.
