@@ -74,34 +74,69 @@ Not started: pre-suspend revocation (logind `PrepareForSleep` inhibitor),
 screen lock, logout, hardware tethering, watchdog process separate from the
 worker, Windows named pipes.
 
-## Stage 4 — VFS (partial: read-only)
+## Stage 4 — VFS (partial)
 
-Done (`src/vfs.rs`): in-memory directory tree built once from the
+Done (`src/vfs.rs`): platform-independent `Vfs` with its own error enum
+for native adapters; in-memory namespace built once from the
 authenticated catalogue, inode per node for the session, name/folder
-collisions counted and reported (never silently hidden), range reads via a
-bounded LRU of decrypted objects (zeroed on eviction and on revocation).
+collisions counted and reported (never silently hidden, never replaced),
+range reads via a bounded LRU of decrypted objects (zeroed on eviction and
+on revocation); writes (stage 6).
 
-Not started: writes, persistent empty directories (needs format work),
-read-ahead tuning, request coalescing, cache profiles.
+Not started: persistent empty directories (needs format work), read-ahead
+tuning, request coalescing, cache profiles.
 
 ## Stage 5 — native mounts
 
 | Platform | Backend | Status |
 |---|---|---|
-| Linux | kernel FUSE via `fuser` 0.19 (pure Rust, `fusermount3`) | **done, read-only**; tested here |
+| Linux | kernel FUSE via `fuser` 0.19 (pure Rust, `fusermount3`) | **done, read/write and `--read-only`**; tested here |
 | FreeBSD | `fusefs` | not started (suspend-aware clock unverified) |
 | macOS | FSKit / macFUSE | not started |
 | Windows | WinFsp | not started |
 
-Linux mount: read-only, `nosuid,nodev`, owner-only (no `allow_other`),
+Linux mount: writable (exclusive vault lock) or `--read-only` (shared
+lock), `nosuid,nodev`, owner-only (no `allow_other`),
 `FOPEN_DIRECT_IO` so every read reaches the session check (no kernel page
 cache to outlive revocation; `mmap` may be refused by older kernels).
 
-## Stage 6 — transactional writes (not started)
+## Stage 6 — transactional writes (done on Linux)
 
-Plan: per-file encrypted staging (objects written under a fresh seed),
-commit by the existing record-then-remove order. Requires a writable mount
-to hold the exclusive lock; crash tests at each boundary before release.
+Done (`src/vfs.rs`, store primitives in `src/store/mod.rs`):
+
+- First change to a file starts a draft under a fresh object seed; committed
+  objects are never modified, so `cp` copies and open readers are isolated.
+- Changed objects live in memory (at most 2 × 4 MiB per file), then are
+  encrypted out as ordinary objects of the draft's seed: no plaintext
+  staging, files larger than RAM work.
+- Commit on every close (FUSE flush), `fsync`, and retried at a normal
+  unmount: all objects of the new version are written, the session is
+  checked, the new record is written, old records removed (synced), old
+  objects deleted only if no record and no open handle uses them.
+- Truncate (including into spilled objects), extend with zeros, O_TRUNC,
+  append, chmod and utimes (metadata-only changes share the objects),
+  create, unlink (open handles keep reading), rename with replace and
+  `RENAME_NOREPLACE`, folder rename (per file), mkdir/rmdir (session-only
+  empty folders); symlink, link, chown and `RENAME_EXCHANGE` refused.
+- Writable mounts hold the exclusive lock; `--read-only` keeps the shared.
+- Revocation (expiry, idle, sleep, emergency) discards unsaved drafts; no
+  commit is published after the session ends.
+
+Accepted by: `src/vfs/tests.rs` (create/commit/reopen, copy-on-write across
+objects with a shared `cp` copy, truncate then extend, spilled drafts,
+failed commit keeps the old version, unlink while open with reclaim,
+rename/replace/folder moves, hidden-name protection, metadata-only
+updates) and `tests/mount.rs` on real FUSE (appends, mid-file overwrite
+across an object boundary, editor temp-file-and-rename save, unlink while
+open, truncate, chmod, folder rename, symlink/link refused, no plaintext
+marker anywhere in the vault directory, persistence via `vault list`/`get`
+and a remount, emergency loses only uncommitted writes). Also checked by
+hand: `cp -r`, `sed -i`, `touch -d`, `truncate`, `rsync -a`, epoch mtimes.
+
+Crash recovery rests on the same ordering as `vault add`; it is covered by
+the failed-commit test, not by killing the helper at each boundary. Not
+done: tidying unreferenced objects left by an interrupted save (none are
+ever deleted automatically, by design), shared `mmap` writes (untested).
 
 ## Stage 8 — Vault Desktop (partial)
 
@@ -141,7 +176,7 @@ nothing here is claimed.
 
 ```
 vault mount DIR [--for 1h | --no-expiry] [--idle-timeout 15m]
-                [--max-life 8h] [--lock-on-sleep=false]
+                [--max-life 8h] [--lock-on-sleep=false] [--read-only]
 vault mounts
 vault extend DIR --for 30m
 vault unmount DIR|--all [--emergency]
@@ -152,10 +187,10 @@ vault unmount DIR|--all [--emergency]
 | Criterion | Status |
 |---|---|
 | Existing vaults and CLI keep working | done (full suite green) |
-| Native mount functional | Linux read-only only |
+| Native mount functional | Linux, read/write and read-only |
 | Read without full extraction | done |
-| Writes transactional | not started |
-| No plaintext staging files | done (read-only mount writes nothing) |
+| Writes transactional | done (Linux): copy-on-write, record-then-remove commit |
+| No plaintext staging files | done: drafts spill encrypted; tested with a marker |
 | Independent sessions per vault | done (one worker per mount) |
 | Countdown set before mounting, extendable | done (CLI) |
 | Expiry without GUI | done |

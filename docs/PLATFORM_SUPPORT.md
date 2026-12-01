@@ -5,7 +5,7 @@ and what has actually been run:
 
 | Platform | Backend | Mounts | Tested |
 |---|---|---|---|
-| Linux | kernel FUSE through `fuser` 0.19 (pure Rust; needs `fusermount3`) | read-only | yes: `tests/mount.rs` on Linux 7.0 x86-64 |
+| Linux | kernel FUSE through `fuser` 0.19 (pure Rust; needs `fusermount3`) | read/write (or `--read-only`) | yes: `tests/mount.rs` on Linux 7.0 x86-64 |
 | FreeBSD | `fusefs` | not built | no |
 | macOS | FSKit or macFUSE | not built | no |
 | Windows | WinFsp | not built | no |
@@ -22,8 +22,13 @@ not been verified, and the design requires failing closed until it is.
 
 | Capability | Status |
 |---|---|
-| Read-only mount | yes |
-| Read/write mount | no (see `PLAN.md`, stage 6) |
+| Read-only mount | yes (`--read-only`) |
+| Read/write mount | yes: copy-on-write per file, saved on close, `fsync` or unmount; crash leaves the old or new version |
+| Create, truncate, rename (replacing), unlink, mkdir, rmdir, chmod, utimes | yes |
+| Rename with `RENAME_EXCHANGE` | no (`EINVAL`) |
+| Symbolic links, hard links, device files, chown | no (`EPERM`) |
+| Empty folders | for the session only (the format stores files, not folders) |
+| Unlink or replace while open | yes: the open handle keeps reading the old data |
 | Random access reads | yes, per 4 MiB object |
 | Kernel page cache | off (`FOPEN_DIRECT_IO`), so revocation covers open files |
 | Memory-mapped access | depends on the kernel allowing `mmap` with direct I/O; not tested |

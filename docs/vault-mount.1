@@ -1,6 +1,6 @@
 .TH VAULT-MOUNT 1 "December 2026" "vault" "User Commands"
 .SH NAME
-vault-mount, vault-mounts, vault-extend, vault-unmount \- use the vault as a read-only folder for a limited time
+vault-mount, vault-mounts, vault-extend, vault-unmount \- use the vault as a folder for a limited time
 .SH SYNOPSIS
 .B vault mount
 .I DIR
@@ -11,6 +11,7 @@ vault-mount, vault-mounts, vault-extend, vault-unmount \- use the vault as a rea
 .RB [ \-\-max\-life
 .IR DURATION ]
 .RB [ \-\-lock\-on\-sleep=false ]
+.RB [ \-\-read\-only ]
 .br
 .B vault mounts
 .br
@@ -26,16 +27,17 @@ vault-mount, vault-mounts, vault-extend, vault-unmount \- use the vault as a rea
 .B mount
 asks for the passphrase (or uses the key remembered by
 .BR "vault unlock" ),
-then shows every file the key can open, read-only, under the empty
-directory \fIDIR\fR, which belongs to you and does not overlap the vault or
+then shows every file the key can open under the empty directory \fIDIR\fR, which belongs to you and does not overlap the vault or
 hold the key file. Linux only, through the kernel FUSE driver
 (\fBfusermount3\fR must be installed). Only you can see into the mount.
 .PP
 A helper process serves the mount. It receives the key over a pipe, is not
 debuggable by other processes and cannot dump core; if it cannot arrange
-that, the mount fails. While it runs it holds the vault lock, so commands
-that change the vault wait until it is unmounted. A mount that starts while
-another command is changing the vault fails at once rather than waiting.
+that, the mount fails. While it runs it holds the vault lock: a writable
+mount holds it exclusively, so every other vault command waits until it is
+unmounted; a \fB\-\-read\-only\fR mount shares it with other readers, so
+only commands that change the vault wait. A mount that starts while another
+command holds the lock fails at once rather than waiting.
 .PP
 The session ends, and the vault is unmounted, at the first of:
 .IP \(bu 2
@@ -63,18 +65,56 @@ same name cannot both be shown; the folder is, and
 .B mount
 says how many files are hidden. They remain reachable with
 .BR "vault get" .
+.SS Changing files
+Unless \fB\-\-read\-only\fR is given, files in the mount can be created,
+written, truncated, renamed, deleted, and have their permissions and
+modification time changed. Changes are copy-on-write: a changed file is
+kept, encrypted, under a new set of pieces, and the vault's record of the
+file is switched to the new version only when the file is closed (each
+\fBclose\fR(2), including by a child process that inherited it) or on
+\fBfsync\fR(2); a save that failed, for example for lack of space, is
+retried at the next close and at a normal unmount. The new version is stored in full
+first, then its record, then the old record is removed, and the old
+version's pieces are deleted last, unless a \fBvault cp\fR copy or a file
+still open in the mount uses them. A crash or power cut at any moment
+leaves either the old or the new version of each file, never a mixture;
+pieces of an unfinished version may remain on disk, unreferenced, as after
+an interrupted \fBvault add\fR.
+.PP
+Changed data is never written to disk unencrypted. Up to two changed 4 MiB
+pieces per file are held in the helper's memory; beyond that they are
+encrypted into the vault as they are written. Saving a changed file
+re-encrypts all of it, so small edits to very large files are slow.
+.PP
+When a session ends by its countdown, idle timeout, sleep or
+\fB\-\-emergency\fR, changes to files that are still open and have not
+been closed or synced are lost; the previous version stays. A normal
+\fBvault unmount\fR refuses while files are open, so it loses nothing.
+.PP
+A file deleted or replaced while open stays readable through the open
+handle until it is closed. Renaming a folder renames its files one at a
+time; if interrupted, some files carry the new name and some the old,
+none are lost. Folders exist only through the files in them: an empty
+folder created in the mount lasts until it is unmounted. Symbolic links,
+hard links, special files and changing the owner are refused. A name that
+would replace a file hidden by a folder of the same name is refused.
 .PP
 .B mounts
-lists your mounts and their time left.
+lists your mounts, whether each is writable, and their time left.
 .B extend
 adds \fIDURATION\fR, up to \fB\-\-max\-life\fR from the passphrase if that
 was given, and fails once a session has ended.
 .PP
 .B unmount
 unmounts normally, which fails while files in the mount are open.
-With \fB\-\-emergency\fR, access ends at once: every further read fails,
-even on files already open, and the mount is detached and its helper exits.
+With \fB\-\-emergency\fR, access ends at once: every further read or write
+fails, even on files already open, unsaved changes are lost, and the mount
+is detached and its helper exits.
 .SH OPTIONS
+.TP
+.B \-\-read\-only
+Mount without allowing changes; other commands may then read the vault
+while it is mounted.
 .TP
 .BI \-\-for " DURATION"
 Countdown for \fBmount\fR (default 1h), or time to add for \fBextend\fR.

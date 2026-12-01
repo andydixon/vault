@@ -15,7 +15,9 @@ reach the same code; `src/main.rs` only calls `cli::main`.
   mv(1)), `rm` (`-r`, asks unless `-f`), `unlock`/`lock`, hidden `__agent`.
 - `src/session.rs` - Sentinel's session engine: countdown, idle, sleep
   (`CLOCK_BOOTTIME` vs `CLOCK_MONOTONIC`), extensions, revoke-once.
-- `src/vfs.rs` - read-only tree from the catalogue; cached range reads.
+- `src/vfs.rs` - the platform-independent filesystem: tree from the
+  catalogue, cached range reads, copy-on-write drafts committed in the
+  crash-safe order (`src/vfs/tests.rs`); adapters map its `E` errors.
 - `src/mount.rs` - Linux FUSE mount (`fuser`, feature `mount`): hidden
   `__mount` helper, control socket; `mount`/`mounts`/`extend`/`unmount`.
 - `desktop/` - Vault Desktop (eframe/egui), a separate workspace member so

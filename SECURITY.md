@@ -97,16 +97,20 @@ timeout, a system sleep or `vault unmount`, and never resumes.
 While mounted:
 
 - **Who can read it**: you, and anything running as you. The FUSE mount is
-  owner-only (no `allow_other`), read-only, `nosuid`, `nodev`. Root can
+  owner-only (no `allow_other`), `nosuid`, `nodev`, and writable unless
+  `--read-only`; anything running as you can then also change or delete
+  files in the vault. Root can
   read it. A session limits *how long* access lasts, not *who* has it.
 - **The helper** is started like the agent (key over a pipe, passphrase
   variables removed, nothing secret in argv, its own session). Before the
-  key arrives it takes the vault lock shared without waiting, sets the core
+  key arrives it takes the vault lock without waiting (exclusive when
+  writable, shared when `--read-only`), sets the core
   limit to zero and, on Linux, `PR_SET_DUMPABLE` 0; any failure ends it.
   The seed passes through a locked page, but the derived key objects then
   live in ordinary heap memory, **not** locked against swapping, as in
   every other command. Decrypted file pieces (up to eight 4 MiB objects)
-  are cached in ordinary memory and zeroed when evicted or on revocation.
+  are cached in ordinary memory and zeroed when evicted or on revocation,
+  as are changed pieces not yet saved (up to two per file being written).
 - **Time** is `CLOCK_BOOTTIME`: it includes sleep and ignores wall-clock
   changes. Every request is checked against it, and a read is checked again
   before its plaintext is returned, so expiry does not depend on a timer
@@ -130,6 +134,20 @@ While mounted:
 - **Integrity**: each piece read is authenticated whole and bound to its
   file and position; a range read does not authenticate the rest of the
   file, as `vault get` does.
+- **Writes** are copy-on-write under a fresh object seed, so committed
+  pieces are never modified and a `vault cp` copy never sees another
+  file's changes. Changed pieces beyond the in-memory limit are encrypted
+  into the vault as ordinary objects (fresh key and nonce, padded, epoch
+  mtime) before any record names them: no plaintext is written. A save
+  (close or `fsync`; retried at a normal unmount if it failed) writes the whole new version, checks
+  the session, writes the new record, removes the old record (synced),
+  then deletes the old objects only if no other record and no open handle
+  uses them: the same crash-safe order as `vault add`. A crash leaves the
+  old or the new version and possibly unreferenced objects, which nothing
+  deletes automatically. Session end other than a normal unmount discards
+  unsaved changes rather than saving after revocation. Saving re-encrypts
+  the whole file, so an observer of the storage sees a full new set of
+  objects per save, as with `vault add`.
 
 ## Filesystem safety
 
