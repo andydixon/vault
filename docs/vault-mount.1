@@ -207,6 +207,18 @@ stays readable to it. The key is locked in the helper's memory; plaintext
 buffers are locked when the locked-memory limit allows (\fBvault doctor\fR
 says whether it does). Anything running as you can read the mount while it
 is mounted.
+.SH SECURITY KEYS
+With
+.B \-\-require\-device
+naming a key registered with
+.BR "vault devices register NAME \-\-fido" ,
+the mount asks for a touch when it starts, then checks a signature every
+.B \-\-verify\-every
+.I DURATION
+(60s standard, 15s otherwise), each answer due within
+.B \-\-verify\-deadline
+.I DURATION
+(5s). A missing, late or wrong answer locks the mount.
 .SH ENVIRONMENT
 .TP
 .B VAULT_MOUNT_BACKEND

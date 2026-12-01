@@ -179,12 +179,23 @@ Info.plist (assembled on Linux with the Linux binary). **Not run**: any
 macOS or Windows build (no Mac or Windows host here), notarisation,
 installers (MSI/DMG/pkg), linux-aarch64 (needs zig).
 
-## Stage 7 — OS events (done on Linux)
+## Stage 7 — OS events and tethering (done on Linux)
 
-See stage 3: logind events and USB tethering on Linux; on macOS and
-Windows, polled screen lock, session switching and input idle
-(`sentinel/screen.rs`, **unverified**). No notice before suspend there
-(caught on resume); USB tethering is Linux only.
+See stage 3: logind events and USB tethering on Linux. On macOS and
+Windows: polled screen lock, session switching and input idle
+(`sentinel/screen.rs`), a notice before suspend (`platform/power.rs`:
+`IORegisterForSystemPower`, `PowerRegisterSuspendResumeNotification`) and
+USB presence tethering from IOKit or SetupAPI (`platform/usbdev.rs`); all
+**unverified**. FreeBSD: no tethering, no suspend notice.
+
+Authenticated tethering with a FIDO2 security key on Linux
+(`sentinel/fido.rs`): enrolment by `makeCredential`, a touch at mount,
+then silent assertions over fresh mount-bound challenges, verified with
+P-256, with interval and deadline options. Unit-tested against a software
+authenticator; **never run against a physical key**. Not done: keys with a
+PIN, YubiKey OTP challenge-response, PIV, HID access on macOS and Windows,
+and hardware-bound key unlocking (`hmac-secret`), which would change the
+frozen key file format and needs its own design review.
 
 ## Stage 10 — storage optimisation (design only)
 

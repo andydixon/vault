@@ -1,6 +1,6 @@
 .TH VAULT-DEVICES 1 "December 2026" "vault" "User Commands"
 .SH NAME
-vault-devices \- USB devices a mount can depend on
+vault-devices \- devices a mount can depend on
 .SH SYNOPSIS
 .B vault devices list
 .RB [ \-\-json ]
@@ -8,6 +8,11 @@ vault-devices \- USB devices a mount can depend on
 .B vault devices register
 .I NAME
 .RI [ PORT | ID ]
+.RB [ \-\-yes ]
+.br
+.B vault devices register
+.I NAME
+.B \-\-fido
 .RB [ \-\-yes ]
 .br
 .B vault devices remove
@@ -24,12 +29,24 @@ NAME locks the mount the moment it is removed. With several devices
 attached, name one by its port or identifier. Devices without a serial
 number cannot be registered.
 .PP
+.B register \-\-fido
+makes a new credential on the one attached FIDO2 security key (touch it
+when it flashes) and records its public key under NAME. A mount requiring
+it checks a signature over a fresh challenge at the start (with a touch)
+and every
+.B \-\-verify\-every
+(silently). Linux only.
+.PP
 .B remove
 forgets a registered device.
 .SH SECURITY
-Only presence is checked, by vendor, product and serial number. Anyone can
-build a device that reports the same numbers: this guards against walking
-away from the computer, not against an attacker. Linux only.
+For a USB device only presence is checked, by vendor, product and serial
+number. Anyone can build a device that reports the same numbers: this
+guards against walking away from the computer, not against an attacker.
+Linux, macOS and Windows (the last two untested). A security key registered
+with
+.B \-\-fido
+proves possession of its private key at every check.
 .SH FILES
 .I $XDG_CONFIG_HOME/vault/devices.json
 (default

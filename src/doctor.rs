@@ -160,11 +160,19 @@ fn platform(v: &mut Vec<Check>) {
             ),
         },
     );
-    v.push(check(
-        "hardware-authentication",
-        Status::Unsupported,
-        "cryptographic proof from a security key (FIDO2, challenge-response, PIV) is not implemented; tethering checks presence only",
-    ));
+    #[cfg(feature = "mount")]
+    v.push(match crate::sentinel::fido::devices().len() {
+        0 => check(
+            "hardware-authentication",
+            Status::Unsupported,
+            "no FIDO2 security key is attached or readable (/dev/hidraw*); YubiKey challenge-response and PIV are not implemented",
+        ),
+        n => check(
+            "hardware-authentication",
+            Status::Active,
+            format!("{n} FIDO2 security key(s) readable: vault devices register NAME --fido for signature-checked tethering"),
+        ),
+    });
     v.push(check(
         "watchdog",
         Status::Active,
@@ -270,7 +278,7 @@ fn platform(v: &mut Vec<Check>) {
         v.push(check(
             "sleep-monitoring",
             Status::Unverified,
-            "no notice before suspend here; a sleep is caught on resume from the clocks (untested on this platform)",
+            "the system's suspend notice locks mounts first, and a sleep is caught on resume from the clocks (untested on this platform)",
         ));
     }
     #[cfg(not(feature = "mount"))]
@@ -284,10 +292,24 @@ fn platform(v: &mut Vec<Check>) {
             "keys and plaintext buffers are locked with mlock within the locked-memory limit (untested on this platform)"
         },
     ));
+    #[cfg(feature = "mount")]
+    v.push(if crate::sentinel::usb::supported() {
+        check(
+            "device-monitoring",
+            Status::Unverified,
+            "attached USB devices are listed twice a second for tethering (presence only; untested on this platform)",
+        )
+    } else {
+        check(
+            "device-monitoring",
+            Status::Unsupported,
+            "attached USB devices cannot be listed on this system",
+        )
+    });
     v.push(check(
-        "device-monitoring",
+        "hardware-authentication",
         Status::Unsupported,
-        "USB tethering is available on Linux only",
+        "security-key tethering (FIDO2) is available on Linux only",
     ));
 }
 

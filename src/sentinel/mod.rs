@@ -25,10 +25,12 @@ use crate::session::{ExtendRule, IdleSource, Policy};
 use std::time::Duration;
 
 #[cfg(all(feature = "mount", target_os = "linux"))]
+pub mod fido;
+#[cfg(all(feature = "mount", target_os = "linux"))]
 pub mod logind;
 #[cfg(all(feature = "mount", not(target_os = "linux")))]
 pub mod screen;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", feature = "mount"))]
 pub mod usb;
 #[cfg(feature = "mount")]
 pub mod watchdog;
@@ -90,6 +92,10 @@ pub struct Options {
     pub locked_buffers: bool,
     /// Record events in the activity log (`crate::activity`).
     pub log: bool,
+    /// A security-key tether: how often it is checked, and how long each
+    /// answer may take.
+    pub verify_every: Duration,
+    pub verify_deadline: Duration,
 }
 
 /// `--cache` presets by use, in decrypted objects of up to 4 MiB.
@@ -134,6 +140,8 @@ impl Options {
             dirty,
             locked_buffers: locked,
             log: profile == Profile::Standard,
+            verify_every: Duration::from_secs(if profile == Profile::Standard { 60 } else { 15 }),
+            verify_deadline: Duration::from_secs(5),
         }
     }
 
@@ -173,6 +181,8 @@ impl Options {
             format!("dirty={}", self.dirty),
             format!("locked={}", self.locked_buffers as u8),
             format!("log={}", self.log as u8),
+            format!("verify={}", self.verify_every.as_nanos() as u64),
+            format!("vdeadline={}", self.verify_deadline.as_nanos() as u64),
         ];
         if let Some(dev) = &self.device {
             v.push(format!("device={}", crate::store::hex(dev.as_bytes())));
@@ -210,6 +220,8 @@ impl Options {
                 "dirty" => o.dirty = n().filter(|&n| n <= 64)? as usize,
                 "locked" => o.locked_buffers = flag()?,
                 "log" => o.log = flag()?,
+                "verify" => o.verify_every = Duration::from_nanos(n().filter(|&n| n > 0)?),
+                "vdeadline" => o.verify_deadline = Duration::from_nanos(n().filter(|&n| n > 0)?),
                 "device" => o.device = Some(String::from_utf8(unhex(v)?).ok()?),
                 _ => return None,
             }

@@ -12,4 +12,8 @@ pub mod fuse3;
 pub mod ipc;
 pub mod lock;
 pub mod memory;
+#[cfg(feature = "mount")]
+pub mod power;
 pub mod term;
+#[cfg(feature = "mount")]
+pub mod usbdev;

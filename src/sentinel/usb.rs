@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Presence-only USB tethering (Linux): a registered device must stay
-//! attached while a vault is mounted.
+//! Presence-only USB tethering: a registered device must stay attached
+//! while a vault is mounted. (Proof of possession of a security key is
+//! `fido.rs`.)
 //!
-//! Devices are identified by vendor ID, product ID and serial number from
-//! sysfs (`/sys/bus/usb/devices`). **These identifiers are not secret and
+//! Devices are identified by vendor ID, product ID and serial number: from
+//! sysfs (`/sys/bus/usb/devices`) on Linux, IOKit on macOS and SetupAPI on
+//! Windows (`platform::usbdev`; those two unverified). **These identifiers are not secret and
 //! can be copied by a device built to imitate another**; presence of a
 //! matching device proves nothing cryptographically. It protects against
 //! the device (and so its owner) walking away, not against a forger.
 //!
-//! Removal is noticed from kernel uevents (a netlink socket, no udev daemon
-//! needed), confirmed against sysfs, and re-checked at least once a second
-//! in case an event is missed. A device that is present but deauthorised
-//! (`authorized` 0) counts as absent. Reinsertion never unlocks anything.
+//! On Linux removal is noticed from kernel uevents (a netlink socket, no
+//! udev daemon needed), confirmed against sysfs, and re-checked at least
+//! once a second in case an event is missed; a device that is present but
+//! deauthorised (`authorized` 0) counts as absent. Elsewhere the device
+//! list is read twice a second; failing to read it counts as removal.
+//! Reinsertion never unlocks anything.
+
+// The sysfs reader is Linux's; elsewhere only its tests use it.
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 use crate::error::{Error, Result};
 use std::path::{Path, PathBuf};
@@ -142,8 +149,56 @@ pub fn list_in(root: &Path) -> Vec<Device> {
 
 pub const SYSFS: &str = "/sys/bus/usb/devices";
 
+#[cfg(target_os = "linux")]
 pub fn list() -> Vec<Device> {
     list_in(Path::new(SYSFS))
+}
+
+/// Whether attached devices can be listed here at all.
+pub fn supported() -> bool {
+    cfg!(target_os = "linux") || from_platform().is_some()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn list() -> Vec<Device> {
+    from_platform().unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+fn from_platform() -> Option<Vec<Device>> {
+    None
+}
+
+/// The platform's list (`platform::usbdev`), described as sysfs would.
+#[cfg(not(target_os = "linux"))]
+fn from_platform() -> Option<Vec<Device>> {
+    let raw = crate::platform::usbdev::enumerate()?;
+    let mut out: Vec<Device> = raw
+        .into_iter()
+        .map(|d| Device {
+            capabilities: if d.vendor == YUBICO { vec!["yubikey"] } else { Vec::new() },
+            port: d.port,
+            vendor: d.vendor,
+            product: d.product,
+            serial: d.serial,
+            manufacturer: d.manufacturer,
+            model: d.model,
+            authorized: true,
+        })
+        .collect();
+    out.sort_by(|a, b| a.port.cmp(&b.port));
+    Some(out)
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+const YUBICO: u16 = 0x1050;
+
+/// Whether `id` is attached (and, on Linux, authorised) now.
+pub fn present(id: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    return present_in(Path::new(SYSFS), id);
+    #[cfg(not(target_os = "linux"))]
+    return from_platform().is_some_and(|l| l.iter().any(|d| d.id().as_deref() == Some(id)));
 }
 
 /// Whether a device with identifier `id` is attached and authorised.
@@ -214,9 +269,36 @@ pub fn uevent_matters(msg: &[u8]) -> bool {
 }
 
 /// Watches for removal of `id` until it is gone, then calls `gone` once.
-/// Returns an error if the device is absent now or the kernel event
-/// socket cannot be opened; then the protected mount must be refused.
-pub fn watch(root: PathBuf, id: String, gone: Box<dyn Fn() + Send>) -> Result<()> {
+/// Returns an error if the device is absent now or cannot be watched;
+/// then the protected mount must be refused.
+#[cfg(not(target_os = "linux"))]
+pub fn watch(id: String, gone: Box<dyn Fn() + Send>) -> Result<()> {
+    if !supported() {
+        crate::bail!("attached devices cannot be listed on this system");
+    }
+    if !present(&id) {
+        crate::bail!("the required device is not attached");
+    }
+    std::thread::Builder::new()
+        .name("usb-tether".into())
+        .spawn(move || {
+            while present(&id) {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            gone();
+        })
+        .map_err(|e| Error::new(format!("cannot watch devices: {e}")))?;
+    Ok(())
+}
+
+/// As above, on Linux, against the sysfs tree at `root`.
+#[cfg(target_os = "linux")]
+pub fn watch(id: String, gone: Box<dyn Fn() + Send>) -> Result<()> {
+    watch_in(PathBuf::from(SYSFS), id, gone)
+}
+
+#[cfg(target_os = "linux")]
+pub fn watch_in(root: PathBuf, id: String, gone: Box<dyn Fn() + Send>) -> Result<()> {
     use rustix::net::{AddressFamily, SocketType, netlink};
     if !present_in(&root, &id) {
         crate::bail!("the required device is not attached");
@@ -317,16 +399,17 @@ mod tests {
         assert!(!uevent_matters(b""));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn watch_reports_removal() {
         let t = TempDir::new("usb-watch");
         fake(&t.0, "1-1", "1050", "0407", Some("7"), "03");
         assert!(
-            watch(t.0.clone(), "usb:1050:0407:8".into(), Box::new(|| {})).is_err(),
+            watch_in(t.0.clone(), "usb:1050:0407:8".into(), Box::new(|| {})).is_err(),
             "absent at start"
         );
         let (tx, rx) = std::sync::mpsc::channel();
-        watch(t.0.clone(), "usb:1050:0407:7".into(), Box::new(move || tx.send(()).unwrap())).unwrap();
+        watch_in(t.0.clone(), "usb:1050:0407:7".into(), Box::new(move || tx.send(()).unwrap())).unwrap();
         assert!(rx.recv_timeout(std::time::Duration::from_millis(1500)).is_err(), "still there");
         std::fs::remove_dir_all(t.0.join("1-1")).unwrap();
         rx.recv_timeout(std::time::Duration::from_secs(3))

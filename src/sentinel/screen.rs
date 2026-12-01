@@ -5,9 +5,11 @@
 //! session dictionary and event source) and Windows (the terminal-services
 //! session state and the last input time). Unverified on both.
 //!
-//! There is no notice before suspend here: a sleep is caught on resume by
-//! the session clocks (`sleep-on-resume`). Logging out ends the worker
-//! with the user's other processes.
+//! Before suspend the system notifies `platform::power` (Windows' suspend
+//! callback, macOS's system-power notifications; unverified), which
+//! revokes first; a sleep it misses is still caught on resume by the
+//! session clocks (`sleep-on-resume`). Logging out ends the worker with the
+//! user's other processes.
 
 use super::{Options, Status, Want};
 use crate::error::Result;
@@ -38,6 +40,12 @@ pub fn start(o: &Options, session: Arc<Session>, revoke: Wake) -> Result<Report>
         logout: Status::Unsupported,
         system_idle: off_or(o.policy.idle_source == IdleSource::System),
     };
+    if o.policy.lock_on_sleep {
+        let revoke = Arc::clone(&revoke);
+        if crate::platform::power::on_suspend(Box::new(move || revoke(Reason::Suspending))).is_ok() {
+            report.suspend = Status::Active;
+        }
+    }
     let screen = o.screen_lock != Want::Off && desktop::screen_locked().is_some();
     if o.screen_lock == Want::Required && !screen {
         crate::bail!("screen-lock monitoring is required but unavailable: the screen lock cannot be seen from this session");

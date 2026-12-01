@@ -39,8 +39,8 @@ use std::time::Duration;
 use vault::sentinel::Status as Prot;
 use zeroize::Zeroizing;
 
-/// Mounting is implemented for Linux only so far (docs/PLATFORM_SUPPORT.md).
-const SUPPORTED: bool = cfg!(target_os = "linux");
+/// Where mounting is built (docs/PLATFORM_SUPPORT.md: tested on Linux only).
+const SUPPORTED: bool = cfg!(any(target_os = "linux", windows, target_os = "macos"));
 /// The last entry means a custom number of minutes.
 const COUNTDOWNS: [(&str, u64); 10] = [
     ("5 minutes", 300),
@@ -162,7 +162,6 @@ struct Device {
 
 mod backend {
     use super::*;
-    #[cfg(target_os = "linux")]
     use vault::sentinel::usb;
 
     pub fn mounts() -> Vec<Row> {
@@ -199,11 +198,6 @@ mod backend {
         if let Some(c) = o.cache.and_then(vault::sentinel::parse_cache) {
             opts.cache = c;
         }
-        #[cfg(not(target_os = "linux"))]
-        if o.device.is_some() {
-            return Err("Requiring a device is available on Linux only.".into());
-        }
-        #[cfg(target_os = "linux")]
         if let Some(name) = &o.device {
             let list = usb::load(&usb::registry_path().map_err(s)?).map_err(s)?;
             opts.device = Some(usb::resolve(&list, name).ok_or_else(|| format!("No registered device {name:?}."))?);
@@ -246,7 +240,6 @@ mod backend {
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub fn devices() -> Result<Vec<Device>, String> {
         let reg = usb::load(&usb::registry_path().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let attached = usb::list();
@@ -274,7 +267,6 @@ mod backend {
         Ok(out)
     }
 
-    #[cfg(target_os = "linux")]
     pub fn register(name: &str, d: &Device) -> Result<String, String> {
         let path = usb::registry_path().map_err(|e| e.to_string())?;
         let mut reg = usb::load(&path).map_err(|e| e.to_string())?;
@@ -293,7 +285,6 @@ mod backend {
         Ok(format!("Registered {name}."))
     }
 
-    #[cfg(target_os = "linux")]
     pub fn unregister(name: &str) -> Result<String, String> {
         let path = usb::registry_path().map_err(|e| e.to_string())?;
         let mut reg = usb::load(&path).map_err(|e| e.to_string())?;
@@ -302,19 +293,30 @@ mod backend {
         Ok(format!("Removed {name}."))
     }
 
-    #[cfg(not(target_os = "linux"))]
-    const NO_DEVICES: &str = "USB tethering is available on Linux only.";
-    #[cfg(not(target_os = "linux"))]
-    pub fn devices() -> Result<Vec<Device>, String> {
-        Err(NO_DEVICES.into())
-    }
-    #[cfg(not(target_os = "linux"))]
-    pub fn register(_: &str, _: &Device) -> Result<String, String> {
-        Err(NO_DEVICES.into())
-    }
-    #[cfg(not(target_os = "linux"))]
-    pub fn unregister(_: &str) -> Result<String, String> {
-        Err(NO_DEVICES.into())
+    /// Makes a credential on the attached security key (one touch) and
+    /// registers it for authenticated tethering.
+    pub fn register_fido(name: &str) -> Result<String, String> {
+        #[cfg(target_os = "linux")]
+        {
+            let path = usb::registry_path().map_err(|e| e.to_string())?;
+            let mut reg = usb::load(&path).map_err(|e| e.to_string())?;
+            if name.is_empty() || reg.iter().any(|e| e.name == name) {
+                return Err("Choose a name no other device has.".into());
+            }
+            let (cred, description) = vault::sentinel::fido::enrol(&|| {}).map_err(|e| e.to_string())?;
+            reg.push(usb::Enrolled {
+                name: name.to_string(),
+                id: cred.encode(),
+                description,
+            });
+            usb::save(&path, &reg).map_err(|e| e.to_string())?;
+            Ok(format!("Registered {name} as a security key."))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = name;
+            Err("Security keys can be registered on Linux only.".into())
+        }
     }
 }
 
@@ -746,7 +748,7 @@ impl App {
             let note = if SUPPORTED {
                 "Files are saved into the vault when they are closed; while a vault is mounted writable, other vault commands wait. Closing this window does not end a mount: each locks itself on time, and unsaved changes are lost then."
             } else {
-                "Mounting is available on Linux only in this version (see docs/PLATFORM_SUPPORT.md). The command-line vault works here."
+                "Mounting is not available on this platform (see docs/PLATFORM_SUPPORT.md). The command-line vault works here."
             };
             ui.label(theme::muted(ui, note).small());
         });
@@ -938,7 +940,7 @@ impl App {
             ui.label(
                 theme::muted(
                     ui,
-                    "A mount can require a registered USB device and lock the moment it is removed. Only presence is checked: anyone can make a device that reports the same identifiers.",
+                    "A mount can require a registered device and lock the moment it is removed. A USB device is checked for presence only: anyone can make one that reports the same identifiers. A FIDO2 security key registered as such proves itself with a signature over a fresh challenge at every check.",
                 )
                 .small(),
             );
@@ -948,6 +950,16 @@ impl App {
                 ui.add(egui::TextEdit::singleline(&mut self.new_device_name).desired_width(160.0));
                 if ui.button("Refresh").clicked() {
                     self.devices = None;
+                }
+                let ok = !self.new_device_name.trim().is_empty() && self.task.is_none();
+                if ui
+                    .add_enabled(ok, egui::Button::new("Register security key"))
+                    .on_hover_text("Makes a new credential on the attached FIDO2 key: touch it when it flashes")
+                    .clicked()
+                {
+                    let n = self.new_device_name.trim().to_string();
+                    self.new_device_name.clear();
+                    self.run(ui.ctx(), move || backend::register_fido(&n));
                 }
             });
             ui.add_space(theme::SP[0]);

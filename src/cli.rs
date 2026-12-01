@@ -81,6 +81,8 @@ pub const USAGE: &str = "Usage:
     vault devices list [--json]     USB devices attached now
     vault devices register NAME [PORT]  enrol an attached device for
                                     --require-device (presence only)
+    vault devices register NAME --fido  enrol a FIDO2 security key
+                                    (signature checked; Linux)
     vault devices remove NAME       forget an enrolled device
     vault doctor [--json] [--bundle FILE]  what this system protects, and
                                     a support bundle to inspect and save
@@ -167,6 +169,9 @@ struct Flags {
     keep_older: bool,
     lock_on_screen_lock: Option<bool>,
     log: Option<bool>,
+    fido: bool,
+    verify_every: Option<i64>,
+    verify_deadline: Option<i64>,
 }
 
 enum FlagKind {
@@ -197,8 +202,9 @@ fn flag_kind(name: &str) -> Option<FlagKind> {
         | "log"
         | "repair"
         | "names"
-        | "keep-older" => FlagKind::Bool,
-        "for" | "ttl" | "timeout" | "idle-timeout" | "max-life" => FlagKind::Dur,
+        | "keep-older"
+        | "fido" => FlagKind::Bool,
+        "for" | "ttl" | "timeout" | "idle-timeout" | "max-life" | "verify-every" | "verify-deadline" => FlagKind::Dur,
         _ => return None,
     })
 }
@@ -236,6 +242,7 @@ impl Flags {
                     "repair" => &mut self.repair,
                     "names" => &mut self.names,
                     "keep-older" => &mut self.keep_older,
+                    "fido" => &mut self.fido,
                     "yes" => &mut self.yes,
                     "idle" => &mut self.idle,
                     "r" => &mut self.r,
@@ -250,6 +257,8 @@ impl Flags {
                     "for" | "ttl" => &mut self.ttl,
                     "idle-timeout" => &mut self.idle_timeout,
                     "max-life" => &mut self.max_life,
+                    "verify-every" => &mut self.verify_every,
+                    "verify-deadline" => &mut self.verify_deadline,
                     _ => &mut self.timeout,
                 } = Some(d);
             }
@@ -899,11 +908,12 @@ mod mounts {
         }
         o.writable = !f.read_only && !f.forensic;
         o.forensic = f.forensic;
-        #[cfg(not(target_os = "linux"))]
-        if f.require_device.is_some() {
-            crate::bail!("--require-device is available on Linux only; see docs/HARDWARE_TETHERING.md");
+        if let Some(t) = positive(f.verify_every, "verify-every")? {
+            o.verify_every = t;
         }
-        #[cfg(target_os = "linux")]
+        if let Some(t) = positive(f.verify_deadline, "verify-deadline")? {
+            o.verify_deadline = t;
+        }
         if let Some(d) = &f.require_device {
             use crate::sentinel::usb;
             let list = usb::load(&usb::registry_path()?)?;
@@ -917,6 +927,9 @@ mod mounts {
         let (key, dir) = (ctx.key()?, ctx.vault_dir()?);
         mount::check_mountpoint(mnt, &dir, &key)?;
         let id = key_identity(&key)?;
+        if o.device.as_deref().is_some_and(|d| d.starts_with("fido:")) {
+            say!("touch the security key when it flashes");
+        }
         let hidden = mount::start(&dir, mnt, &id, &o)?;
         id.close();
         let how = if o.forensic {
@@ -1180,9 +1193,12 @@ fn doctor(ctx: &Ctx) -> Result<()> {
 
 /// `vault devices list|register|remove`: presence-only USB tethering.
 fn devices(ctx: &Ctx, pos: &[String]) -> Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", feature = "mount"))]
     {
         use crate::sentinel::usb;
+        if !usb::supported() {
+            crate::bail!("attached devices cannot be listed on this system; see docs/HARDWARE_TETHERING.md");
+        }
         let reg = usb::registry_path()?;
         let mut list = usb::load(&reg)?;
         match pos.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -1224,6 +1240,31 @@ fn devices(ctx: &Ctx, pos: &[String]) -> Result<()> {
                         ));
                     }
                 }
+            }
+            ["register", name] if ctx.flags.fido => {
+                if list.iter().any(|e| e.name == name) {
+                    crate::bail!("a device is already registered as {name:?}");
+                }
+                #[cfg(all(target_os = "linux", feature = "mount"))]
+                {
+                    use crate::sentinel::fido;
+                    if !ctx.flags.yes {
+                        say!("register the attached FIDO2 security key as {name:?}? this makes a new credential on it (one touch)");
+                        if !stdin_is_terminal() || !crate::platform::term::confirm("Register it?")? {
+                            crate::bail!("not registered (use --yes to skip this question)");
+                        }
+                    }
+                    let (cred, description) = fido::enrol(&|| say!("touch the security key when it flashes"))?;
+                    list.push(usb::Enrolled {
+                        name: name.to_string(),
+                        id: cred.encode(),
+                        description,
+                    });
+                    usb::save(&reg, &list)?;
+                    say!("registered {name} (authenticated: each check is a signature over a fresh challenge)");
+                }
+                #[cfg(not(all(target_os = "linux", feature = "mount")))]
+                crate::bail!("security keys can be registered on Linux only; see docs/HARDWARE_TETHERING.md");
             }
             ["register", name] | ["register", name, _] => {
                 let attached = usb::list();
@@ -1269,14 +1310,14 @@ fn devices(ctx: &Ctx, pos: &[String]) -> Result<()> {
                 usb::save(&reg, &list)?;
                 say!("removed {name}");
             }
-            _ => crate::bail!("usage: vault devices list | register NAME [PORT] | remove NAME"),
+            _ => crate::bail!("usage: vault devices list | register NAME [PORT] | register NAME --fido | remove NAME"),
         }
         Ok(())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", feature = "mount")))]
     {
         let _ = (ctx, pos);
-        crate::bail!("device tethering is not supported on this platform yet; see docs/HARDWARE_TETHERING.md")
+        crate::bail!("device tethering needs a build with the mount feature; see docs/HARDWARE_TETHERING.md")
     }
 }
 

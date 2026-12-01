@@ -762,20 +762,29 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
     };
     let os = desktop::start(&o, Arc::clone(&session), Arc::clone(&revoke))?;
     let device = match &o.device {
-        #[cfg(target_os = "linux")]
+        Some(dev) if dev.starts_with("fido:") => {
+            #[cfg(target_os = "linux")]
+            {
+                use crate::sentinel::fido;
+                let cred = fido::Credential::decode(dev).ok_or("the registered security key is malformed")?;
+                // Every challenge is bound to this vault and mount point.
+                let binding = format!("{}\0{}", vault.display(), mnt.display());
+                let tether = fido::Tether::start(cred, binding.as_bytes(), o.verify_deadline)
+                    .map_err(|e| Error::new(format!("the required security key: {e}")))?;
+                let revoke = Arc::clone(&revoke);
+                tether.watch(o.verify_every, Box::new(move || revoke(Reason::DeviceRemoved)))?;
+                Prot::Active
+            }
+            #[cfg(not(target_os = "linux"))]
+            crate::bail!("security-key tethering is available on Linux only")
+        }
         Some(dev) => {
             use crate::sentinel::usb;
             let revoke = Arc::clone(&revoke);
-            usb::watch(
-                PathBuf::from(usb::SYSFS),
-                dev.clone(),
-                Box::new(move || revoke(Reason::DeviceRemoved)),
-            )
-            .map_err(|e| Error::new(format!("the required device: {e}")))?;
+            usb::watch(dev.clone(), Box::new(move || revoke(Reason::DeviceRemoved)))
+                .map_err(|e| Error::new(format!("the required device: {e}")))?;
             Prot::Active
         }
-        #[cfg(not(target_os = "linux"))]
-        Some(_) => crate::bail!("requiring a device is available on Linux only"),
         None => Prot::DisabledByUser,
     };
 

@@ -37,7 +37,7 @@ reported `unsupported` there (`platform/clock.rs`).
 | Session switch | logind `Active` false | `login session switched` | as screen lock |
 | Logout | logind `SessionRemoved`, `State` closing | `logged out` | `unsupported` |
 | System idle | logind `IdleHint`, every 2 s | idle timeout | refused (it was asked for) |
-| Device | kernel uevents plus a sysfs re-check every second | `required device removed` | refused (it was asked for) |
+| Device | kernel uevents plus a sysfs re-check every second (macOS, Windows: the device list twice a second); a FIDO2 key: a signed fresh challenge every `--verify-every` | `required device removed` | refused (it was asked for) |
 | Watchdog | separate process, ping every 5 s | `watchdog failed` | refused |
 
 On macOS and Windows (`sentinel/screen.rs`, unverified) the screen lock,

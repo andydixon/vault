@@ -49,19 +49,20 @@ run there. Treat it as unverified until it has.
 | Protection | Linux | macOS | Windows | FreeBSD |
 |---|---|---|---|---|
 | Countdown, idle, resume detection | tested (`CLOCK_BOOTTIME` vs `CLOCK_MONOTONIC`) | unverified (`CLOCK_MONOTONIC_RAW` vs `CLOCK_UPTIME_RAW`) | unverified (interrupt time vs unbiased interrupt time) | unverified: whether its clocks count suspended time is undocumented, so a sleep may go unnoticed (the countdown still holds) |
-| Lock before suspend | logind delay inhibitor, tested with a fake logind | no (caught on resume) | no (caught on resume) | no |
+| Lock before suspend | logind delay inhibitor, tested with a fake logind | `IORegisterForSystemPower`, unverified | suspend/resume notification callback, unverified | no (caught on resume where the clocks allow) |
 | Screen lock, switch | logind, tested (fake and `loginctl lock-session`) | polled from the window server session, unverified | polled from the terminal-services session state, unverified | no |
 | Logout | logind | the worker ends with the session | the worker ends with the session | – |
 | System idle | logind `IdleHint` | last input time, unverified | `GetLastInputInfo`, unverified | no |
-| USB presence tether | netlink + sysfs, tested by deauthorisation | no (`--require-device` refused) | no | no |
+| USB presence tether | netlink + sysfs, tested by deauthorisation | IOKit, polled, unverified | SetupAPI, polled, unverified | no (`--require-device` refused) |
+| Security-key tether (FIDO2 signatures) | hidraw, unit-tested against a software authenticator; no physical key tried | no | no | no |
 | Watchdog | tested (pidfd) | unverified (kill while still the parent) | unverified (process handle) | unverified |
 | Locked key and buffer memory, guard pages | tested (`mlock`, `mprotect`) | unverified (`mlock`) | unverified (`VirtualLock`, `VirtualProtect`) | unverified |
 | Not debuggable, no core dumps | tested (`PR_SET_DUMPABLE`, `RLIMIT_CORE`) | unverified (`PT_DENY_ATTACH`, `RLIMIT_CORE`) | no: a process of the same user can read memory; only the crash dialogue is off | unverified (`PROC_TRACE_CTL`) |
 
 A protection that is not available is reported as `unsupported` by
 `vault doctor` and `vault status --security`; a profile that requires one
-refuses to mount. The maximum profile requires a USB device and so mounts
-on Linux only.
+refuses to mount. The maximum profile requires a device, so it mounts
+only where tethering exists (tested on Linux only).
 
 ## Vault Desktop by platform
 
@@ -71,4 +72,4 @@ on Linux only.
 | Tray icon and menu | StatusNotifierItem and `com.canonical.dbusmenu`, tested against a stand-in watcher | `NSStatusItem`, unverified | `Shell_NotifyIconW`, unverified |
 | Emergency-lock shortcut | XDG GlobalShortcuts portal, tested against a stand-in portal | Carbon hot key Ctrl+Option+Shift+L, unverified | `RegisterHotKey` Ctrl+Alt+Shift+L, unverified |
 | Notifications | `org.freedesktop.Notifications` | `osascript`, unverified | tray balloon, unverified |
-| Device tethering page | yes | not available | not available |
+| Device tethering page | yes (USB and security keys) | USB, unverified | USB, unverified |

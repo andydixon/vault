@@ -34,6 +34,8 @@ jiff = "0.2"
 tar = { version = "0.4.46", default-features = false }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 ureq = { version = "3.4", default-features = false, features = ["rustls", "gzip"] }
+# FIDO2 assertion signatures (authenticated tethering).
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
 
 [features]
 default = ["system-roots", "mount"]
@@ -41,7 +43,7 @@ default = ["system-roots", "mount"]
 # the bundled Mozilla roots are used (for cross-built macOS binaries).
 system-roots = ["ureq/platform-verifier"]
 # FUSE mounts (`vault mount`) with Sentinel's monitors.
-mount = ["dep:fuser", "dep:zbus", "dep:libloading"]
+mount = ["dep:fuser", "dep:zbus", "dep:libloading", "dep:p256"]
 
 [dev-dependencies]
 aes = "0.9"
@@ -51,7 +53,7 @@ libc = "0.2"
 rustix = { version = "1.1.5", features = ["fs", "process", "mm", "termios", "event", "net", "stdio", "param", "time"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Memory", "Win32_Security", "Win32_System_WindowsProgramming", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_System_Pipes", "Win32_Security_Authorization", "Win32_System_RemoteDesktop", "Win32_UI_Input_KeyboardAndMouse"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_Memory", "Win32_Security", "Win32_System_WindowsProgramming", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Diagnostics_Debug", "Win32_System_Pipes", "Win32_Security_Authorization", "Win32_System_RemoteDesktop", "Win32_UI_Input_KeyboardAndMouse", "Win32_Devices_DeviceAndDriverInstallation", "Win32_System_Power", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.19", default-features = false, optional = true }
