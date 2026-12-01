@@ -11,9 +11,22 @@ vault-mount, vault-mounts, vault-extend, vault-unmount \- use the vault as a fol
 .RB [ \-\-max\-life
 .IR DURATION ]
 .RB [ \-\-lock\-on\-sleep=false ]
-.RB [ \-\-read\-only ]
+.RB [ \-\-read\-only " | " \-\-forensic ]
+.RB [ \-\-profile
+.IR NAME ]
+.RB [ \-\-idle\-source
+.IR SOURCE ]
+.RB [ \-\-lock\-on\-screen\-lock=true|false ]
+.RB [ \-\-require\-device
+.IR NAME ]
+.RB [ \-\-extend
+.IR RULE ]
+.RB [ \-\-cache
+.IR N ]
+.RB [ \-\-log=true|false ]
 .br
 .B vault mounts
+.RB [ \-\-json ]
 .br
 .B vault extend
 .I DIR
@@ -132,18 +145,59 @@ Never let the session last longer than this from the passphrase.
 .B \-\-lock\-on\-sleep=false
 Keep the session across sleep. The countdown still includes time asleep.
 .TP
+.BI \-\-profile " standard|hardened|maximum"
+A policy template (see SESSION_POLICIES.md); the other options override
+its settings. Hardened adds a 15-minute idle timeout, requires screen-lock
+monitoring and asks for the passphrase to extend. Maximum has a 15-minute
+countdown, a 5-minute idle timeout, one object of cache, locked plaintext
+buffers and a required device.
+.TP
+.BI \-\-idle\-source " filesystem|system|desktop"
+What counts as use for \-\-idle\-timeout: requests to the mount (the
+default), the login session's idle hint, or only Vault Desktop.
+.TP
+.B \-\-lock\-on\-screen\-lock=true|false
+Require (true) or turn off (false) locking when the screen locks or the
+login session is switched. By default it is used where available.
+.TP
+.BI \-\-require\-device " NAME"
+Lock at once when the registered USB device NAME is removed (see
+\fBvault devices\fR). Presence only: this is not authentication.
+.TP
+.BI \-\-extend " click|passphrase|never"
+Whether \fBextend\fR needs nothing, the passphrase, or is refused.
+.TP
+.BI \-\-cache " N"
+Decrypted 4 MiB objects kept for reading, 0 to 64.
+.TP
+.B \-\-forensic
+Read-only, and nothing at all is written to the vault directory: no lock
+file and no access times.
+.TP
+.B \-\-log=true|false
+Record when the mount starts and ends, and why, in the activity log
+(on by default only for the standard profile). Never names or paths.
+.TP
 .B \-\-all
 With \fBunmount\fR, every mount of yours.
 .TP
 .B \-\-emergency
 With \fBunmount\fR, end access now even if files are open.
+.SH EVENTS
+Besides the countdown and idle timeout, a mount locks at once when the
+system prepares to sleep or has slept, when the screen locks or the login
+session is switched (if enabled), at logout, when a required device is
+removed, and when a monitor it depends on or its watchdog fails. A
+protection that is required but unavailable refuses the mount;
+\fBvault status \-\-security\fR lists what each mount has.
 .SH LIMITS
 Programs that read files from the mount may keep their own copies, in
 memory, caches, thumbnails or recent-file lists; unmounting cannot reach
-them. Data already read by a program stays readable to it. The key stays in
-the helper's memory until it exits; it is not locked against swapping
-there, so use encrypted swap. Anything running as you can read the mount
-while it is mounted.
+them (see PRIVACY_AND_HOST_ARTEFACTS.md). Data already read by a program
+stays readable to it. The key is locked in the helper's memory; plaintext
+buffers are locked when the locked-memory limit allows (\fBvault doctor\fR
+says whether it does). Anything running as you can read the mount while it
+is mounted.
 .SH SEE ALSO
 .BR vault (1),
 .BR vault\-unlock (1),

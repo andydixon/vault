@@ -22,6 +22,12 @@ reach the same code; `src/main.rs` only calls `cli::main`.
   `__mount` helper, control socket; `mount`/`mounts`/`extend`/`unmount`.
 - `desktop/` - Vault Desktop (eframe/egui), a separate workspace member so
   the CLI has no GUI dependencies; it drives the same mount helper.
+- `src/sentinel/` - profiles and mount `Options`; monitors: `logind.rs`
+  (sleep inhibitor, screen lock, switch, logout, idle hint over zbus),
+  `usb.rs` (presence tether, device registry), `watchdog.rs` (keyless
+  `__watchdog` process per mount). Control protocol v1 is in `mount.rs`.
+- `src/doctor.rs` (`vault doctor`, `status --security`), `src/activity.rs`
+  (privacy-preserving activity log), `src/verify.rs` (`vault verify`).
 - `src/agent.rs` - the unlock agent: `unlock` re-executes the binary as
   `__agent` (passphrase variables stripped, secret over a pipe); it hardens
   itself (`platform::memory`) before reading the key, serves it on a Unix
@@ -53,7 +59,8 @@ reach the same code; `src/main.rs` only calls `cli::main`.
 - `tests/` - CLI and interoperability tests against the real binaries;
   `fuzz/` - cargo-fuzz targets; `benches/micro.rs` - micro-benchmarks.
 - `docs/` - man pages, `COMPATIBILITY.md`, `MIGRATION.md`, `PLATFORMS.md`,
-  `BENCHMARKS.md`, and the LaTeX guide (`docs/guide`, `build-pdf.sh` via
+  `BENCHMARKS.md`, the design docs (`ARCHITECTURE.md`, `THREAT_MODEL.md`,
+  `SENTINEL.md`, `IPC.md`, `TRANSACTIONS.md` and others; see `docs/`), and the LaTeX guide (`docs/guide`, `build-pdf.sh` via
   Tectonic; `shots.py` re-shoots screenshots from the real binary). Keep
   them in step with the CLI.
 - `build.sh` - cross-builds every supported CLI target (see `PLATFORMS.md`).

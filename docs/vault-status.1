@@ -1,0 +1,62 @@
+.TH VAULT-STATUS 1 "December 2026" "vault" "User Commands"
+.SH NAME
+vault-status, vault-doctor \- what is unlocked and mounted, and what protects it
+.SH SYNOPSIS
+.B vault status
+.RB [ \-\-security ]
+.RB [ \-\-json ]
+.br
+.B vault doctor
+.RB [ \-\-json ]
+.RB [ \-\-bundle
+.IR FILE " [" \fB\-\-yes\fR ]]
+.SH DESCRIPTION
+.B vault status
+says whether the agent is unlocked and lists each mount with its mode,
+phase, time left and profile. With
+.BR \-\-security ,
+it also lists each mount's protections and the system checks of
+.BR "vault doctor" .
+.PP
+.B vault doctor
+checks what this system can actually provide: memory locking against
+each profile's needs, core dumps, debugging, guard pages, swap,
+hibernation, the FUSE driver, sleep and screen-lock monitoring, device
+monitoring, hardware authentication and the watchdog.
+.PP
+Every protection and check has one status:
+.TP
+.B active
+in effect now.
+.TP
+.B off
+turned off by your choice of options.
+.TP
+.B unsupported
+not available on this system or build.
+.TP
+.B failed
+wanted but could not be established.
+.TP
+.B unverified
+vault cannot tell (for example whether swap is encrypted).
+.PP
+There is no overall score.
+.SH OPTIONS
+.TP
+.B \-\-json
+Machine-readable output on standard output.
+.TP
+.BI \-\-bundle " FILE"
+Print a support bundle (versions, platform, checks and the end of the
+activity log; no paths, names, keys or vault contents), then save it to
+the new file FILE after you confirm. Nothing is sent anywhere.
+.TP
+.B \-\-yes
+Save the bundle without asking.
+.SH SEE ALSO
+.BR vault (1),
+.BR vault\-mount (1),
+.BR vault\-devices (1)
+.SH AUTHOR
+Andy Dixon <vault@dixon.cx>, https://www.dixon.cx

@@ -1,0 +1,42 @@
+.TH VAULT-DEVICES 1 "December 2026" "vault" "User Commands"
+.SH NAME
+vault-devices \- USB devices a mount can depend on
+.SH SYNOPSIS
+.B vault devices list
+.RB [ \-\-json ]
+.br
+.B vault devices register
+.I NAME
+.RI [ PORT | ID ]
+.RB [ \-\-yes ]
+.br
+.B vault devices remove
+.I NAME
+.SH DESCRIPTION
+.B list
+shows the USB devices attached now (port, name, capabilities, identifier)
+and the registered ones, attached or not.
+.PP
+.B register
+records an attached device under NAME, so that
+.B vault mount \-\-require\-device
+NAME locks the mount the moment it is removed. With several devices
+attached, name one by its port or identifier. Devices without a serial
+number cannot be registered.
+.PP
+.B remove
+forgets a registered device.
+.SH SECURITY
+Only presence is checked, by vendor, product and serial number. Anyone can
+build a device that reports the same numbers: this guards against walking
+away from the computer, not against an attacker. Linux only.
+.SH FILES
+.I $XDG_CONFIG_HOME/vault/devices.json
+(default
+.IR ~/.config/vault/devices.json ),
+private to you; names and identifiers only.
+.SH SEE ALSO
+.BR vault (1),
+.BR vault\-mount (1)
+.SH AUTHOR
+Andy Dixon <vault@dixon.cx>, https://www.dixon.cx
