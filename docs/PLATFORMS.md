@@ -71,3 +71,15 @@ disables core dumps. See `SECURITY.md`.
 | plan9/* | no Rust target |
 
 Asking `build.sh` for any of these reports it and fails.
+
+## Other components
+
+`./build.sh --desktop` builds Vault Desktop for linux, windows and darwin on
+amd64 and arm64; `--sentinel` (and `--adapters`) builds the `vault` binary
+with the `mount` feature for the Linux targets above, the only platform
+with a mount backend. The CLI targets, their names and `dist/SHA256SUMS` are
+unchanged. `docs/BUILDING.md` describes the components and the `dist/`
+layout; each run writes `dist/manifests/platform-matrix.md`, which records
+what that host built, skipped or failed. "Built" there, and in every
+manifest, means compiled and linked, not run: the "Verified" column above
+is the runtime record.

@@ -110,6 +110,19 @@ EOF
     printf 'APPL????' >"$app/Contents/PkgInfo"
 }
 
+# Signs the macOS binary or bundle $1 when codesign exists: ad-hoc so Apple silicon runs it, or
+# with SIGN_IDENTITY a Developer ID, the hardened runtime and packaging/macos/vault.entitlements
+# (which grants nothing: no exceptions to the hardened runtime are needed).
+sign_mac() {
+    have codesign || return 0
+    if [ -n "${SIGN_IDENTITY:-}" ]; then
+        codesign --force --options runtime --timestamp \
+            --entitlements "$root/packaging/macos/vault.entitlements" -s "$SIGN_IDENTITY" "$1"
+    else
+        codesign --force -s - "$1"
+    fi
+}
+
 # Copies the man pages into $1/man.
 man_pages() { mkdir -p "$1/man" && cp "$root"/docs/*.1 "$1/man/"; }
 
@@ -146,13 +159,7 @@ build() {
             cp "$bin/vault" "$out/" || return 1
             bundle_app "$bin/vault-desktop" "$out" || return 1
             man_pages "$out" || return 1
-            if have codesign; then
-                # Ad-hoc so Apple silicon runs it; a Developer ID with the hardened runtime when given.
-                id=- opts=
-                [ -n "${SIGN_IDENTITY:-}" ] && id=$SIGN_IDENTITY opts="--options runtime --timestamp"
-                codesign --force $opts -s "$id" "$out/vault" || return 1
-                codesign --force --deep $opts -s "$id" "$out/Vault.app" || return 1
-            fi
+            sign_mac "$out/vault" && sign_mac "$out/Vault.app" || return 1
             files="vault Vault.app/Contents/MacOS/vault-desktop" ;;
     esac
     (cd "$out" && sha256 $files >SHA256SUMS) || return 1

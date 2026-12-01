@@ -63,13 +63,21 @@ reach the same code; `src/main.rs` only calls `cli::main`.
   `SENTINEL.md`, `IPC.md`, `TRANSACTIONS.md` and others; see `docs/`), and the LaTeX guide (`docs/guide`, `build-pdf.sh` via
   Tectonic; `shots.py` re-shoots screenshots from the real binary). Keep
   them in step with the CLI.
-- `build.sh` - cross-builds every supported CLI target (see `PLATFORMS.md`).
+- `build.sh` - cross-builds every supported CLI target (see `PLATFORMS.md`);
+  `--cli`/`--desktop`/`--sentinel`/`--adapters`/`--installers`/`--all`/
+  `--test` select components into `dist/{cli,desktop,sentinel,installers}/`
+  with manifests, CycloneDX SBOMs and notices (`scripts/release-meta.py`)
+  and checksums, keeping the flat `dist/vault-OS-ARCH` + `SHA256SUMS`
+  (`docs/BUILDING.md`).
 - `scripts/build-all.sh` (`build-all.ps1` on Windows) - CLI + desktop per
   platform into `dist/<platform>/`, `Vault.app` on macOS;
   `scripts/make-icons.sh` renders `assets/icons` from the SVG.
 - `PLAN.md` - staged plan and status for mounts, Sentinel and the desktop.
-- `packaging/package.sh` builds and inspects dixon-vault packages locally;
-  `packaging/repo.sh [TAG]` signs and publishes them to repo.dixon.cx.
+- `packaging/package.sh` builds and inspects the dixon-vault and
+  dixon-vault-desktop packages locally; `packaging/repo.sh [TAG]` signs and
+  publishes them to repo.dixon.cx. `packaging/macos/` (dmg, pkg,
+  entitlements, notarisation) and `packaging/windows/vault.iss` (per-user
+  Inno Setup, WinFsp detection) are unverified (`docs/PACKAGING.md`).
 
 ## Commands
 
@@ -83,6 +91,7 @@ cargo test --locked --test mount        # real FUSE mounts; skipped without /dev
 scripts/build-all.sh                    # CLI + desktop into dist/<platform>/
 ./build.sh                              # all buildable targets, into ./dist
 TARGETS="linux/amd64" ./build.sh        # a subset
+./build.sh --all --test                 # every component, then tests and dist checks
 cargo deny --locked check               # advisories and licences
 (cd fuzz && cargo +nightly fuzz run header)
 ```

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Entitlements for vault and Vault Desktop under the hardened runtime.
+  Deliberately empty: neither program needs JIT, unsigned executable memory,
+  library validation exceptions, DYLD variables, a debugger or any other
+  exception, and neither is sandboxed (it reads and writes the vault and
+  key wherever the user keeps them). Add nothing without a reason recorded
+  in docs/PACKAGING.md.
+-->
+<plist version="1.0">
+<dict/>
+</plist>
