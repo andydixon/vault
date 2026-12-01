@@ -13,6 +13,13 @@ reach the same code; `src/main.rs` only calls `cli::main`.
   `init`, `add` (file, directory or URL), `migrate`, `mirror`, `absorb`,
   `ls`/`list`, `get` (`-r`), `mv`/`cp` (`transfers` resolves names like
   mv(1)), `rm` (`-r`, asks unless `-f`), `unlock`/`lock`, hidden `__agent`.
+- `src/session.rs` - Sentinel's session engine: countdown, idle, sleep
+  (`CLOCK_BOOTTIME` vs `CLOCK_MONOTONIC`), extensions, revoke-once.
+- `src/vfs.rs` - read-only tree from the catalogue; cached range reads.
+- `src/mount.rs` - Linux FUSE mount (`fuser`, feature `mount`): hidden
+  `__mount` helper, control socket; `mount`/`mounts`/`extend`/`unmount`.
+- `desktop/` - Vault Desktop (eframe/egui), a separate workspace member so
+  the CLI has no GUI dependencies; it drives the same mount helper.
 - `src/agent.rs` - the unlock agent: `unlock` re-executes the binary as
   `__agent` (passphrase variables stripped, secret over a pipe); it hardens
   itself (`platform::memory`) before reading the key, serves it on a Unix
@@ -47,7 +54,11 @@ reach the same code; `src/main.rs` only calls `cli::main`.
   `BENCHMARKS.md`, and the LaTeX guide (`docs/guide`, `build-pdf.sh` via
   Tectonic; `shots.py` re-shoots screenshots from the real binary). Keep
   them in step with the CLI.
-- `build.sh` - cross-builds every supported target (see `PLATFORMS.md`).
+- `build.sh` - cross-builds every supported CLI target (see `PLATFORMS.md`).
+- `scripts/build-all.sh` (`build-all.ps1` on Windows) - CLI + desktop per
+  platform into `dist/<platform>/`, `Vault.app` on macOS;
+  `scripts/make-icons.sh` renders `assets/icons` from the SVG.
+- `PLAN.md` - staged plan and status for mounts, Sentinel and the desktop.
 - `packaging/package.sh` builds and inspects dixon-vault packages locally;
   `packaging/repo.sh [TAG]` signs and publishes them to repo.dixon.cx.
 
@@ -58,6 +69,9 @@ cargo test --locked                     # needs go on PATH for interop tests
 cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo fmt --check
 cargo build --release --locked
+cargo build --locked -p vault-desktop   # the desktop app
+cargo test --locked --test mount        # real FUSE mounts; skipped without /dev/fuse
+scripts/build-all.sh                    # CLI + desktop into dist/<platform>/
 ./build.sh                              # all buildable targets, into ./dist
 TARGETS="linux/amd64" ./build.sh        # a subset
 cargo deny --locked check               # advisories and licences

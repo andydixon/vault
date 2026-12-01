@@ -43,6 +43,22 @@ for both armv6 and armv7, and writes `dist/SHA256SUMS`. `docs/PLATFORMS.md`
 lists every target, how it is built and tested, and the Go targets Rust
 cannot build.
 
+Vault Desktop (`desktop/`, egui) and the command line are built together,
+per platform, by `scripts/build-all.sh` (on Windows,
+`scripts\build-all.ps1`, which runs it in Git for Windows' bash):
+
+```sh
+scripts/build-all.sh                              # every platform this host can build
+scripts/build-all.sh --platforms linux-x86_64,macos-aarch64 --keep-going
+```
+
+Each lands in `dist/<platform>/`: on macOS `Vault.app` (with its icon,
+ad-hoc signed, or with `SIGN_IDENTITY` a Developer ID), on Windows
+`vault-desktop.exe` with its icon embedded, on Linux the binaries with a
+desktop entry and icon. Platforms the host cannot build are skipped with the
+reason. Icons are rendered from `assets/icons/src/vault.svg` by
+`scripts/make-icons.sh`; the results are committed.
+
 The interoperability tests build the Go oracle when `go` is installed and
 are skipped (and say so) otherwise; set `VAULT_REQUIRE_ORACLE=1` to make a
 missing oracle an error, as CI does. `oracle/gen-vectors.sh` regenerates the

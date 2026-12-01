@@ -103,12 +103,39 @@ Plan: per-file encrypted staging (objects written under a fresh seed),
 commit by the existing record-then-remove order. Requires a writable mount
 to hold the exclusive lock; crash tests at each boundary before release.
 
-## Stages 7–12 (not started)
+## Stage 8 — Vault Desktop (partial)
 
-OS event integration beyond suspend, Vault Desktop (egui/eframe, separate
-workspace crate so the CLI keeps no GUI dependencies), tray, notifications,
-storage format v3 design, hardening, installers. Each will be planned in
-detail when started; nothing here is claimed.
+Done (`desktop/`, eframe 0.37, Salvage's design tokens): unlock card
+(vault, key, mount point, passphrase, countdown presets, idle timeout,
+lock on sleep), one Sentinel dashboard per mount (live countdown, +15 min,
++1 h, open folder, lock, emergency lock, every protection with its real
+status: Active, Off or Not available). The window enforces nothing; closing
+it leaves each mount's helper enforcing its session. Screenshot-checked
+under Xvfb on Linux.
+
+Not started: vault registration persisted across launches, navigation
+sections (Security, Hardware, Integrity, Activity, Settings), custom
+durations, maximum lifetime, notifications, tray/menu bar, global shortcut.
+On macOS and Windows the app builds but mounting reports "not available".
+
+## Stage 12 — distribution (partial)
+
+Done: `scripts/build-all.sh` (+ `build-all.ps1` for Windows hosts) builds
+CLI and desktop into `dist/<platform>/`; `Vault.app` with Info.plist and
+icon on macOS, ad-hoc or Developer ID signed; icon and version resources
+embedded into `vault-desktop.exe`; Linux desktop entry and icon; SHA256SUMS
+per platform. Icons from one SVG (`scripts/make-icons.sh`).
+
+Verified here: linux-x86_64 build and contents; `.app` layout and
+Info.plist (assembled on Linux with the Linux binary). **Not run**: any
+macOS or Windows build (no Mac or Windows host here), notarisation,
+installers (MSI/DMG/pkg), linux-aarch64 (needs zig).
+
+## Stages 7, 9–11 (not started)
+
+OS event integration beyond suspend, tray and notifications, storage
+format v3 design, hardening. Each will be planned in detail when started;
+nothing here is claimed.
 
 ## CLI added in this pass
 
@@ -136,5 +163,5 @@ vault unmount DIR|--all [--emergency]
 | Hardware removal revokes | not started |
 | Mandatory key memory protection verified | done (mount aborts if hardening fails) |
 | Emergency lock does not wait for open handles | done |
-| Desktop application | not started |
-| Distribution artefacts | existing CLI build only |
+| Desktop application | partial: Linux-verified dashboard and mount flow |
+| Distribution artefacts | `dist/<platform>/` via `scripts/build-all.sh`; Linux verified, macOS/Windows unverified |

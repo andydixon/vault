@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Vault
+GenericName=Encrypted vault
+Comment=Mount an encrypted vault for a limited time
+Exec=vault-desktop
+Icon=vault
+Terminal=false
+Categories=Utility;Security;
+Keywords=encryption;vault;mount;
+StartupWMClass=cx.dixon.vault
