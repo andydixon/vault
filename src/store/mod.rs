@@ -507,11 +507,104 @@ impl Store {
         if i >= object_count(rec.size) {
             crate::bail!("object index out of range");
         }
-        let part = rec.part(i);
+        self.object_at(&rec.seed, i, rec.part(i))
+    }
+
+    /// Object `i` of the file version named by `seed`, which must hold
+    /// exactly `part` bytes of data; as [`Store::object`].
+    pub fn object_at(&self, seed: &ObjectSeed, i: u64, part: u64) -> Result<SecretVec> {
         let padded = padded_size(ID_SIZE as u64 + part) as usize;
         let mut buf = SecretVec::with_capacity(fury::max_ciphertext(padded) + 1);
-        self.inner.read_object_into(rec.seed.object_id(i), part, &mut buf)?;
+        self.inner.read_object_into(seed.object_id(i), part, &mut buf)?;
         Ok(buf)
+    }
+
+    /// A fresh secret seed, for a new version of a file.
+    pub fn new_seed(&self) -> ObjectSeed {
+        ObjectSeed::random(&mut self.inner.entropy.rng(b"seed"))
+    }
+
+    /// A fresh random record ID.
+    pub fn new_record_id(&self, salt: &[u8]) -> Id {
+        Id::random(&mut self.inner.entropy.rng(salt))
+    }
+
+    /// Encrypts `data` (at most [`CHUNK_DATA`] bytes) as object `i` of the
+    /// version named by `seed`, durably, with fresh randomness. Replaces an
+    /// earlier object of the same ID, so callers use it only for versions
+    /// no record names yet.
+    pub fn put_object(&self, seed: &ObjectSeed, i: u64, data: &[u8]) -> Result<()> {
+        assert!(data.len() as u64 <= CHUNK_DATA, "object data too large");
+        let id = seed.object_id(i);
+        let mut buf = SecretVec::with_capacity(OBJECT_BUF);
+        buf.extend_within_capacity(&id.0);
+        buf.extend_within_capacity(data);
+        self.inner.write_object_buf(id, &mut buf)
+    }
+
+    /// Deletes object `i` of the version named by `seed`, if it exists.
+    pub fn remove_object(&self, seed: &ObjectSeed, i: u64) -> Result<()> {
+        match self.inner.remove_file(OBJECTS, &seed.object_id(i), false) {
+            Err(e) if e.kind == Kind::NotFound => Ok(()),
+            r => r,
+        }
+    }
+
+    /// Makes `rec` the current version of its name: its record is durable
+    /// before any older record of the name is removed. Returns the removed
+    /// records; their objects stay until [`Store::reclaim`].
+    pub fn replace(&self, cat: &mut Catalogue, rec: Record) -> Result<Vec<Record>> {
+        if let Err(e) = self.inner.write_record(&rec) {
+            if after_publish(&e) {
+                // The record is in place; the store keeps it as the newest.
+                cat.insert(rec);
+            }
+            return Err(e);
+        }
+        let name = rec.name.as_str().to_string();
+        let mut old = Vec::new();
+        if let Some(v) = cat.by_name.remove(&name) {
+            let mut iter = v.into_iter();
+            while let Some(r) = iter.next() {
+                if let Err(e) = self.inner.remove_record(&r.id) {
+                    cat.insert(r);
+                    iter.for_each(|r| cat.insert(r));
+                    cat.insert(rec);
+                    return Err(e);
+                }
+                old.push(r);
+            }
+        }
+        cat.insert(rec);
+        Ok(old)
+    }
+
+    /// Removes every record of `name`, durably; returns them, objects intact.
+    pub fn detach(&self, cat: &mut Catalogue, name: &str) -> Result<Vec<Record>> {
+        let mut old = Vec::new();
+        let Some(v) = cat.by_name.remove(name) else { return Ok(old) };
+        let mut iter = v.into_iter();
+        while let Some(r) = iter.next() {
+            if let Err(e) = self.inner.remove_record(&r.id) {
+                cat.insert(r);
+                iter.for_each(|r| cat.insert(r));
+                return Err(e);
+            }
+            old.push(r);
+        }
+        Ok(old)
+    }
+
+    /// Deletes the objects of `old` (records already removed) that no
+    /// record in `cat` still uses.
+    pub fn reclaim(&self, cat: &Catalogue, old: &[Record]) -> Result<()> {
+        let in_use: HashSet<Id> = cat.iter_all().map(|(_, r)| r.seed.object_id(0)).collect();
+        for r in old {
+            if !in_use.contains(&r.seed.object_id(0)) {
+                self.drop_objects(&r.seed, r.size)?;
+            }
+        }
+        Ok(())
     }
 
     fn extract_into(&self, rec: &Record, out: &mut std::fs::File) -> Result<()> {
@@ -605,7 +698,10 @@ impl Inner {
     }
 
     fn write_object(&self, id: Id, mut lease: Lease) -> Result<()> {
-        let buf = lease.buf();
+        self.write_object_buf(id, lease.buf())
+    }
+
+    fn write_object_buf(&self, id: Id, buf: &mut SecretVec) -> Result<()> {
         let used = buf.len();
         let padded = padded_size(used as u64) as usize;
         buf.resize_within_capacity(padded);

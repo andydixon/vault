@@ -21,6 +21,8 @@ pub enum Kind {
     AfterPublish,
     /// The thing to remove or read was not there.
     NotFound,
+    /// The storage holding the vault is full.
+    NoSpace,
 }
 
 impl Error {
@@ -37,7 +39,12 @@ impl Error {
     }
 
     pub fn io(op: &str, path: &std::path::Path, e: &std::io::Error) -> Error {
-        Error::new(crate::util::io_msg(op, path, e))
+        let err = Error::new(crate::util::io_msg(op, path, e));
+        if e.kind() == std::io::ErrorKind::StorageFull {
+            err.with_kind(Kind::NoSpace)
+        } else {
+            err
+        }
     }
 }
 
