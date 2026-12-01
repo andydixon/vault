@@ -86,6 +86,35 @@ pub const USAGE: &str = "Usage:
     vault devices remove NAME       forget an enrolled device
     vault doctor [--json] [--bundle FILE]  what this system protects, and
                                     a support bundle to inspect and save
+    vault init --format 3 [--chunk 256K|1M|4M] [--compress off|fast|balanced|maximum]
+                                    create a VAULT 3 vault (see below)
+
+VAULT 3 (vault info shows a vault's format):
+    vault info [--json]             format, vault ID and size (no key needed)
+    vault capabilities [--json]     what this vault's format supports
+    vault mkdir PATH                create a directory (and its parents)
+    vault rm [-r] [-f] [--permanent] NAME
+                                    into the recycle bin unless --permanent
+                                    (or the bin is off); says which
+    vault snapshot create NAME [--label TEXT] | list | show NAME | diff A [B]
+    vault snapshot restore NAME [PATH] [-o DIR] | delete NAME
+    vault history PATH | show PATH N [-o FILE] | restore PATH N
+    vault history copy PATH N NEWPATH | pin PATH N [--label TEXT]
+    vault history unpin PATH N | remove PATH N
+    vault trash [list] | restore N [PATH] | remove N... | empty [-f]
+    vault storage [--json]          space used, by kind, without double counting
+    vault gc [--dry-run]            remove this key's unreferenced data
+    vault scrub [--metadata] [--rate SIZE] [--budget SIZE] [--resume] [--json]
+    vault settings [show] | set KEY VALUE   compress, dedup, padding,
+                                    history.keep|days|budget|coalesce,
+                                    trash, trash.days, quota.logical|physical|warn
+    vault backup create DEST [--identity] [--dry-run] | list DEST
+    vault backup verify DEST [GEN] | restore DEST GEN OUT
+    vault backup prune DEST --keep N [--dry-run]   (backups: VAULT 2 too)
+    vault recover [--scan] [--dry-run] [-o OUT] [--plain]
+    vault upgrade --dry-run -o DEST | --to 3 -o DEST | --resume -o DEST
+    vault upgrade --status|--verify|--activate|--cancel -o DEST
+    vault upgrade --to 2 -o OUT     copy a VAULT 3 vault's files to VAULT 2
 
 Options (any command):
     --key PATH     key file (default $VAULT_KEY, else ~/.vault/key)
@@ -119,6 +148,8 @@ pub const EXIT_PARTIAL: i32 = 3;
 macro_rules! say {
     ($($t:tt)*) => {{ let _ = writeln!(std::io::stderr(), $($t)*); }};
 }
+
+mod v3;
 
 /// Prints to standard output; a closed pipe ends the program quietly, as
 /// Go's SIGPIPE on standard output does.
@@ -172,6 +203,25 @@ struct Flags {
     fido: bool,
     verify_every: Option<i64>,
     verify_deadline: Option<i64>,
+    format: Option<String>,
+    to: Option<String>,
+    chunk: Option<String>,
+    compress: Option<String>,
+    label: Option<String>,
+    rate: Option<String>,
+    budget: Option<String>,
+    keep: Option<String>,
+    dry_run: bool,
+    resume: bool,
+    status: bool,
+    cancel: bool,
+    verify: bool,
+    activate: bool,
+    permanent: bool,
+    plain: bool,
+    scan: bool,
+    identity: bool,
+    metadata: bool,
 }
 
 enum FlagKind {
@@ -183,7 +233,7 @@ enum FlagKind {
 fn flag_kind(name: &str) -> Option<FlagKind> {
     Some(match name {
         "key" | "vault" | "o" | "filler" | "workers" | "max-bytes" | "max-pages" | "profile" | "idle-source" | "require-device"
-        | "extend" | "cache" | "bundle" => FlagKind::Str,
+        | "extend" | "cache" | "bundle" | "format" | "to" | "chunk" | "compress" | "label" | "rate" | "budget" | "keep" => FlagKind::Str,
         "yes"
         | "idle"
         | "r"
@@ -203,7 +253,18 @@ fn flag_kind(name: &str) -> Option<FlagKind> {
         | "repair"
         | "names"
         | "keep-older"
-        | "fido" => FlagKind::Bool,
+        | "fido"
+        | "dry-run"
+        | "resume"
+        | "status"
+        | "cancel"
+        | "verify"
+        | "activate"
+        | "permanent"
+        | "plain"
+        | "scan"
+        | "identity"
+        | "metadata" => FlagKind::Bool,
         "for" | "ttl" | "timeout" | "idle-timeout" | "max-life" | "verify-every" | "verify-deadline" => FlagKind::Dur,
         _ => return None,
     })
@@ -243,6 +304,17 @@ impl Flags {
                     "names" => &mut self.names,
                     "keep-older" => &mut self.keep_older,
                     "fido" => &mut self.fido,
+                    "dry-run" => &mut self.dry_run,
+                    "resume" => &mut self.resume,
+                    "status" => &mut self.status,
+                    "cancel" => &mut self.cancel,
+                    "verify" => &mut self.verify,
+                    "activate" => &mut self.activate,
+                    "permanent" => &mut self.permanent,
+                    "plain" => &mut self.plain,
+                    "scan" => &mut self.scan,
+                    "identity" => &mut self.identity,
+                    "metadata" => &mut self.metadata,
                     "yes" => &mut self.yes,
                     "idle" => &mut self.idle,
                     "r" => &mut self.r,
@@ -277,6 +349,14 @@ impl Flags {
                     "extend" => self.extend = v,
                     "cache" => self.cache = v,
                     "bundle" => self.bundle = v,
+                    "format" => self.format = v,
+                    "to" => self.to = v,
+                    "chunk" => self.chunk = v,
+                    "compress" => self.compress = v,
+                    "label" => self.label = v,
+                    "rate" => self.rate = v,
+                    "budget" => self.budget = v,
+                    "keep" => self.keep = v,
                     _ => self.max_pages = v,
                 }
             }
@@ -548,6 +628,34 @@ pub fn main() -> i32 {
     }
 }
 
+/// `vault-lifeboat`: `vault recover` as a separate program, for when the
+/// main one is damaged or too new (docs/LIFEBOAT.md).
+pub fn lifeboat_main() -> i32 {
+    let mut strs = Vec::new();
+    for a in std::env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(s) => strs.push(s),
+            Err(a) => {
+                say!("vault-lifeboat: arguments must be valid UTF-8: {}", a.to_string_lossy());
+                return 1;
+            }
+        }
+    }
+    if strs.iter().any(|a| a == "-h" || a == "--help" || a == "help") {
+        say!(
+            "Usage: vault-lifeboat [--scan] [--dry-run] [-o OUT] [--plain] [--key PATH] [--vault DIR]\n\nScans a VAULT 3 vault read-only and saves this key's files into a new\nvault (or, with --plain, a directory). See vault recover."
+        );
+        return 0;
+    }
+    match run("recover", &strs) {
+        Ok(code) => code,
+        Err(e) => {
+            say!("vault-lifeboat: {e}");
+            1
+        }
+    }
+}
+
 fn run(cmd: &str, args: &[String]) -> Result<i32> {
     let mut flags = Flags::default();
     let pos = parse_interleaved(&mut flags, args).map_err(|e| Error::new(format!("{e}\n\n{USAGE}")))?;
@@ -558,6 +666,9 @@ fn run(cmd: &str, args: &[String]) -> Result<i32> {
         Ok(())
     };
     let mut ctx = Ctx { flags, pool: None };
+    if let Some(code) = v3::dispatch(cmd, &pos, &mut ctx)? {
+        return Ok(code);
+    }
     match cmd {
         "genkey" => {
             want(0, 0)?;

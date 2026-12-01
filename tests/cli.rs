@@ -740,3 +740,157 @@ fn walk_files(p: &std::path::Path) -> Vec<PathBuf> {
     }
     v
 }
+
+// ---------------------------------------------------------------- VAULT 3
+
+const LIFEBOAT: &str = env!("CARGO_BIN_EXE_vault-lifeboat");
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[test]
+fn v3_files_directories_history_bin_and_snapshots() {
+    let e = Env::new("v3");
+    genkey(&e, RUST, true);
+    e.ok(RUST, None, &["init", "--format", "3"]);
+    assert!(e.ok(RUST, None, &["info"]).contains("format: VAULT 3"));
+    assert!(e.ok(RUST, None, &["capabilities"]).contains("yes  snapshots"));
+    let big = pattern(3 << 20, 4);
+    e.write("in/big.bin", &big);
+    e.write("in/sub/small.txt", b"small");
+    std::fs::create_dir_all(e.dir.join("in/empty")).unwrap();
+    e.ok(RUST, Some(REAL), &["add", "in", "docs"]);
+    e.ok(RUST, Some(REAL), &["mkdir", "made/deep"]);
+    let ls = e.ok(RUST, Some(REAL), &["ls", "docs/in"]);
+    assert_eq!(ls, "big.bin\nempty/\nsub/\n", "empty directories persist");
+    assert!(e.ok(RUST, Some(REAL), &["ls"]).contains("made/"));
+    assert_eq!(e.get(RUST, REAL, "docs/in/big.bin"), big);
+    // The decoy sees nothing of it, and has its own.
+    e.write("decoy.txt", b"shopping");
+    e.ok(RUST, Some(DECOY), &["add", "decoy.txt"]);
+    assert_eq!(e.ok(RUST, Some(DECOY), &["ls"]), "decoy.txt\n");
+    // Change a file: the old content is in its history.
+    e.ok(RUST, Some(REAL), &["settings", "set", "history.coalesce", "0"]);
+    e.write("in/sub/small.txt", b"changed");
+    e.ok(RUST, Some(REAL), &["add", "--yes", "in/sub/small.txt", "docs/in/sub"]);
+    assert_eq!(e.get(RUST, REAL, "docs/in/sub/small.txt"), b"changed");
+    let h = e.ok(RUST, Some(REAL), &["history", "docs/in/sub/small.txt"]);
+    let n = h.split_whitespace().next().unwrap().to_string();
+    e.ok(RUST, Some(REAL), &["history", "restore", "docs/in/sub/small.txt", &n]);
+    assert_eq!(e.get(RUST, REAL, "docs/in/sub/small.txt"), b"small");
+    // Snapshot, then mv, cp and rm; diff and restore.
+    e.ok(RUST, Some(REAL), &["snapshot", "create", "before"]);
+    e.ok(RUST, Some(REAL), &["mv", "docs/in/big.bin", "made"]);
+    e.ok(RUST, Some(REAL), &["cp", "-r", "docs/in/sub", "copy"]);
+    let o = e.run(RUST, Some(REAL), &["rm", "docs/in/sub/small.txt"]);
+    assert!(stderr(&o).contains("moved to the recycle bin"), "{}", stderr(&o));
+    assert_eq!(e.get(RUST, REAL, "copy/small.txt"), b"small");
+    let diff = e.ok(RUST, Some(REAL), &["snapshot", "diff", "before"]);
+    assert!(
+        diff.contains("- docs/in/big.bin") && diff.contains("+ made/big.bin") && diff.contains("- docs/in/sub/small.txt"),
+        "{diff}"
+    );
+    let bin = e.ok(RUST, Some(REAL), &["trash"]);
+    assert!(bin.contains("docs/in/sub/small.txt"), "{bin}");
+    let item = bin.split_whitespace().next().unwrap().to_string();
+    e.ok(RUST, Some(REAL), &["trash", "restore", &item]);
+    assert_eq!(e.get(RUST, REAL, "docs/in/sub/small.txt"), b"small");
+    e.ok(RUST, Some(REAL), &["snapshot", "restore", "before", "docs/in/big.bin"]);
+    assert_eq!(e.get(RUST, REAL, "docs/in/big.bin"), big);
+    // Permanent removal, collection, integrity.
+    e.ok(RUST, Some(REAL), &["rm", "-rf", "--permanent", "copy"]);
+    assert!(e.run(RUST, Some(REAL), &["get", "copy/small.txt", "-o", "x"]).status.code() == Some(1));
+    let st = e.ok(RUST, Some(REAL), &["storage"]);
+    assert!(st.contains("live data") && st.contains("not this key's"), "{st}");
+    e.ok(RUST, Some(REAL), &["gc"]);
+    assert!(e.ok(RUST, Some(REAL), &["verify"]).ends_with("ok\n"));
+    assert_eq!(e.get(RUST, REAL, "made/big.bin"), big);
+    assert_eq!(e.ok(RUST, Some(DECOY), &["ls"]), "decoy.txt\n", "gc left the decoy alone");
+}
+
+#[test]
+fn v3_is_refused_by_vault2_programs() {
+    let e = Env::new("v3-old");
+    genkey(&e, RUST, false);
+    e.ok(RUST, None, &["init", "--format", "3"]);
+    let marker = std::fs::read(e.dir.join("store/.vault")).unwrap();
+    assert!(marker.starts_with(b"VAULT 3\n"));
+    let Some(go) = common::go_oracle() else {
+        return common::skip("no Go oracle");
+    };
+    let go = go.to_str().unwrap();
+    for args in [&["list"][..], &["add", "x"], &["init"]] {
+        e.write("x", b"x");
+        let o = e.run(go, Some(REAL), args);
+        assert!(!o.status.success(), "the Go version accepted a VAULT 3 vault: {args:?}");
+    }
+    assert_eq!(std::fs::read(e.dir.join("store/.vault")).unwrap(), marker, "and changed nothing");
+}
+
+#[test]
+fn v3_upgrade_backup_and_recover() {
+    let e = Env::new("v3-up");
+    genkey(&e, RUST, true);
+    e.ok(RUST, None, &["init"]);
+    let big = pattern(5 << 20, 9);
+    e.write("in/big.bin", &big);
+    e.write("in/note", b"note");
+    e.ok(RUST, Some(REAL), &["add", "in"]);
+    e.write("d.txt", b"decoy");
+    e.ok(RUST, Some(DECOY), &["add", "d.txt"]);
+    let dry = e.ok(RUST, Some(REAL), &["upgrade", "--dry-run", "-o", "new"]);
+    assert!(dry.contains("import this key's 2 file(s)"), "{dry}");
+    e.ok(RUST, Some(REAL), &["upgrade", "--to", "3", "-o", "new"]);
+    assert_eq!(
+        e.run(RUST, Some(REAL), &["upgrade", "--activate", "-o", "new"]).status.code(),
+        Some(1),
+        "verify first"
+    );
+    e.ok(RUST, Some(REAL), &["upgrade", "--verify", "-o", "new"]);
+    e.ok(RUST, Some(REAL), &["upgrade", "--activate", "-o", "new"]);
+    assert!(e.ok(RUST, Some(REAL), &["upgrade", "--status", "-o", "new"]).contains("activated"));
+    // The decoy imports later with its own passphrase.
+    e.ok(RUST, Some(DECOY), &["upgrade", "--resume", "-o", "new"]);
+    let new = |pass: &str, args: &[&str]| {
+        let o = e
+            .cmd(RUST, Some(pass))
+            .env("VAULT_DIR", e.dir.join("new"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(o.status.success(), "{args:?}: {}", stderr(&o));
+        o.stdout
+    };
+    assert_eq!(new(REAL, &["ls", "in"]), b"big.bin\nnote\n");
+    assert_eq!(new(DECOY, &["ls"]), b"d.txt\n");
+    new(REAL, &["get", "in/big.bin", "-o", "big.out"]);
+    assert_eq!(std::fs::read(e.dir.join("big.out")).unwrap(), big);
+    // The VAULT 2 vault still works as before.
+    assert_eq!(e.get(RUST, REAL, "in/note"), b"note");
+
+    // Backups of the new vault: whole, verified, restored elsewhere.
+    new(REAL, &["backup", "create", "bk"]);
+    new(REAL, &["backup", "verify", "bk"]);
+    assert!(String::from_utf8(new(REAL, &["backup", "list", "bk"])).unwrap().contains("opaque"));
+    new(REAL, &["backup", "restore", "bk", "1", "restored"]);
+    let o = e
+        .cmd(RUST, Some(DECOY))
+        .env("VAULT_DIR", e.dir.join("restored"))
+        .args(["ls"])
+        .output()
+        .unwrap();
+    assert_eq!(o.stdout, b"d.txt\n", "{}", stderr(&o));
+
+    // Recovery, through the separate program too.
+    let scan = String::from_utf8(new(REAL, &["recover", "--scan"])).unwrap();
+    assert!(scan.contains("newest intact generation"), "{scan}");
+    let o = e
+        .cmd(LIFEBOAT, Some(REAL))
+        .env("VAULT_DIR", e.dir.join("new"))
+        .args(["-o", "saved", "--plain"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(std::fs::read(e.dir.join("saved/in/big.bin")).unwrap(), big);
+}
