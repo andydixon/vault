@@ -199,11 +199,11 @@ pub fn extend(mnt: &Path, secs: u64, seed: Option<&[u8]>) -> Result<u64> {
 }
 
 /// Escapes a path for a tab-separated line: `\\`, `\t`, `\n`.
-fn esc(s: &str) -> String {
+pub fn esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n")
 }
 
-fn unesc(s: &str) -> String {
+pub fn unesc(s: &str) -> String {
     let mut out = String::new();
     let mut it = s.chars();
     while let Some(c) = it.next() {
@@ -241,7 +241,8 @@ pub struct Status {
 }
 
 impl Status {
-    fn parse(s: &str) -> Option<Status> {
+    /// Parses the payload of a `status` reply (after `ok `).
+    pub fn parse(s: &str) -> Option<Status> {
         let mut map = std::collections::BTreeMap::new();
         for f in s.split('\t') {
             let (k, v) = f.split_once('=')?;
