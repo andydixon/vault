@@ -78,7 +78,7 @@ no history, snapshots, backups, recovery tool or upgrade path.
 | Stage | Scope | Status |
 |---|---|---|
 | 0 | assessment, this plan | done |
-| 1 | format and cryptographic design, leakage analysis, vectors | in progress |
+| 1 | format and cryptographic design, leakage analysis (vectors with stage 3) | done (design; review outstanding) |
 | 2 | storage engine API, format detection, VAULT 2 adapter | not started |
 | 3 | object engine: chunks, manifests, sparse files, range reads | not started |
 | 4 | metadata B+tree, persistent directories, transactions, recovery | not started |
