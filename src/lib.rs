@@ -17,6 +17,7 @@ pub mod pipeline;
 pub mod platform;
 pub mod rng;
 pub mod secret;
+pub mod session;
 pub mod store;
 #[cfg(test)]
 mod testutil;
