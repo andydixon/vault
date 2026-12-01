@@ -24,7 +24,9 @@
 //! keep serving an open file after the session ends.
 //!
 //! Control protocol on the socket, one line each way, at most 128 bytes,
-//! two-second deadline, peer UID checked: `status`, `extend SECONDS`,
+//! two-second deadline, peer UID checked: `status` (mount point, seconds
+//! left or `-`, idle timeout in seconds or `-`, lock-on-sleep 0/1, tab
+//! separated), `extend SECONDS`,
 //! `lock` (unmount; fails if busy), `emergency` (revoke at once, detach,
 //! exit). No key material is ever sent.
 
@@ -153,19 +155,42 @@ fn control_socket(sock: &Path, line: &str) -> std::io::Result<String> {
     Ok(r.trim_end().to_string())
 }
 
-/// `status` from every live mount of this user.
-pub fn list() -> Result<Vec<String>> {
+/// One mount as `status` reports it.
+pub struct Status {
+    pub mountpoint: PathBuf,
+    /// Seconds left, or `None` without a countdown.
+    pub left: Option<u64>,
+    pub idle: Option<u64>,
+    pub lock_on_sleep: bool,
+}
+
+impl Status {
+    fn parse(s: &str) -> Option<Status> {
+        let f: Vec<&str> = s.split('\t').collect();
+        let [m, left, idle, sleep] = f[..] else { return None };
+        let n = |v: &str| if v == "-" { Some(None) } else { v.parse().ok().map(Some) };
+        Some(Status {
+            mountpoint: PathBuf::from(m),
+            left: n(left)?,
+            idle: n(idle)?,
+            lock_on_sleep: sleep == "1",
+        })
+    }
+}
+
+/// Every live mount of this user, sorted by mount point.
+pub fn list() -> Result<Vec<Status>> {
     let dir = crate::agent::runtime_dir()?;
     let mut out = Vec::new();
     for e in std::fs::read_dir(&dir).map_err(|e| Error::io("open", &dir, &e))?.flatten() {
         if e.file_name().to_string_lossy().starts_with("mount-")
             && let Ok(r) = control_socket(&e.path(), "status")
-            && let Some(s) = r.strip_prefix("ok ")
+            && let Some(s) = r.strip_prefix("ok ").and_then(Status::parse)
         {
-            out.push(s.to_string());
+            out.push(s);
         }
     }
-    out.sort();
+    out.sort_by(|a, b| a.mountpoint.cmp(&b.mountpoint));
     Ok(out)
 }
 
@@ -451,7 +476,8 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, policy: &str, report: &dyn Fn(&s
         match words[..] {
             ["status"] => {
                 let left = session.remaining().map_or("-".to_string(), |d| d.as_secs().to_string());
-                reply(&format!("ok {}\t{left}", mnt.display()));
+                let idle = policy.idle.map_or("-".to_string(), |d| d.as_secs().to_string());
+                reply(&format!("ok {}\t{left}\t{idle}\t{}", mnt.display(), policy.lock_on_sleep as u8));
             }
             ["extend", secs] => match secs.parse::<u64>() {
                 Ok(s) if s > 0 => match session.extend(Duration::from_secs(s)) {
@@ -517,6 +543,20 @@ mod tests {
         assert_eq!(decode(&encode(&Policy::default())), Some(Policy::default()));
         for bad in ["", "1,2,3", "1,2,3,2", "a,0,0,0", "1,2,3,4,5"] {
             assert_eq!(decode(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn status_parses() {
+        let s = Status::parse("/home/a/Private\t125\t-\t1").unwrap();
+        assert_eq!(
+            (s.mountpoint, s.left, s.idle, s.lock_on_sleep),
+            (PathBuf::from("/home/a/Private"), Some(125), None, true)
+        );
+        let s = Status::parse("/m\t-\t900\t0").unwrap();
+        assert_eq!((s.left, s.idle, s.lock_on_sleep), (None, Some(900), false));
+        for bad in ["/m", "/m\t1\t2", "/m\tx\t-\t1", "/m\t1\t-\t1\textra"] {
+            assert!(Status::parse(bad).is_none(), "{bad:?}");
         }
     }
 }

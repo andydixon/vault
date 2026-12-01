@@ -784,10 +784,9 @@ mod mounts {
     pub fn list() -> Result<Vec<String>> {
         Ok(mount::list()?
             .into_iter()
-            .map(|l| match l.split_once('\t') {
-                Some((m, "-")) => format!("{m}\tno countdown"),
-                Some((m, s)) => format!("{m}\t{} left", util::format_duration(Duration::from_secs(s.parse().unwrap_or(0)))),
-                None => l,
+            .map(|s| match s.left {
+                Some(n) => format!("{}\t{} left", s.mountpoint.display(), util::format_duration(Duration::from_secs(n))),
+                None => format!("{}\tno countdown", s.mountpoint.display()),
             })
             .collect())
     }
@@ -809,10 +808,7 @@ mod mounts {
         let req = if emergency { "emergency" } else { "lock" };
         let targets: Vec<PathBuf> = match mnt {
             Some(m) => vec![m.to_path_buf()],
-            None => mount::list()?
-                .iter()
-                .filter_map(|l| l.split_once('\t').map(|(m, _)| PathBuf::from(m)))
-                .collect(),
+            None => mount::list()?.into_iter().map(|s| s.mountpoint).collect(),
         };
         if mnt.is_some() {
             answer(mount::control(&targets[0], req)?)?;
