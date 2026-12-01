@@ -9,6 +9,7 @@
 pub mod absorb;
 pub mod activity;
 pub mod agent;
+pub mod backup;
 pub mod cli;
 pub mod crypto;
 pub mod doctor;
