@@ -107,7 +107,6 @@ struct Opts {
 #[cfg(target_os = "linux")]
 mod backend {
     use super::*;
-    use vault::session::Policy;
 
     pub fn mounts() -> Vec<Row> {
         vault::mount::list()
@@ -129,13 +128,12 @@ mod backend {
         let id = vault::keyfile::unlock(key, pass.as_bytes()).map_err(|e| e.to_string())?;
         drop(pass);
         let d = |n: u64| (n > 0).then(|| Duration::from_secs(n));
-        let policy = Policy {
-            ttl: d(o.ttl),
-            idle: d(o.idle),
-            max_life: None,
-            lock_on_sleep: o.sleep,
-        };
-        let hidden = vault::mount::start(dir, mnt, &id, &policy, !o.read_only).map_err(s)?;
+        let mut opts = vault::sentinel::Options::profile(vault::sentinel::Profile::Standard);
+        opts.policy.ttl = d(o.ttl);
+        opts.policy.idle = d(o.idle);
+        opts.policy.lock_on_sleep = o.sleep;
+        opts.writable = !o.read_only;
+        let hidden = vault::mount::start(dir, mnt, &id, &opts).map_err(s)?;
         id.close();
         Ok(match hidden {
             0 => format!("Mounted at {}.", mnt.display()),

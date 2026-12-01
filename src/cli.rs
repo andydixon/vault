@@ -54,18 +54,33 @@ pub const USAGE: &str = "Usage:
     vault unlock [--for DURATION]   remember the passphrase for DURATION
     [--idle]                        (default 5m), so commands skip asking;
                                     with --idle, DURATION since last used
-    vault lock                      forget it now
+    vault lock [--all [--emergency]] forget it now; --all also unmounts
+                                    every mounted vault
     vault mount DIR                 mount the vault at the empty directory
-    [--for DURATION | --no-expiry]  DIR (Linux), writable unless --read-only;
-    [--idle-timeout DURATION]       it locks itself after DURATION (default
-    [--max-life DURATION]           1h), after --idle-timeout without use,
-    [--lock-on-sleep=false]         or when the computer sleeps; --max-life
-    [--read-only]                   caps extensions
-    vault mounts                    list mounted vaults and their time left
-    vault extend DIR --for DURATION add time to a mount's countdown
+    [--profile standard|hardened|maximum]  DIR (Linux), writable unless
+    [--for DURATION | --no-expiry]  --read-only (or --forensic: read-only
+    [--idle-timeout DURATION]       and nothing written to the vault); it
+    [--idle-source filesystem|system|desktop]  locks itself after DURATION
+    [--max-life DURATION]           (default 1h), after --idle-timeout
+    [--lock-on-sleep=false]         without activity, when the computer
+    [--lock-on-screen-lock=false]   sleeps or its screen locks, at logout,
+    [--require-device NAME]         or when the registered device is
+    [--extend click|passphrase|never]  removed; --max-life caps extensions
+    [--cache N] [--read-only] [--forensic] [--log=true|false]
+    vault mounts [--json]           list mounted vaults and their time left
+    vault status [--security] [--json]  mounts, the agent, and with
+                                    --security each mount's protections
+    vault extend DIR --for DURATION add time to a mount's countdown (asks
+                                    for the passphrase if its policy says so)
     vault unmount DIR|--all         unmount; fails while files are open
     [--emergency]                   unless --emergency, which cuts off
                                     access at once
+    vault devices list [--json]     USB devices attached now
+    vault devices register NAME [PORT]  enrol an attached device for
+                                    --require-device (presence only)
+    vault devices remove NAME       forget an enrolled device
+    vault doctor [--json] [--bundle FILE]  what this system protects, and
+                                    a support bundle to inspect and save
 
 Options (any command):
     --key PATH     key file (default $VAULT_KEY, else ~/.vault/key)
@@ -135,6 +150,17 @@ struct Flags {
     emergency: bool,
     all: bool,
     read_only: bool,
+    profile: Option<String>,
+    idle_source: Option<String>,
+    require_device: Option<String>,
+    extend: Option<String>,
+    cache: Option<String>,
+    bundle: Option<String>,
+    forensic: bool,
+    security: bool,
+    json: bool,
+    lock_on_screen_lock: Option<bool>,
+    log: Option<bool>,
 }
 
 enum FlagKind {
@@ -145,9 +171,25 @@ enum FlagKind {
 
 fn flag_kind(name: &str) -> Option<FlagKind> {
     Some(match name {
-        "key" | "vault" | "o" | "filler" | "workers" | "max-bytes" | "max-pages" => FlagKind::Str,
-        "yes" | "idle" | "r" | "f" | "rf" | "fr" | "no-expiry" | "lock-on-sleep" | "emergency" | "all" | "read-only" => FlagKind::Bool,
-        "for" | "timeout" | "idle-timeout" | "max-life" => FlagKind::Dur,
+        "key" | "vault" | "o" | "filler" | "workers" | "max-bytes" | "max-pages" | "profile" | "idle-source" | "require-device"
+        | "extend" | "cache" | "bundle" => FlagKind::Str,
+        "yes"
+        | "idle"
+        | "r"
+        | "f"
+        | "rf"
+        | "fr"
+        | "no-expiry"
+        | "lock-on-sleep"
+        | "emergency"
+        | "all"
+        | "read-only"
+        | "forensic"
+        | "security"
+        | "json"
+        | "lock-on-screen-lock"
+        | "log" => FlagKind::Bool,
+        "for" | "ttl" | "timeout" | "idle-timeout" | "max-life" => FlagKind::Dur,
         _ => return None,
     })
 }
@@ -165,8 +207,13 @@ impl Flags {
         match flag_kind(name).expect("known flag") {
             FlagKind::Bool => {
                 let b = go_parse_bool(value).ok_or_else(|| format!("invalid boolean value {value:?} for -{name}: parse error"))?;
-                if name == "lock-on-sleep" {
-                    self.lock_on_sleep = Some(b);
+                match name {
+                    "lock-on-sleep" => self.lock_on_sleep = Some(b),
+                    "lock-on-screen-lock" => self.lock_on_screen_lock = Some(b),
+                    "log" => self.log = Some(b),
+                    _ => {}
+                }
+                if matches!(name, "lock-on-sleep" | "lock-on-screen-lock" | "log") {
                     return Ok(());
                 }
                 *match name {
@@ -174,6 +221,9 @@ impl Flags {
                     "emergency" => &mut self.emergency,
                     "all" => &mut self.all,
                     "read-only" => &mut self.read_only,
+                    "forensic" => &mut self.forensic,
+                    "security" => &mut self.security,
+                    "json" => &mut self.json,
                     "yes" => &mut self.yes,
                     "idle" => &mut self.idle,
                     "r" => &mut self.r,
@@ -185,7 +235,7 @@ impl Flags {
             FlagKind::Dur => {
                 let d = util::parse_duration(value).map_err(|_| format!("invalid value {value:?} for flag -{name}: parse error"))?;
                 *match name {
-                    "for" => &mut self.ttl,
+                    "for" | "ttl" => &mut self.ttl,
                     "idle-timeout" => &mut self.idle_timeout,
                     "max-life" => &mut self.max_life,
                     _ => &mut self.timeout,
@@ -200,6 +250,12 @@ impl Flags {
                     "filler" => self.filler = v,
                     "workers" => self.workers = v,
                     "max-bytes" => self.max_bytes = v,
+                    "profile" => self.profile = v,
+                    "idle-source" => self.idle_source = v,
+                    "require-device" => self.require_device = v,
+                    "extend" => self.extend = v,
+                    "cache" => self.cache = v,
+                    "bundle" => self.bundle = v,
                     _ => self.max_pages = v,
                 }
             }
@@ -327,12 +383,7 @@ fn decoy_passphrase() -> Result<SecretVec> {
 }
 
 fn home() -> Option<PathBuf> {
-    let v = if cfg!(windows) {
-        std::env::var_os("USERPROFILE")
-    } else {
-        std::env::var_os("HOME")
-    };
-    v.filter(|h| !h.is_empty()).map(PathBuf::from)
+    util::home_dir()
 }
 
 fn default_path(flag: &Option<String>, env: &str, name: &str) -> Result<PathBuf> {
@@ -434,6 +485,15 @@ pub fn main() -> i32 {
     if args.len() < 2 {
         say!("{USAGE}");
         return 2;
+    }
+    #[cfg(all(feature = "mount", target_os = "linux"))]
+    if args[1] == crate::sentinel::watchdog::CMD && args.len() == 6 {
+        return crate::sentinel::watchdog::run(
+            &args[2].to_string_lossy(),
+            Path::new(&args[3]),
+            Path::new(&args[4]),
+            args[5] == "log",
+        );
     }
     #[cfg(all(feature = "mount", target_os = "linux"))]
     if args[1] == crate::mount::MOUNT_CMD && args.len() == 6 {
@@ -706,9 +766,24 @@ fn run(cmd: &str, args: &[String]) -> Result<i32> {
             want(0, 0)?;
             if agent::stop(&ctx.key()?) {
                 say!("locked");
-            } else {
+            } else if !ctx.flags.all {
                 say!("nothing was unlocked");
             }
+            if ctx.flags.all {
+                mounts::unmount(None, ctx.flags.emergency)?;
+            }
+        }
+        "status" => {
+            want(0, 0)?;
+            mounts::status(&ctx)?;
+        }
+        "doctor" => {
+            want(0, 0)?;
+            doctor(&ctx)?;
+        }
+        "devices" => {
+            want(1, 3)?;
+            devices(&ctx, &pos)?;
         }
         "mount" => {
             want(1, 1)?;
@@ -716,8 +791,12 @@ fn run(cmd: &str, args: &[String]) -> Result<i32> {
         }
         "mounts" => {
             want(0, 0)?;
-            for l in mounts::list()? {
-                out(&format!("{l}\n"));
+            if ctx.flags.json {
+                out(&format!("{}\n", mounts::json(false)?));
+            } else {
+                for l in mounts::list()? {
+                    out(&format!("{l}\n"));
+                }
             }
         }
         "extend" => {
@@ -726,7 +805,7 @@ fn run(cmd: &str, args: &[String]) -> Result<i32> {
                 Some(t) if t >= 1_000_000_000 => t / 1_000_000_000,
                 _ => crate::bail!("extend needs --for DURATION of at least 1s, such as 30m"),
             };
-            mounts::extend(Path::new(&pos[0]), by as u64)?;
+            mounts::extend(&ctx, Path::new(&pos[0]), by as u64)?;
         }
         "unmount" | "umount" => {
             if ctx.flags.all {
@@ -747,7 +826,6 @@ fn run(cmd: &str, args: &[String]) -> Result<i32> {
 mod mounts {
     use super::*;
     use crate::mount;
-    use crate::session::Policy;
 
     fn positive(ns: Option<i64>, flag: &str) -> Result<Option<Duration>> {
         match ns {
@@ -758,29 +836,93 @@ mod mounts {
     }
 
     pub fn mount(ctx: &Ctx, mnt: &Path) -> Result<()> {
+        use crate::sentinel::{Options, Profile, Want, parse_extend, parse_idle, usb};
         let f = &ctx.flags;
+        let profile = match &f.profile {
+            None => Profile::Standard,
+            Some(p) => Profile::parse(p).ok_or_else(|| Error::new(format!("unknown profile {p:?}: standard, hardened or maximum")))?,
+        };
+        let mut o = Options::profile(profile);
         if f.no_expiry && f.ttl.is_some() {
             crate::bail!("--for and --no-expiry cannot be used together");
         }
-        let ttl = positive(f.ttl, "for")?.or((!f.no_expiry).then_some(Duration::from_secs(3600)));
-        let policy = Policy {
-            ttl,
-            idle: positive(f.idle_timeout, "idle-timeout")?,
-            max_life: positive(f.max_life, "max-life")?,
-            lock_on_sleep: f.lock_on_sleep.unwrap_or(true),
-        };
+        if f.no_expiry {
+            o.policy.ttl = None;
+        }
+        if let Some(t) = positive(f.ttl, "for")? {
+            o.policy.ttl = Some(t);
+        }
+        if let Some(t) = positive(f.idle_timeout, "idle-timeout")? {
+            o.policy.idle = Some(t);
+        }
+        if let Some(t) = positive(f.max_life, "max-life")? {
+            o.policy.max_life = Some(t);
+        }
+        if let Some(b) = f.lock_on_sleep {
+            o.policy.lock_on_sleep = b;
+        }
+        if let Some(b) = f.lock_on_screen_lock {
+            o.screen_lock = if b { Want::Required } else { Want::Off };
+            o.policy.lock_on_screen_lock = b;
+        }
+        if let Some(s) = &f.idle_source {
+            o.policy.idle_source =
+                parse_idle(s).ok_or_else(|| Error::new(format!("unknown idle source {s:?}: filesystem, system or desktop")))?;
+        }
+        if let Some(s) = &f.extend {
+            o.policy.extend =
+                parse_extend(s).ok_or_else(|| Error::new(format!("unknown extension rule {s:?}: click, passphrase or never")))?;
+        }
+        if let Some(c) = &f.cache {
+            o.cache = c
+                .parse()
+                .ok()
+                .filter(|&n: &usize| n <= 64)
+                .ok_or_else(|| Error::new("--cache needs a number of objects from 0 to 64"))?;
+        }
+        if let Some(b) = f.log {
+            o.log = b;
+        }
+        o.writable = !f.read_only && !f.forensic;
+        o.forensic = f.forensic;
+        if let Some(d) = &f.require_device {
+            let list = usb::load(&usb::registry_path()?)?;
+            o.device = Some(usb::resolve(&list, d).ok_or_else(|| {
+                Error::new(format!(
+                    "no registered device {d:?}; see vault devices list and vault devices register"
+                ))
+            })?);
+        }
+        o.check().map_err(Error::new)?;
         let (key, dir) = (ctx.key()?, ctx.vault_dir()?);
         mount::check_mountpoint(mnt, &dir, &key)?;
         let id = key_identity(&key)?;
-        let hidden = mount::start(&dir, mnt, &id, &policy, !f.read_only)?;
+        let hidden = mount::start(&dir, mnt, &id, &o)?;
         id.close();
-        let how = if f.read_only { "read-only" } else { "writable" };
-        match ttl.or(policy.max_life) {
+        let how = if o.forensic {
+            "forensic (read-only)"
+        } else if o.writable {
+            "writable"
+        } else {
+            "read-only"
+        };
+        match o.policy.ttl.or(o.policy.max_life) {
             Some(d) => say!("mounted {how} at {}; locks in {}", mnt.display(), util::format_duration(d)),
             None => say!("mounted {how} at {}; no countdown", mnt.display()),
         }
         if hidden > 0 {
             say!("warning: {hidden} files are not shown because a folder has the same name; vault get still reaches them");
+        }
+        // Say what was asked for but could not be had.
+        if let Some(s) = mount::list()?
+            .into_iter()
+            .find(|s| s.mountpoint == std::fs::canonicalize(mnt).unwrap_or(mnt.to_path_buf()))
+        {
+            for (name, st) in &s.protections {
+                if matches!(st, crate::sentinel::Status::Unsupported | crate::sentinel::Status::Failed) {
+                    say!("note: {name}: {}", st.name());
+                }
+            }
         }
         Ok(())
     }
@@ -789,7 +931,13 @@ mod mounts {
         Ok(mount::list()?
             .into_iter()
             .map(|s| {
-                let how = if s.writable { "writable" } else { "read-only" };
+                let how = if s.forensic {
+                    "forensic"
+                } else if s.writable {
+                    "writable"
+                } else {
+                    "read-only"
+                };
                 match s.left {
                     Some(n) => format!(
                         "{}\t{how}\t{} left",
@@ -802,17 +950,106 @@ mod mounts {
             .collect())
     }
 
+    pub fn json(security: bool) -> Result<serde_json::Value> {
+        Ok(serde_json::Value::Array(
+            mount::list()?
+                .into_iter()
+                .map(|s| {
+                    let mut v = serde_json::json!({
+                        "mountpoint": s.mountpoint,
+                        "seconds_left": s.left,
+                        "idle_timeout": s.idle,
+                        "writable": s.writable,
+                        "forensic": s.forensic,
+                        "profile": s.profile,
+                        "phase": s.phase,
+                        "extend": s.extend,
+                        "lock_on_sleep": s.lock_on_sleep,
+                    });
+                    if security {
+                        v["protections"] = s
+                            .protections
+                            .iter()
+                            .map(|(k, p)| (k.clone(), serde_json::Value::from(p.name())))
+                            .collect();
+                    }
+                    v
+                })
+                .collect(),
+        ))
+    }
+
+    pub fn status(ctx: &Ctx) -> Result<()> {
+        let f = &ctx.flags;
+        let unlocked = ctx.key().ok().is_some_and(|k| agent::identity(&k).is_ok());
+        if f.json {
+            let mut v = serde_json::json!({ "agent_unlocked": unlocked, "mounts": json(f.security)? });
+            if f.security {
+                v["system"] = crate::doctor::json(&crate::doctor::run());
+            }
+            out(&format!("{v}\n"));
+            return Ok(());
+        }
+        out(&format!("agent: {}\n", if unlocked { "unlocked" } else { "locked" }));
+        let all = mount::list()?;
+        if all.is_empty() {
+            out("mounts: none\n");
+        }
+        for s in all {
+            let left = s.left.map_or("no countdown".to_string(), |n| {
+                format!("{} left", util::format_duration(Duration::from_secs(n)))
+            });
+            let how = if s.forensic {
+                "forensic"
+            } else if s.writable {
+                "writable"
+            } else {
+                "read-only"
+            };
+            out(&format!(
+                "{}\t{how}\t{}\t{left}\t{} profile\n",
+                s.mountpoint.display(),
+                s.phase,
+                s.profile
+            ));
+            if f.security {
+                for (k, p) in &s.protections {
+                    out(&format!("    {k:<22} {}\n", p.name()));
+                }
+            }
+        }
+        if f.security {
+            out("system:\n");
+            for l in crate::doctor::text(&crate::doctor::run()).lines() {
+                out(&format!("    {l}\n"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn extend(ctx: &Ctx, mnt: &Path, secs: u64) -> Result<()> {
+        let canon = std::fs::canonicalize(mnt).unwrap_or(mnt.to_path_buf());
+        let rule = mount::list()?.into_iter().find(|s| s.mountpoint == canon).map(|s| s.extend);
+        let left = if rule.as_deref() == Some("passphrase") {
+            // Always the passphrase itself: an unlocked agent is not proof.
+            let pass = read_passphrase("Enter passphrase to extend:")?;
+            let id = keyfile::unlock(&ctx.key()?, pass.expose()).map_err(|_| Error::new("re-authentication failed"))?;
+            drop(pass);
+            let r = mount::extend(mnt, secs, Some(id.seed()));
+            id.close();
+            r?
+        } else {
+            mount::extend(mnt, secs, None)?
+        };
+        say!("{} locks in {}", mnt.display(), util::format_duration(Duration::from_secs(left)));
+        Ok(())
+    }
+
     fn answer(r: String) -> Result<String> {
         match r.strip_prefix("ok") {
             Some(rest) => Ok(rest.trim().to_string()),
             None => Err(Error::new(r.strip_prefix("error ").unwrap_or(&r).to_string())),
         }
-    }
-
-    pub fn extend(mnt: &Path, secs: u64) -> Result<()> {
-        let left: u64 = answer(mount::control(mnt, &format!("extend {secs}"))?)?.parse().unwrap_or(0);
-        say!("{} locks in {}", mnt.display(), util::format_duration(Duration::from_secs(left)));
-        Ok(())
     }
 
     pub fn unmount(mnt: Option<&Path>, emergency: bool) -> Result<()> {
@@ -854,11 +1091,172 @@ mod mounts {
     pub fn list() -> Result<Vec<String>> {
         Err(Error::new(UNSUPPORTED))
     }
-    pub fn extend(_: &Path, _: u64) -> Result<()> {
+    pub fn extend(_: &Ctx, _: &Path, _: u64) -> Result<()> {
         Err(Error::new(UNSUPPORTED))
+    }
+    pub fn json(_: bool) -> Result<serde_json::Value> {
+        Err(Error::new(UNSUPPORTED))
+    }
+    pub fn status(ctx: &Ctx) -> Result<()> {
+        let unlocked = ctx.key().ok().is_some_and(|k| agent::identity(&k).is_ok());
+        out(&format!(
+            "agent: {}\nmounts: unsupported on this platform\n",
+            if unlocked { "unlocked" } else { "locked" }
+        ));
+        if ctx.flags.security {
+            out(&crate::doctor::text(&crate::doctor::run()));
+        }
+        Ok(())
     }
     pub fn unmount(_: Option<&Path>, _: bool) -> Result<()> {
         Err(Error::new(UNSUPPORTED))
+    }
+}
+
+/// `vault doctor`: the security diagnostics, and an optional support
+/// bundle shown in full before it is written.
+fn doctor(ctx: &Ctx) -> Result<()> {
+    let checks = crate::doctor::run();
+    let Some(file) = &ctx.flags.bundle else {
+        if ctx.flags.json {
+            out(&format!("{}\n", crate::doctor::json(&checks)));
+        } else {
+            out(&crate::doctor::text(&checks));
+        }
+        return Ok(());
+    };
+    // Versions, platform, checks and the activity log: no paths, names,
+    // keys or vault contents.
+    let bundle = serde_json::json!({
+        "vault_version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "kernel": std::fs::read_to_string("/proc/sys/kernel/osrelease").ok().map(|s| s.trim().to_string()),
+        "checks": crate::doctor::json(&checks),
+        "activity": crate::activity::tail(200),
+    });
+    let text = serde_json::to_string_pretty(&bundle).expect("serialisable");
+    out(&format!("{text}\n"));
+    if !ctx.flags.yes {
+        if !stdin_is_terminal() {
+            crate::bail!("review the bundle above, then run again with --yes to save it");
+        }
+        if !crate::platform::term::confirm(&format!("Save this to {file}?"))? {
+            say!("not saved");
+            return Ok(());
+        }
+    }
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let p = Path::new(file);
+    o.open(p)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .map_err(|e| Error::io("write", p, &e))?;
+    say!("saved {file}; nothing was sent anywhere");
+    Ok(())
+}
+
+/// `vault devices list|register|remove`: presence-only USB tethering.
+fn devices(ctx: &Ctx, pos: &[String]) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use crate::sentinel::usb;
+        let reg = usb::registry_path()?;
+        let mut list = usb::load(&reg)?;
+        match pos.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["list"] => {
+                let attached = usb::list();
+                if ctx.flags.json {
+                    let v: Vec<_> = attached
+                        .iter()
+                        .map(|d| {
+                            serde_json::json!({
+                                "port": d.port, "name": d.name(), "manufacturer": d.manufacturer, "model": d.model,
+                                "vendor_id": format!("{:04x}", d.vendor), "product_id": format!("{:04x}", d.product),
+                                "id": d.id(), "authorized": d.authorized, "capabilities": d.capabilities,
+                                "registered_as": list.iter().find(|e| Some(&e.id) == d.id().as_ref()).map(|e| &e.name),
+                            })
+                        })
+                        .collect();
+                    out(&format!("{}\n", serde_json::Value::Array(v)));
+                    return Ok(());
+                }
+                for d in &attached {
+                    let reg = list
+                        .iter()
+                        .find(|e| Some(&e.id) == d.id().as_ref())
+                        .map_or(String::new(), |e| format!("  [registered as {}]", e.name));
+                    let caps = if d.capabilities.is_empty() {
+                        "-".to_string()
+                    } else {
+                        d.capabilities.join(",")
+                    };
+                    let id = d.id().unwrap_or_else(|| "(no serial number: cannot be registered)".into());
+                    out(&format!("{:<8} {:<34} {:<10} {id}{reg}\n", d.port, d.name(), caps));
+                }
+                for e in &list {
+                    if !attached.iter().any(|d| d.id().as_ref() == Some(&e.id)) {
+                        out(&format!(
+                            "{:<8} {:<34} {:<10} {}  [registered as {}, not attached]\n",
+                            "-", e.description, "-", e.id, e.name
+                        ));
+                    }
+                }
+            }
+            ["register", name] | ["register", name, _] => {
+                let attached = usb::list();
+                let candidates: Vec<_> = match pos.get(2) {
+                    Some(p) => attached
+                        .iter()
+                        .filter(|d| &d.port == p || d.id().as_deref() == Some(p.as_str()))
+                        .collect(),
+                    None => attached.iter().filter(|d| d.id().is_some()).collect(),
+                };
+                let d = match candidates[..] {
+                    [d] => d,
+                    [] => crate::bail!("no matching attached device with a serial number; see vault devices list"),
+                    _ => crate::bail!("several devices are attached; name one by its port from vault devices list"),
+                };
+                let id = d
+                    .id()
+                    .ok_or("this device has no serial number, so it cannot be told apart from another of its kind")?;
+                if list.iter().any(|e| e.name == name) {
+                    crate::bail!("a device is already registered as {name:?}");
+                }
+                if !ctx.flags.yes {
+                    say!("register {} ({id}) as {name:?}?", d.name());
+                    say!("presence only: anyone can make a device that reports the same identifiers");
+                    if !stdin_is_terminal() || !crate::platform::term::confirm("Register it?")? {
+                        crate::bail!("not registered (use --yes to skip this question)");
+                    }
+                }
+                list.push(usb::Enrolled {
+                    name: name.to_string(),
+                    id,
+                    description: d.name(),
+                });
+                usb::save(&reg, &list)?;
+                say!("registered {name}");
+            }
+            ["remove", name] => {
+                let n = list.len();
+                list.retain(|e| e.name != name);
+                if list.len() == n {
+                    crate::bail!("no device is registered as {name:?}");
+                }
+                usb::save(&reg, &list)?;
+                say!("removed {name}");
+            }
+            _ => crate::bail!("usage: vault devices list | register NAME [PORT] | remove NAME"),
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ctx, pos);
+        crate::bail!("device tethering is not supported on this platform yet; see docs/HARDWARE_TETHERING.md")
     }
 }
 

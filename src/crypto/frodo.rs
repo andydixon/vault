@@ -304,6 +304,11 @@ fn noise(seed_se: &[u8]) -> (Span, Span, Span, Vec<u16>) {
 }
 
 impl PrivateKey {
+    /// The heap-allocated secret matrix, for memory locking.
+    pub(crate) fn secret_matrix(&self) -> &[u16] {
+        &self.s
+    }
+
     /// CIRCL's `newKeyFromSeed`: seed is s || seedSE || z.
     pub fn derive(seed: &[u8; KEY_SEED_SIZE]) -> Self {
         let mut seed_a = [0u8; SEED_A];

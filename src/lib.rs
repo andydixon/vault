@@ -7,9 +7,11 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod absorb;
+pub mod activity;
 pub mod agent;
 pub mod cli;
 pub mod crypto;
+pub mod doctor;
 pub mod error;
 pub mod keyfile;
 #[cfg(all(feature = "mount", target_os = "linux"))]
@@ -19,6 +21,7 @@ pub mod pipeline;
 pub mod platform;
 pub mod rng;
 pub mod secret;
+pub mod sentinel;
 pub mod session;
 pub mod store;
 #[cfg(test)]

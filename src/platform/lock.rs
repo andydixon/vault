@@ -70,6 +70,29 @@ pub fn acquire(path: &Path, exclusive: bool, waiting: &mut dyn FnMut()) -> io::R
     Ok(Lock { _file: Some(f) })
 }
 
+/// A shared lock that writes nothing: the lock file is opened read-only,
+/// never created, without updating its access time. `Ok(None)` when the
+/// vault has no lock file yet (then nothing can be locked without writing,
+/// and the caller must say so). Fails at once if a writer holds it.
+#[cfg(unix)]
+pub fn acquire_read_only(path: &Path) -> io::Result<Option<Lock>> {
+    use rustix::fs::{FlockOperation, Mode, OFlags, fcntl_lock, open};
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let fd = open(path, flags | OFlags::NOATIME, Mode::empty()).or_else(|_| open(path, flags, Mode::empty()));
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let fd = open(path, flags, Mode::empty());
+    let fd = match fd {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    fcntl_lock(&fd, FlockOperation::NonBlockingLockShared)?;
+    Ok(Some(Lock {
+        _file: Some(File::from(fd)),
+    }))
+}
+
 #[cfg(windows)]
 pub fn acquire(path: &Path, exclusive: bool, waiting: &mut dyn FnMut()) -> io::Result<Lock> {
     use std::os::windows::io::AsRawHandle;

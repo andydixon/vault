@@ -419,6 +419,16 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + (m <= 2) as i64, m, d)
 }
 
+/// The user's home directory, from `HOME` (`USERPROFILE` on Windows).
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    let v = if cfg!(windows) {
+        std::env::var_os("USERPROFILE")
+    } else {
+        std::env::var_os("HOME")
+    };
+    v.filter(|h| !h.is_empty()).map(std::path::PathBuf::from)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

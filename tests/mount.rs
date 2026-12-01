@@ -27,8 +27,14 @@ impl Env {
     }
 
     fn vault(&self, args: &[&str]) -> Output {
+        self.vault_env(args, &[])
+    }
+
+    fn vault_env(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
         Command::new(env!("CARGO_BIN_EXE_vault"))
             .args(args)
+            .envs(env.iter().copied())
+            .env("XDG_STATE_HOME", self.dir.join("state"))
             .current_dir(&self.dir)
             .env("VAULT_PASSPHRASE", "test")
             .env("VAULT_DECOY_PASSPHRASE", "")
@@ -309,4 +315,168 @@ fn refuses_bad_mount_points() {
     }
     let o = e.vault(&["mount", "m", "--for", "1m", "--no-expiry"]);
     assert!(!o.status.success());
+}
+
+/// A private D-Bus with tests/fake_logind.py on it, standing in for
+/// systemd-logind; killed when dropped.
+struct FakeLogind {
+    bus: std::process::Child,
+    logind: std::process::Child,
+    addr: String,
+}
+
+impl FakeLogind {
+    fn start() -> Option<FakeLogind> {
+        use std::io::BufRead;
+        let ok = Command::new("python3").args(["-c", "import dbus, gi"]).output().is_ok_and(|o| o.status.success());
+        if !ok {
+            return None;
+        }
+        let mut bus = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .ok()?;
+        let mut addr = String::new();
+        std::io::BufReader::new(bus.stdout.take()?).read_line(&mut addr).ok()?;
+        let addr = addr.trim().to_string();
+        let mut logind = Command::new("python3")
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake_logind.py"))
+            .env("DBUS_SYSTEM_BUS_ADDRESS", &addr)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .ok()?;
+        let mut ready = String::new();
+        std::io::BufReader::new(logind.stdout.take()?).read_line(&mut ready).ok()?;
+        // Installed but not working is a test failure, not a skip.
+        assert_eq!(ready.trim(), "ready", "tests/fake_logind.py did not start");
+        Some(FakeLogind { bus, logind, addr })
+    }
+
+    fn call(&self, method: &str, arg: Option<&str>) -> String {
+        let mut c = Command::new("dbus-send");
+        c.args([&format!("--bus={}", self.addr), "--print-reply", "--dest=org.freedesktop.login1", "/test", &format!("org.vault.Test.{method}")]);
+        if let Some(a) = arg {
+            c.arg(format!("string:{a}"));
+        }
+        let o = c.output().unwrap();
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+}
+
+impl Drop for FakeLogind {
+    fn drop(&mut self) {
+        let _ = self.logind.kill();
+        let _ = self.bus.kill();
+        let _ = self.logind.wait();
+        let _ = self.bus.wait();
+    }
+}
+
+#[test]
+fn logind_events_lock_the_mount() {
+    if !fuse_available() {
+        return common::skip("FUSE is not available");
+    }
+    let Some(fake) = FakeLogind::start() else {
+        return common::skip("dbus-daemon or python3-dbus is not available");
+    };
+    let e = Env::new("logind");
+    std::fs::write(e.dir.join("a.txt"), b"hello").unwrap();
+    assert!(e.vault(&["add", "a.txt"]).status.success());
+    let bus = [("DBUS_SYSTEM_BUS_ADDRESS", fake.addr.as_str())];
+    for (event, reason) in [
+        ("sleep", "system going to sleep"),
+        ("lock", "screen locked"),
+        ("lockedhint", "screen locked"),
+        ("switch", "login session switched"),
+        ("logout", "logged out"),
+    ] {
+        let o = e.vault_env(&["mount", "m", "--profile", "hardened", "--log"], &bus);
+        assert!(o.status.success(), "{event}: {}", String::from_utf8_lossy(&o.stderr));
+        let st = e.vault_env(&["status", "--security"], &bus);
+        let st = String::from_utf8_lossy(&st.stdout);
+        assert!(st.contains("screen-lock            active"), "{st}");
+        assert!(st.contains("sleep-before-suspend   active"), "{st}");
+        assert_eq!(std::fs::read(e.m().join("a.txt")).unwrap(), b"hello");
+        assert!(fake.call("Inhibitors", None).contains("uint32 1"), "the worker holds a sleep delay inhibitor");
+        fake.call("Emit", Some(event));
+        assert!(wait_unmounted(&e.m(), Duration::from_secs(5)), "{event} did not lock the mount");
+        let log = std::fs::read_to_string(e.dir.join("state/vault/activity.log")).unwrap();
+        assert!(log.lines().last().unwrap().ends_with(&format!("mount ended: {reason}")), "{event}: {log}");
+        assert!(!log.contains("a.txt") && !log.contains(e.m().to_str().unwrap()), "the log names no files or paths");
+    }
+    // Every sleep inhibitor was released when its worker ended.
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(fake.call("Inhibitors", None).contains("uint32 0"));
+}
+
+#[test]
+fn required_screen_lock_refuses_without_logind() {
+    if !fuse_available() {
+        return common::skip("FUSE is not available");
+    }
+    let e = Env::new("nologind");
+    let bus = [("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent/bus")];
+    let o = e.vault_env(&["mount", "m", "--profile", "hardened"], &bus);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("screen-lock monitoring is required but unavailable"));
+    assert!(!mounted(&e.m()));
+    // The standard profile goes ahead and says what it lacks.
+    let o = e.vault_env(&["mount", "m"], &bus);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("note: screen-lock: unsupported"));
+}
+
+#[test]
+fn watchdog_ends_a_stalled_worker() {
+    if !fuse_available() {
+        return common::skip("FUSE is not available");
+    }
+    let e = Env::new("watchdog");
+    assert!(e.vault(&["mount", "m"]).status.success());
+    let pid = std::fs::read_dir("/proc")
+        .unwrap()
+        .filter_map(|d| d.ok())
+        .find(|d| {
+            std::fs::read(d.path().join("cmdline"))
+                .is_ok_and(|c| c.split(|&b| b == 0).nth(1) == Some(b"__mount") && c.windows(e.dir.as_os_str().len()).any(|w| w == e.dir.as_os_str().as_encoded_bytes()))
+        })
+        .map(|d| d.file_name().into_string().unwrap())
+        .expect("worker");
+    // A stopped worker answers nothing; the watchdog (5 s pings, 4 misses)
+    // kills it and detaches the mount.
+    assert!(Command::new("kill").args(["-STOP", &pid]).status().unwrap().success());
+    assert!(wait_unmounted(&e.m(), Duration::from_secs(35)), "the watchdog did not end the stalled mount");
+    assert!(!Path::new(&format!("/proc/{pid}")).exists() || std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap().contains(") Z"));
+}
+
+#[test]
+fn maximum_profile_needs_a_device_and_locked_buffers() {
+    if !fuse_available() {
+        return common::skip("FUSE is not available");
+    }
+    let e = Env::new("maximum");
+    let o = e.vault(&["mount", "m", "--profile", "maximum"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("requires a device"));
+    assert!(!mounted(&e.m()));
+}
+
+#[test]
+fn forensic_mount_writes_nothing() {
+    if !fuse_available() {
+        return common::skip("FUSE is not available");
+    }
+    let e = Env::new("forensic");
+    std::fs::write(e.dir.join("a.txt"), b"hello").unwrap();
+    assert!(e.vault(&["add", "a.txt"]).status.success());
+    let before = all_bytes(&e.dir.join("s"));
+    let o = e.vault(&["mount", "m", "--forensic"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(std::fs::read(e.m().join("a.txt")).unwrap(), b"hello");
+    assert!(std::fs::write(e.m().join("b.txt"), b"x").is_err(), "forensic mounts are read-only");
+    assert!(e.vault(&["unmount", "m"]).status.success());
+    assert_eq!(all_bytes(&e.dir.join("s")), before, "the vault directory is unchanged");
 }

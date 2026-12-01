@@ -36,7 +36,7 @@ impl V {
     fn fs(&self, writable: bool) -> Vfs {
         let s = self.store();
         let cat = s.catalogue().unwrap();
-        Vfs::new(s, cat, 2, writable)
+        Vfs::new(s, cat, 2, 2, writable).unwrap()
     }
 
     fn add(&self, n: &str, body: &[u8]) {
@@ -206,7 +206,7 @@ fn large_drafts_spill_encrypted_and_truncate() {
     for (k, piece) in body.chunks(1 << 20).enumerate() {
         fs.write(f, (k << 20) as u64, piece).unwrap();
     }
-    assert!(fs.file(f).unwrap().draft.as_ref().unwrap().dirty.len() <= DIRTY_OBJECTS);
+    assert!(fs.file(f).unwrap().draft.as_ref().unwrap().dirty.len() <= 2);
     assert!(!fs.file(f).unwrap().draft.as_ref().unwrap().staged.is_empty(), "spilled");
     assert_eq!(read_all(&mut fs, "big"), body, "reads a spilled draft");
     // Truncate into a spilled object, then extend: the tail reads as zero.

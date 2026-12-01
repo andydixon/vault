@@ -1,37 +1,40 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! `vault mount`: the vault as a read-only Linux FUSE filesystem, guarded
-//! by a [`Session`].
+//! `vault mount`: the vault as a Linux FUSE filesystem, guarded by a
+//! [`Session`] and the monitors of `crate::sentinel`.
 //!
 //! `vault mount DIR` asks for the passphrase, then starts a copy of this
 //! binary as a hidden `__mount` worker, exactly as `unlock` starts the
 //! agent: passphrase variables removed from its environment, nothing secret
-//! in argv, the 34-byte suite ID and seed over a pipe. The worker, in its
-//! own session (no controlling terminal):
+//! in argv (only the [`Options`], which hold none), the 34-byte suite ID and
+//! seed over a pipe. The worker, in its own session (no controlling
+//! terminal):
 //!
-//! 1. takes the vault lock shared, without waiting, so no writer (Rust or
-//!    Go) can change the vault while it is mounted, and gives up if one is
-//!    running;
+//! 1. takes the vault lock without waiting (exclusive when writable, shared
+//!    when read-only, read-only and never created when forensic), and gives
+//!    up if another command holds it;
 //! 2. hardens itself (`harden_process`) and reads the seed into a locked
 //!    page; any failure ends it before the key arrives;
-//! 3. starts the session clock, reads the catalogue, builds the tree;
-//! 4. listens on `mount-<hash>` in the agent's private directory, mounts,
-//!    says "ok" and serves until the session ends.
+//! 3. starts the session clock, derives the re-authentication key, opens
+//!    the store and locks the key's memory (failure ends it);
+//! 4. sets up the plaintext arena, reads the catalogue, starts the monitors
+//!    the policy asks for (refusing if a required one cannot start);
+//! 5. listens on `mount-<hash>` in the agent's private directory, mounts,
+//!    starts its watchdog, says "ok" and serves until the session ends.
 //!
-//! Every request is admitted by the session, and a read is admitted again
-//! before its plaintext is handed to the kernel. Files are opened with
+//! Every request is admitted by the session, and a reply is admitted again
+//! before plaintext is handed to the kernel. Files are opened with
 //! `FOPEN_DIRECT_IO`, so reads always reach the worker: no page cache can
 //! keep serving an open file after the session ends.
 //!
-//! Control protocol on the socket, one line each way, at most 128 bytes,
-//! two-second deadline, peer UID checked: `status` (mount point, seconds
-//! left or `-`, idle timeout in seconds or `-`, lock-on-sleep 0/1, tab
-//! separated), `extend SECONDS`,
-//! `lock` (unmount; fails if busy), `emergency` (revoke at once, detach,
-//! exit). No key material is ever sent.
+//! Control protocol (docs/IPC.md): one request line, one reply line, at
+//! most [`LINE`] bytes, peer UID checked, deadlines both ways, every
+//! request prefixed with the protocol version `v1`. No key material is ever
+//! sent; re-authentication is a challenge and an HMAC over it.
 
 use crate::error::{Error, Result};
-use crate::session::{Policy, Reason, Session};
+use crate::sentinel::{Options, Status as Prot};
+use crate::session::{Phase, Reason, Session};
 use crate::store::{MARKER_CONTENT, MARKER_NAME, Store};
 use crate::vfs::{Attr, E, R, Vfs};
 use std::ffi::OsStr;
@@ -42,11 +45,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const MOUNT_CMD: &str = "__mount";
-const LINE: usize = 128;
+pub const PROTOCOL: &str = "v1";
+/// Longest request or reply line, in bytes.
+pub const LINE: usize = 512;
 const TIMEOUT: Duration = Duration::from_secs(2);
-/// Decrypted objects kept per mount (at most 4 MiB each).
-const CACHE_OBJECTS: usize = 8;
+/// A normal unmount that takes longer than this becomes an emergency one.
+const GRACE: Duration = Duration::from_secs(20);
 const SECRETS: [&str; 2] = ["VAULT_PASSPHRASE", "VAULT_DECOY_PASSPHRASE"];
+const REAUTH_INFO: &[u8] = b"vault mount re-authentication v1";
 
 /// The control socket for the mount at `mnt` (taken lexically, so asking
 /// about a mount never touches the mounted filesystem).
@@ -55,35 +61,6 @@ pub fn socket_path(mnt: &Path) -> Result<PathBuf> {
     let abs = crate::agent::go_abs(mnt).map_err(|e| Error::io("abs", mnt, &e))?;
     let sum = sha2::Sha256::digest(abs.as_os_str().as_encoded_bytes());
     Ok(crate::agent::runtime_dir()?.join(format!("mount-{}", crate::store::hex(&sum[..8]))))
-}
-
-fn encode(p: &Policy, writable: bool) -> String {
-    let n = |d: Option<Duration>| d.map_or(0, |d| d.as_nanos() as u64);
-    format!(
-        "{},{},{},{},{}",
-        n(p.ttl),
-        n(p.idle),
-        n(p.max_life),
-        p.lock_on_sleep as u8,
-        writable as u8
-    )
-}
-
-fn decode(s: &str) -> Option<(Policy, bool)> {
-    let v: Vec<u64> = s.split(',').map(|x| x.parse().ok()).collect::<Option<_>>()?;
-    let d = |n: u64| (n > 0).then(|| Duration::from_nanos(n));
-    match v[..] {
-        [t, i, m, s @ 0..=1, w @ 0..=1] => Some((
-            Policy {
-                ttl: d(t),
-                idle: d(i),
-                max_life: d(m),
-                lock_on_sleep: s == 1,
-            },
-            w == 1,
-        )),
-        _ => None,
-    }
 }
 
 /// Refuses a mount point that is not an empty directory of this user, or
@@ -105,9 +82,32 @@ pub fn check_mountpoint(mnt: &Path, vault: &Path, key: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The key that proves knowledge of the identity for re-authenticated
+/// extensions: HKDF-SHA256 of the identity seed. Each identity (real or
+/// decoy) derives its own; neither reveals which it is.
+pub fn reauth_key(seed: &[u8]) -> crate::secret::SecretArray<32> {
+    let mut k = crate::secret::SecretArray::<32>::zero();
+    hkdf::Hkdf::<sha2::Sha256>::new(None, seed)
+        .expand(REAUTH_INFO, k.expose_mut())
+        .expect("32 bytes is a valid length");
+    k
+}
+
+/// The proof for extending by `secs` after challenge `nonce` (hex).
+pub fn reauth_proof(key: &[u8; 32], nonce: &str, secs: u64) -> String {
+    use hmac::{KeyInit, Mac};
+    let mut m = <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(key).expect("any key length");
+    m.update(b"extend\0");
+    m.update(nonce.as_bytes());
+    m.update(b"\0");
+    m.update(&secs.to_be_bytes());
+    crate::store::hex(&m.finalize().into_bytes())
+}
+
 /// Starts a worker serving `vault` at `mnt`; returns how many files are
 /// hidden by a folder of the same name.
-pub fn start(vault: &Path, mnt: &Path, id: &crate::crypto::kem::Identity, policy: &Policy, writable: bool) -> Result<usize> {
+pub fn start(vault: &Path, mnt: &Path, id: &crate::crypto::kem::Identity, o: &Options) -> Result<usize> {
+    o.check().map_err(Error::new)?;
     let sock = socket_path(mnt)?;
     if UnixStream::connect(&sock).is_ok() {
         crate::bail!("{} is already mounted", mnt.display());
@@ -115,11 +115,7 @@ pub fn start(vault: &Path, mnt: &Path, id: &crate::crypto::kem::Identity, policy
     let exe = std::env::current_exe().map_err(|e| Error::new(format!("cannot find this executable: {}", crate::util::io_reason(&e))))?;
     let abs = |p: &Path| crate::agent::go_abs(p).map_err(|e| Error::io("abs", p, &e));
     let mut c = std::process::Command::new(exe);
-    c.arg(MOUNT_CMD)
-        .arg(abs(vault)?)
-        .arg(abs(mnt)?)
-        .arg(&sock)
-        .arg(encode(policy, writable));
+    c.arg(MOUNT_CMD).arg(abs(vault)?).arg(abs(mnt)?).arg(&sock).arg(o.encode());
     for v in SECRETS {
         c.env_remove(v);
     }
@@ -154,22 +150,79 @@ pub fn start(vault: &Path, mnt: &Path, id: &crate::crypto::kem::Identity, policy
     }
 }
 
-/// Sends one control line to the mount at `mnt`; returns its reply.
-pub fn control(mnt: &Path, line: &str) -> Result<String> {
-    control_socket(&socket_path(mnt)?, line).map_err(|_| Error::new(format!("{} is not mounted", mnt.display())))
+/// Sends one control request (without the version) to the mount at `mnt`;
+/// returns its reply.
+pub fn control(mnt: &Path, req: &str) -> Result<String> {
+    control_socket(&socket_path(mnt)?, req).map_err(|_| Error::new(format!("{} is not mounted", mnt.display())))
 }
 
-fn control_socket(sock: &Path, line: &str) -> std::io::Result<String> {
+fn control_socket(sock: &Path, req: &str) -> std::io::Result<String> {
     let mut c = UnixStream::connect(sock)?;
     c.set_read_timeout(Some(Duration::from_secs(10)))?;
     c.set_write_timeout(Some(TIMEOUT))?;
-    c.write_all(format!("{line}\n").as_bytes())?;
+    c.write_all(format!("{PROTOCOL} {req}\n").as_bytes())?;
     let mut r = String::new();
     std::io::BufReader::new(c.take(LINE as u64)).read_line(&mut r)?;
     Ok(r.trim_end().to_string())
 }
 
+/// Whether a worker answers on `sock` within a few seconds.
+pub fn ping(sock: &Path) -> bool {
+    let Ok(mut c) = UnixStream::connect(sock) else { return false };
+    let t = Some(Duration::from_secs(3));
+    if c.set_read_timeout(t).is_err() || c.set_write_timeout(t).is_err() {
+        return false;
+    }
+    if c.write_all(format!("{PROTOCOL} ping\n").as_bytes()).is_err() {
+        return false;
+    }
+    let mut r = String::new();
+    std::io::BufReader::new(c.take(LINE as u64)).read_line(&mut r).is_ok() && r.trim_end() == "ok pong"
+}
+
+/// Extends the mount at `mnt` by `secs`, proving the key when `key` is
+/// given (its seed); returns the seconds now left.
+pub fn extend(mnt: &Path, secs: u64, seed: Option<&[u8]>) -> Result<u64> {
+    let answer = |r: String| match r.strip_prefix("ok") {
+        Some(rest) => Ok(rest.trim().to_string()),
+        None => Err(Error::new(r.strip_prefix("error ").unwrap_or(&r).to_string())),
+    };
+    let req = match seed {
+        None => format!("extend {secs}"),
+        Some(seed) => {
+            let nonce = answer(control(mnt, "challenge")?)?;
+            let k = reauth_key(seed);
+            format!("extend {secs} {}", reauth_proof(k.expose(), &nonce, secs))
+        }
+    };
+    Ok(answer(control(mnt, &req)?)?.parse().unwrap_or(0))
+}
+
+/// Escapes a path for a tab-separated line: `\\`, `\t`, `\n`.
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n")
+}
+
+fn unesc(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some(o) => out.push(o),
+            None => {}
+        }
+    }
+    out
+}
+
 /// One mount as `status` reports it.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Status {
     pub mountpoint: PathBuf,
     /// Seconds left, or `None` without a countdown.
@@ -177,20 +230,47 @@ pub struct Status {
     pub idle: Option<u64>,
     pub lock_on_sleep: bool,
     pub writable: bool,
+    pub forensic: bool,
+    pub profile: String,
+    /// `mounted`, `locking`, or `revoked:<reason>`.
+    pub phase: String,
+    /// `click`, `passphrase` or `never`.
+    pub extend: String,
+    /// Each protection and its status, in a fixed order.
+    pub protections: Vec<(String, Prot)>,
 }
 
 impl Status {
     fn parse(s: &str) -> Option<Status> {
-        let f: Vec<&str> = s.split('\t').collect();
-        let [m, left, idle, sleep, rw] = f[..] else { return None };
+        let mut map = std::collections::BTreeMap::new();
+        for f in s.split('\t') {
+            let (k, v) = f.split_once('=')?;
+            map.insert(k, v);
+        }
         let n = |v: &str| if v == "-" { Some(None) } else { v.parse().ok().map(Some) };
+        let flag = |k: &str| map.get(k).map(|v| *v == "1");
+        let mut protections = Vec::new();
+        for (k, v) in &map {
+            if let Some(p) = k.strip_prefix("p.") {
+                protections.push((p.to_string(), Prot::parse(v)?));
+            }
+        }
         Some(Status {
-            mountpoint: PathBuf::from(m),
-            left: n(left)?,
-            idle: n(idle)?,
-            lock_on_sleep: sleep == "1",
-            writable: rw == "1",
+            mountpoint: PathBuf::from(unesc(map.get("mnt")?)),
+            left: n(map.get("left")?)?,
+            idle: n(map.get("idle")?)?,
+            lock_on_sleep: flag("sleep")?,
+            writable: flag("rw")?,
+            forensic: flag("forensic")?,
+            profile: map.get("profile")?.to_string(),
+            phase: map.get("phase")?.to_string(),
+            extend: map.get("extend")?.to_string(),
+            protections,
         })
+    }
+
+    pub fn protection(&self, name: &str) -> Option<Prot> {
+        self.protections.iter().find(|(n, _)| n == name).map(|p| p.1)
     }
 }
 
@@ -225,6 +305,41 @@ fn unmount(mnt: &Path, lazy: bool) -> bool {
             .status()
             .is_ok_and(|s| s.success())
     })
+}
+
+/// Lazily detaches the mount at `mnt` (for the watchdog).
+pub fn detach(mnt: &Path) -> bool {
+    unmount(mnt, true)
+}
+
+/// Whether a vault FUSE filesystem is mounted at exactly `mnt`.
+pub fn is_vault_mount(mnt: &Path) -> bool {
+    let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let want = mnt.to_string_lossy();
+    info.lines().any(|l| {
+        let f: Vec<&str> = l.split(' ').collect();
+        let sep = f.iter().position(|x| *x == "-");
+        f.get(4).is_some_and(|m| unesc_octal(m) == want) && sep.and_then(|i| f.get(i + 1)).is_some_and(|t| *t == "fuse.vault")
+    })
+}
+
+/// Undoes mountinfo's octal escapes (`\040` for a space and so on).
+fn unesc_octal(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 3 < b.len() && b[i + 1..i + 4].iter().all(|c| (b'0'..=b'7').contains(c)) {
+            out.push(((b[i + 1] - b'0') << 6) | ((b[i + 2] - b'0') << 3) | (b[i + 3] - b'0'));
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 struct Fs {
@@ -589,39 +704,70 @@ pub fn run(vault: &Path, mnt: &Path, sock: &Path, policy: &str) -> i32 {
     }
 }
 
-fn serve(vault: &Path, mnt: &Path, sock: &Path, policy: &str, report: &dyn Fn(&str)) -> Result<()> {
+fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str)) -> Result<()> {
     use crate::platform::memory::{LockedBuf, harden_process};
-    let (policy, writable) = decode(policy).ok_or("bad mount policy")?;
+    use crate::sentinel::{logind, usb, watchdog};
+    let o = Options::decode(opts).ok_or("bad mount options")?;
+    o.check().map_err(Error::new)?;
     // Out of the caller's session, so closing its terminal does not end us.
     let _ = rustix::process::setsid();
     if std::fs::read(vault.join(MARKER_NAME)).ok().as_deref() != Some(MARKER_CONTENT) {
         crate::bail!("{} is not a vault; run vault init", vault.display());
     }
     // Before the key: a busy vault is refused, never waited for. Writable
-    // mounts hold it exclusively, so no other vault command runs meanwhile.
+    // mounts hold it exclusively, so no other vault command runs meanwhile;
+    // a forensic mount neither creates nor writes the lock file.
     let lock_path = vault.join(crate::platform::lock::LOCK_NAME);
-    let _lock = crate::platform::lock::acquire(&lock_path, writable, &mut || {
-        report("the vault is being changed by another vault command; try again when it finishes");
-        std::process::exit(1);
-    })
-    .map_err(|e| Error::io("lock", &lock_path, &e))?;
+    let busy = "the vault is being changed by another vault command; try again when it finishes";
+    let _lock = if o.forensic {
+        crate::platform::lock::acquire_read_only(&lock_path).map_err(|_| Error::new(busy))?
+    } else {
+        Some(
+            crate::platform::lock::acquire(&lock_path, o.writable, &mut || {
+                report(busy);
+                std::process::exit(1);
+            })
+            .map_err(|e| Error::io("lock", &lock_path, &e))?,
+        )
+    };
     harden_process()?;
     let mut secret = LockedBuf::new(2 + crate::crypto::kem::SEED_SIZE)?;
     crate::agent::read_fd0(secret.as_mut_slice()).map_err(|_| Error::new("no key received"))?;
-    let session = Arc::new(Session::new(policy, Box::new(crate::session::SystemClock)));
-    let id = {
+    // The countdown runs from here, including the time spent mounting.
+    let session = Arc::new(Session::new(o.policy, Box::new(crate::session::SystemClock)));
+    let (id, reauth) = {
         let s = secret.as_slice();
-        crate::crypto::kem::Identity::from_suite_seed(u16::from_be_bytes([s[0], s[1]]), &s[2..]).map_err(Error::new)?
+        let id = crate::crypto::kem::Identity::from_suite_seed(u16::from_be_bytes([s[0], s[1]]), &s[2..]).map_err(Error::new)?;
+        (id, reauth_key(&s[2..]))
     };
     secret.clear();
     drop(secret);
+    let key_mem = |e: std::io::Error| {
+        Error::new(format!(
+            "cannot lock the key in memory ({e}); raise the locked-memory limit (ulimit -l, currently {})",
+            limit_text()
+        ))
+    };
+    crate::platform::memory::lock_region(reauth.expose()).map_err(key_mem)?;
     let store = Store::open(
         vault,
         id,
         Arc::new(crate::pipeline::Pool::new(crate::pipeline::Pool::default_workers())),
     )?;
+    store.lock_key_memory().map_err(key_mem)?;
+    if o.forensic {
+        store.set_no_atime();
+    }
     let cat = store.catalogue()?;
-    let vfs = Vfs::new(store, cat, CACHE_OBJECTS, writable);
+    let vfs = Vfs::new(store, cat, o.cache, o.dirty, o.writable).map_err(|e| Error::new(format!("cannot set up plaintext memory: {e}")))?;
+    let mem = vfs.memory();
+    if o.locked_buffers && !mem.locked {
+        crate::bail!(
+            "the {} profile needs its plaintext buffers locked in memory, which the locked-memory limit ({}) does not allow; raise it (ulimit -l) or choose another profile",
+            o.profile.name(),
+            limit_text()
+        );
+    }
     let hidden = vfs.hidden;
     let vfs = Arc::new(Mutex::new(vfs));
     // Drops decrypted data without waiting for a request in progress.
@@ -629,6 +775,32 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, policy: &str, report: &dyn Fn(&s
         if let Ok(mut v) = v.try_lock() {
             v.clear();
         }
+    };
+
+    // Monitors revoke and wake the loop below.
+    let (wake_r, wake_w) = UnixStream::pair()?;
+    wake_r.set_nonblocking(true)?;
+    let revoke: Arc<dyn Fn(Reason) + Send + Sync> = {
+        let session = Arc::clone(&session);
+        let wake_w = Arc::new(wake_w);
+        Arc::new(move |r| {
+            session.revoke(r);
+            let _ = (&*wake_w).write(&[1]);
+        })
+    };
+    let os = logind::start(&o, Arc::clone(&session), Arc::clone(&revoke))?;
+    let device = match &o.device {
+        Some(dev) => {
+            let revoke = Arc::clone(&revoke);
+            usb::watch(
+                PathBuf::from(usb::SYSFS),
+                dev.clone(),
+                Box::new(move || revoke(Reason::DeviceRemoved)),
+            )
+            .map_err(|e| Error::new(format!("the required device: {e}")))?;
+            Prot::Active
+        }
+        None => Prot::DisabledByUser,
     };
 
     if UnixStream::connect(sock).is_ok() {
@@ -651,9 +823,14 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, policy: &str, report: &dyn Fn(&s
     config.mount_options = vec![
         fuser::MountOption::FSName("vault".into()),
         fuser::MountOption::Subtype("vault".into()),
-        if writable { fuser::MountOption::RW } else { fuser::MountOption::RO },
+        if o.writable {
+            fuser::MountOption::RW
+        } else {
+            fuser::MountOption::RO
+        },
         fuser::MountOption::NoSuid,
         fuser::MountOption::NoDev,
+        fuser::MountOption::NoExec,
         fuser::MountOption::NoAtime,
         fuser::MountOption::DefaultPermissions,
     ];
@@ -664,70 +841,185 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, policy: &str, report: &dyn Fn(&s
             return Err(Error::io("mount", mnt, &e));
         }
     };
+    let (mut dog, _dog_pipe) = match watchdog::spawn(sock, mnt, o.log) {
+        Ok(d) => d,
+        Err(e) => {
+            unmount(mnt, true);
+            let _ = std::fs::remove_file(sock);
+            return Err(Error::new(format!("cannot start the watchdog: {e}")));
+        }
+    };
     report(&format!("ok {hidden}"));
+    let log = |e: &str| {
+        if o.log {
+            crate::activity::record(e);
+        }
+    };
+    let mode = if o.forensic {
+        "forensic"
+    } else if o.writable {
+        "writable"
+    } else {
+        "read-only"
+    };
+    log(&format!("mount started ({} profile, {mode})", o.profile.name()));
+    if !mem.locked {
+        log("protection unavailable: plaintext buffers are not locked in memory");
+    }
+
+    let on = |b: bool| if b { Prot::Active } else { Prot::DisabledByUser };
+    let protections = [
+        ("key-memory", Prot::Active),
+        ("buffers-locked", if mem.locked { Prot::Active } else { Prot::Failed }),
+        ("no-core-dumps", if mem.no_dump { Prot::Active } else { Prot::Failed }),
+        ("not-debuggable", Prot::Active),
+        ("guard-pages", Prot::Active),
+        ("sleep-on-resume", on(o.policy.lock_on_sleep)),
+        ("sleep-before-suspend", os.suspend),
+        ("screen-lock", os.screen),
+        ("logout", os.logout),
+        ("system-idle", os.system_idle),
+        ("device", device),
+        ("watchdog", Prot::Active),
+        ("direct-io", Prot::Active),
+    ];
 
     let end = |reason: Reason| -> Result<()> {
         // Revoke first: from here every request is refused.
-        session.revoke(reason);
+        let first = session.revoke(reason);
         clear(&vfs);
+        log(&format!("mount ended: {first}"));
         unmount(mnt, true);
         let _ = std::fs::remove_file(sock);
-        // Exiting closes the FUSE connection even if files are still open.
+        // Exiting closes the FUSE connection even if files are still open,
+        // and the watchdog's pipe, which it takes as the end.
         std::process::exit(0);
     };
+    let mut bg = Some(bg);
+    let mut challenge: Option<(String, std::time::Instant)> = None;
     listener.set_nonblocking(true)?;
     loop {
         if let Some(r) = session.check() {
             return end(r);
+        }
+        if !matches!(dog.try_wait(), Ok(None)) {
+            revoke(Reason::WatchdogFailed);
+            continue;
         }
         let wait = session.remaining().unwrap_or(Duration::MAX).min(Duration::from_secs(1));
         let t = rustix::time::Timespec {
             tv_sec: wait.as_secs() as i64,
             tv_nsec: wait.subsec_nanos() as _,
         };
-        let mut fds = [rustix::event::PollFd::new(&listener, rustix::event::PollFlags::IN)];
+        let mut fds = [
+            rustix::event::PollFd::new(&listener, rustix::event::PollFlags::IN),
+            rustix::event::PollFd::new(&wake_r, rustix::event::PollFlags::IN),
+        ];
         match rustix::event::poll(&mut fds, Some(&t)) {
             Ok(0) | Err(rustix::io::Errno::INTR) => continue,
             Ok(_) => {}
             Err(e) => return Err(std::io::Error::from(e).into()),
         }
+        let mut sink = [0u8; 64];
+        while matches!((&wake_r).read(&mut sink), Ok(n) if n > 0) {}
         let Ok((c, _)) = listener.accept() else { continue };
-        let Some(cmd) = request(&c) else { continue };
+        let Some(line) = request(&c) else { continue };
         let reply = |s: &str| {
             let _ = (&c).write_all(format!("{s}\n").as_bytes());
         };
+        let Some(cmd) = line.strip_prefix(PROTOCOL).and_then(|l| l.strip_prefix(' ')) else {
+            reply("error unsupported protocol version");
+            continue;
+        };
         let words: Vec<&str> = cmd.split(' ').collect();
         match words[..] {
+            ["ping"] => reply("ok pong"),
             ["status"] => {
                 let left = session.remaining().map_or("-".to_string(), |d| d.as_secs().to_string());
-                let idle = policy.idle.map_or("-".to_string(), |d| d.as_secs().to_string());
-                reply(&format!(
-                    "ok {}\t{left}\t{idle}\t{}\t{}",
-                    mnt.display(),
-                    policy.lock_on_sleep as u8,
-                    writable as u8
-                ));
+                let idle = o.policy.idle.map_or("-".to_string(), |d| d.as_secs().to_string());
+                let phase = match session.phase() {
+                    Phase::Mounted => "mounted".to_string(),
+                    Phase::GracefulLocking => "locking".to_string(),
+                    Phase::Revoked(_) => "revoked".to_string(),
+                };
+                let mut line = format!(
+                    "ok mnt={}\tleft={left}\tidle={idle}\tsleep={}\trw={}\tforensic={}\tprofile={}\tphase={phase}\textend={}",
+                    esc(&mnt.to_string_lossy()),
+                    o.policy.lock_on_sleep as u8,
+                    o.writable as u8,
+                    o.forensic as u8,
+                    o.profile.name(),
+                    crate::sentinel::extend_name(o.policy.extend),
+                );
+                for (k, v) in protections {
+                    line.push_str(&format!("\tp.{k}={}", v.name()));
+                }
+                reply(&line);
             }
-            ["extend", secs] => match secs.parse::<u64>() {
-                Ok(s) if s > 0 => match session.extend(Duration::from_secs(s)) {
+            ["touch"] => {
+                if o.policy.idle_source == crate::session::IdleSource::Desktop {
+                    session.touch();
+                }
+                reply("ok");
+            }
+            ["challenge"] => {
+                let mut n = [0u8; 16];
+                crate::rng::os().fill(&mut n);
+                let nonce = crate::store::hex(&n);
+                challenge = Some((nonce.clone(), std::time::Instant::now()));
+                reply(&format!("ok {nonce}"));
+            }
+            ["extend", secs] | ["extend", secs, _] => {
+                let Some(s) = secs.parse::<u64>().ok().filter(|&s| s > 0 && s <= 366 * 86_400) else {
+                    reply("error bad duration");
+                    continue;
+                };
+                // A challenge is used once, and only for a minute.
+                let proven = match (words.get(2), challenge.take()) {
+                    (None, _) => false,
+                    (Some(p), Some((nonce, at))) if at.elapsed() < Duration::from_secs(60) => {
+                        crate::secret::subtle_eq::ct_eq(p.as_bytes(), reauth_proof(reauth.expose(), &nonce, s).as_bytes())
+                    }
+                    (Some(_), _) => {
+                        reply("error re-authentication failed");
+                        continue;
+                    }
+                };
+                if words.len() == 3 && !proven {
+                    reply("error re-authentication failed");
+                    continue;
+                }
+                match session.extend(Duration::from_secs(s), proven) {
                     Ok(left) => reply(&format!("ok {}", left.as_secs())),
                     Err(e) => reply(&format!("error {e}")),
-                },
-                _ => reply("error bad duration"),
-            },
-            ["lock"] => {
-                if unmount(mnt, false) {
-                    // Unmounted: the session thread commits what is left
-                    // (destroy), then ends; the store and key are dropped
-                    // (and cleared) with the filesystem. Then revoke.
-                    let _ = bg.join();
-                    session.revoke(Reason::Locked);
-                    let _ = std::fs::remove_file(sock);
-                    reply("ok");
-                    drop(c);
-                    return Ok(());
                 }
-                reply("error files are open in the mount; close them, or use vault unmount --emergency");
+            }
+            ["lock"] => {
+                if !unmount(mnt, false) {
+                    reply("error files are open in the mount; close them, or use vault unmount --emergency");
+                    continue;
+                }
+                session.begin_graceful();
+                // Unmounted: the session thread saves what is left
+                // (destroy), then ends. Bounded: past GRACE, or past the
+                // session's own end, it becomes an emergency lock.
+                let (tx, rx) = std::sync::mpsc::channel();
+                let b = bg.take().expect("mounted");
+                std::thread::spawn(move || {
+                    let _ = b.join();
+                    let _ = tx.send(());
+                });
+                let limit = session.remaining().unwrap_or(GRACE).min(GRACE);
+                if rx.recv_timeout(limit).is_err() {
+                    reply("error saving took too long; access was ended at once and unsaved changes may be lost");
+                    drop(c);
+                    return end(Reason::Emergency);
+                }
+                session.revoke(Reason::Locked);
+                let _ = std::fs::remove_file(sock);
+                log("mount ended: locked");
+                reply("ok");
+                return Ok(());
             }
             ["emergency"] => {
                 // Revoked before the reply, so nothing is served after it.
@@ -742,6 +1034,13 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, policy: &str, report: &dyn Fn(&s
     }
 }
 
+fn limit_text() -> String {
+    match crate::platform::memory::memlock_limit() {
+        Some(b) => format!("{} KiB", b / 1024),
+        None => "unlimited".into(),
+    }
+}
+
 /// One control line from a client of this user, or None.
 fn request(c: &UnixStream) -> Option<String> {
     let cred = rustix::net::sockopt::socket_peercred(c).ok()?;
@@ -753,7 +1052,7 @@ fn request(c: &UnixStream) -> Option<String> {
     c.set_write_timeout(Some(TIMEOUT)).ok()?;
     let mut line = String::new();
     std::io::BufReader::new(c.take(LINE as u64)).read_line(&mut line).ok()?;
-    line.strip_suffix('\n').map(str::to_string)
+    line.ends_with('\n').then(|| line.trim_end().to_string())
 }
 
 #[cfg(test)]
@@ -761,31 +1060,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn policy_round_trips() {
-        let p = Policy {
-            ttl: Some(Duration::from_secs(3600)),
-            idle: None,
-            max_life: Some(Duration::from_millis(1500)),
-            lock_on_sleep: true,
-        };
-        assert_eq!(decode(&encode(&p, true)), Some((p, true)));
-        assert_eq!(decode(&encode(&Policy::default(), false)), Some((Policy::default(), false)));
-        for bad in ["", "1,2,3", "1,2,3,1", "1,2,3,2,0", "a,0,0,0,0", "1,2,3,1,2", "1,2,3,1,0,6"] {
-            assert_eq!(decode(bad), None, "{bad:?}");
+    fn status_parses() {
+        let line = "mnt=/home/a/My\\tPrivate\tleft=125\tidle=-\tsleep=1\trw=1\tforensic=0\tprofile=standard\tphase=mounted\textend=click\tp.screen-lock=unsupported\tp.watchdog=active";
+        let s = Status::parse(line).unwrap();
+        assert_eq!(s.mountpoint, PathBuf::from("/home/a/My\tPrivate"));
+        assert_eq!(
+            (s.left, s.idle, s.lock_on_sleep, s.writable, s.forensic),
+            (Some(125), None, true, true, false)
+        );
+        assert_eq!(s.protection("watchdog"), Some(Prot::Active));
+        assert_eq!(s.protection("screen-lock"), Some(Prot::Unsupported));
+        for bad in [
+            "",
+            "mnt=/m",
+            "mnt=/m\tleft=x\tidle=-\tsleep=1\trw=1\tforensic=0\tprofile=s\tphase=m\textend=c",
+            "nokey",
+        ] {
+            assert!(Status::parse(bad).is_none(), "{bad:?}");
         }
     }
 
     #[test]
-    fn status_parses() {
-        let s = Status::parse("/home/a/Private\t125\t-\t1\t1").unwrap();
-        assert_eq!(
-            (s.mountpoint, s.left, s.idle, s.lock_on_sleep, s.writable),
-            (PathBuf::from("/home/a/Private"), Some(125), None, true, true)
-        );
-        let s = Status::parse("/m\t-\t900\t0\t0").unwrap();
-        assert_eq!((s.left, s.idle, s.lock_on_sleep, s.writable), (None, Some(900), false, false));
-        for bad in ["/m", "/m\t1\t2\t1", "/m\tx\t-\t1\t1", "/m\t1\t-\t1\t1\textra"] {
-            assert!(Status::parse(bad).is_none(), "{bad:?}");
+    fn escapes_round_trip() {
+        for p in ["/plain", "/a\tb", "/a\nb", "/a\\b\\tc"] {
+            assert_eq!(unesc(&esc(p)), p);
+            assert!(!esc(p).contains('\t') && !esc(p).contains('\n'));
         }
+        assert_eq!(unesc_octal("/home/a/My\\040Vault"), "/home/a/My Vault");
+    }
+
+    #[test]
+    fn reauth_proofs_bind_everything() {
+        let a = reauth_key(&[1u8; 32]);
+        let b = reauth_key(&[2u8; 32]);
+        let p = reauth_proof(a.expose(), "00ff", 60);
+        assert_eq!(p, reauth_proof(a.expose(), "00ff", 60));
+        assert_ne!(p, reauth_proof(b.expose(), "00ff", 60), "another identity");
+        assert_ne!(p, reauth_proof(a.expose(), "00fe", 60), "another challenge");
+        assert_ne!(p, reauth_proof(a.expose(), "00ff", 61), "another duration");
     }
 }

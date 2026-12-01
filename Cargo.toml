@@ -38,8 +38,8 @@ default = ["system-roots", "mount"]
 # Verify TLS certificates against the operating system's trust store. Off,
 # the bundled Mozilla roots are used (for cross-built macOS binaries).
 system-roots = ["ureq/platform-verifier"]
-# Read-only FUSE mounts (`vault mount`), Linux only.
-mount = ["dep:fuser"]
+# FUSE mounts (`vault mount`) with Sentinel's monitors, Linux only.
+mount = ["dep:fuser", "dep:zbus"]
 
 [dev-dependencies]
 aes = "0.9"
@@ -52,6 +52,8 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { version = "0.19", default-features = false, optional = true }
+# logind (sleep, screen lock, logout) for mounts; already used by the desktop.
+zbus = { version = "5.19", default-features = false, features = ["blocking-api", "async-io"], optional = true }
 
 # Tests run the real KEMs and Argon2id; unoptimised they are far too slow.
 [profile.dev]

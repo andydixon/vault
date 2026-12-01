@@ -46,7 +46,8 @@ const FILLER_MIN: u64 = 8;
 const FILLER_MAX: u64 = 32;
 /// Ciphertext payload capacity for one object, plus one byte to detect
 /// over-long objects.
-const OBJECT_BUF: usize = CHUNK_SIZE as usize + 64 * crate::crypto::stream::TAG_SIZE + 1;
+/// Bytes a buffer needs to hold any object, decrypted or being encrypted.
+pub const OBJECT_BUF: usize = CHUNK_SIZE as usize + 64 * crate::crypto::stream::TAG_SIZE + 1;
 
 struct Inner {
     root: PathBuf,
@@ -54,6 +55,8 @@ struct Inner {
     recipient: Recipient,
     no_sync: bool,
     entropy: Entropy,
+    /// Open files without updating their access time (forensic mounts).
+    no_atime: std::sync::atomic::AtomicBool,
     /// Test hook: make record writes fail just after their rename.
     #[cfg(test)]
     fail_after_publish: std::sync::atomic::AtomicBool,
@@ -175,6 +178,7 @@ impl Store {
             recipient,
             no_sync,
             entropy,
+            no_atime: Default::default(),
             #[cfg(test)]
             fail_after_publish: Default::default(),
         };
@@ -192,6 +196,13 @@ impl Store {
 
     pub fn root(&self) -> &Path {
         &self.inner.root
+    }
+
+    /// From now on, read files without updating their access time where
+    /// the system allows it (Linux `O_NOATIME`, which needs the files to
+    /// be the caller's own; otherwise the mount's `relatime` rules apply).
+    pub fn set_no_atime(&self) {
+        self.inner.no_atime.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn path(&self, dir: &str, id: &Id) -> PathBuf {
@@ -519,6 +530,33 @@ impl Store {
         Ok(buf)
     }
 
+    /// Locks the key's memory; see [`Identity::lock_memory`].
+    #[cfg(unix)]
+    pub fn lock_key_memory(&self) -> std::io::Result<()> {
+        self.inner.id.lock_memory()
+    }
+
+    /// Object `i` of `seed` (holding `part` data bytes), authenticated, into
+    /// `buf` (cleared first; capacity at least [`OBJECT_BUF`]), as its
+    /// padded plaintext.
+    pub fn object_into(&self, seed: &ObjectSeed, i: u64, part: u64, buf: &mut SecretVec) -> Result<()> {
+        buf.clear();
+        self.inner.read_object_into(seed.object_id(i), part, buf)
+    }
+
+    /// Encrypts `buf` (the object's ID, then at most [`CHUNK_DATA`] data
+    /// bytes; capacity at least [`OBJECT_BUF`]) as object `i` of `seed`,
+    /// padding it in place. As [`Store::put_object`] otherwise.
+    pub fn put_object_buf(&self, seed: &ObjectSeed, i: u64, buf: &mut SecretVec) -> Result<()> {
+        let id = seed.object_id(i);
+        assert!(
+            buf.len() >= ID_SIZE && buf.expose()[..ID_SIZE] == id.0,
+            "object buffer must start with its ID"
+        );
+        assert!(buf.len() as u64 <= ID_SIZE as u64 + CHUNK_DATA, "object data too large");
+        self.inner.write_object_buf(id, buf)
+    }
+
     /// A fresh secret seed, for a new version of a file.
     pub fn new_seed(&self) -> ObjectSeed {
         ObjectSeed::random(&mut self.inner.entropy.rng(b"seed"))
@@ -728,7 +766,9 @@ impl Inner {
 
     fn read_record(&self, id: Id) -> std::result::Result<Record, ReadRecordError> {
         let p = self.path(RECORDS, &id);
-        let f = std::fs::File::open(&p).map_err(|e| ReadRecordError::Other(crate::util::io_msg("open", &p, &e)))?;
+        let f = self
+            .open_read(&p)
+            .map_err(|e| ReadRecordError::Other(crate::util::io_msg("open", &p, &e)))?;
         let plain = match fury::decrypt_bounded(std::io::BufReader::new(f), &self.id, RECORD_SIZE) {
             Ok(p) => p,
             Err(fury::Error::NoIdentityMatch) => return Err(ReadRecordError::Foreign),
@@ -753,9 +793,21 @@ impl Inner {
         Ok(lease)
     }
 
+    fn open_read(&self, p: &Path) -> std::io::Result<std::fs::File> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.no_atime.load(std::sync::atomic::Ordering::Relaxed) {
+            use std::os::unix::fs::OpenOptionsExt;
+            let noatime = rustix::fs::OFlags::NOATIME.bits() as i32;
+            if let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(noatime).open(p) {
+                return Ok(f);
+            }
+        }
+        std::fs::File::open(p)
+    }
+
     fn read_object_into(&self, id: Id, part: u64, buf: &mut SecretVec) -> Result<()> {
         let p = self.path(OBJECTS, &id);
-        let f = std::fs::File::open(&p).map_err(|e| Error::io("open", &p, &e))?;
+        let f = self.open_read(&p).map_err(|e| Error::io("open", &p, &e))?;
         let padded = padded_size(ID_SIZE as u64 + part) as usize;
         match fury::decrypt_bounded_into(std::io::BufReader::new(f), &self.id, padded, buf) {
             Ok(()) => {}

@@ -46,79 +46,133 @@ impl<const N: usize> Drop for SecretArray<N> {
 
 /// A variable-length secret such as a passphrase or decrypted plaintext.
 /// The capacity is fixed at creation; operations that could reallocate (and
-/// leave an uncleared copy behind) are not offered.
-pub struct SecretVec(Vec<u8>);
+/// leave an uncleared copy behind) are not offered. The memory is either
+/// an ordinary heap allocation or a slot of a [`SecureArena`] (guard pages,
+/// locked where possible, excluded from core dumps).
+///
+/// [`SecureArena`]: crate::platform::memory::SecureArena
+pub struct SecretVec {
+    mem: Mem,
+    len: usize,
+}
+
+enum Mem {
+    Heap(Box<[u8]>),
+    Slot(crate::platform::memory::Slot),
+}
+
+impl Mem {
+    fn all(&self) -> &[u8] {
+        match self {
+            Mem::Heap(b) => b,
+            Mem::Slot(s) => s.as_slice(),
+        }
+    }
+
+    fn all_mut(&mut self) -> &mut [u8] {
+        match self {
+            Mem::Heap(b) => b,
+            Mem::Slot(s) => s.as_mut_slice(),
+        }
+    }
+}
 
 impl SecretVec {
     pub fn with_capacity(n: usize) -> Self {
-        SecretVec(Vec::with_capacity(n))
+        SecretVec {
+            mem: Mem::Heap(vec![0u8; n].into_boxed_slice()),
+            len: 0,
+        }
+    }
+
+    /// An empty buffer in an arena slot; its capacity is the slot's.
+    pub fn in_slot(slot: crate::platform::memory::Slot) -> Self {
+        SecretVec {
+            mem: Mem::Slot(slot),
+            len: 0,
+        }
     }
 
     /// Takes ownership of `v`, which from now on is cleared on drop.
-    pub fn from_vec(v: Vec<u8>) -> Self {
-        SecretVec(v)
+    pub fn from_vec(mut v: Vec<u8>) -> Self {
+        let len = v.len();
+        // Within capacity: no reallocation, so no copy is left behind.
+        v.resize(v.capacity(), 0);
+        SecretVec {
+            mem: Mem::Heap(v.into_boxed_slice()),
+            len,
+        }
     }
 
     pub fn zeroed(n: usize) -> Self {
-        SecretVec(vec![0u8; n])
+        SecretVec {
+            mem: Mem::Heap(vec![0u8; n].into_boxed_slice()),
+            len: n,
+        }
     }
 
     pub fn expose(&self) -> &[u8] {
-        &self.0
+        &self.mem.all()[..self.len]
     }
 
     pub fn expose_mut(&mut self) -> &mut [u8] {
-        &mut self.0
+        let n = self.len;
+        &mut self.mem.all_mut()[..n]
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.len == 0
     }
 
     pub fn capacity(&self) -> usize {
-        self.0.capacity()
+        self.mem.all().len()
     }
 
     /// Appends without reallocating; panics if `b` does not fit.
     pub fn extend_within_capacity(&mut self, b: &[u8]) {
-        assert!(self.0.len() + b.len() <= self.0.capacity(), "secret buffer would reallocate");
-        self.0.extend_from_slice(b);
+        assert!(self.len + b.len() <= self.capacity(), "secret buffer would reallocate");
+        let n = self.len;
+        self.mem.all_mut()[n..n + b.len()].copy_from_slice(b);
+        self.len += b.len();
     }
 
     /// Resizes within the existing capacity, zero-filling any growth;
     /// panics rather than reallocate.
     pub fn resize_within_capacity(&mut self, n: usize) {
-        assert!(n <= self.0.capacity(), "secret buffer would reallocate");
-        if n < self.0.len() {
-            self.0[n..].zeroize();
+        assert!(n <= self.capacity(), "secret buffer would reallocate");
+        if n < self.len {
+            let l = self.len;
+            self.mem.all_mut()[n..l].zeroize();
         }
-        self.0.resize(n, 0);
+        // Bytes past the length are always zero.
+        self.len = n;
     }
 
     /// Clears the contents for reuse, keeping the allocation. Bytes past
     /// the length are always zero already (shrinking clears them), so only
     /// the live part needs overwriting.
     pub fn clear(&mut self) {
-        self.0.as_mut_slice().zeroize();
-        self.0.clear();
+        let l = self.len;
+        self.mem.all_mut()[..l].zeroize();
+        self.len = 0;
     }
 }
 
 impl Drop for SecretVec {
     fn drop(&mut self) {
         // Zeroize the whole capacity, not just the live length.
-        self.0.zeroize();
+        self.mem.all_mut().zeroize();
     }
 }
 
 impl PartialEq<[u8]> for SecretVec {
     fn eq(&self, other: &[u8]) -> bool {
         use subtle_eq::ct_eq;
-        ct_eq(&self.0, other)
+        ct_eq(self.expose(), other)
     }
 }
 

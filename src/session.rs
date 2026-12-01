@@ -4,7 +4,9 @@
 //!
 //! A session starts when the key is unlocked and ends, once and for good,
 //! at the first of: its countdown, its idle timeout, a system sleep (when
-//! the policy asks), or a manual lock. Time is the suspend-aware
+//! the policy asks), a manual lock, or an event reported by one of the
+//! monitors (`crate::sentinel`: screen lock, logout, device removal, a
+//! failed monitor or watchdog), which call [`Session::revoke`]. Time is the suspend-aware
 //! `CLOCK_BOOTTIME`, never the wall clock, so changing the date neither
 //! extends nor ends a session and time spent asleep counts.
 //!
@@ -52,22 +54,59 @@ impl Clock for SystemClock {
     }
 }
 
+/// What counts as activity for the idle timeout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IdleSource {
+    /// Any request in the mount, including indexers and open handles.
+    #[default]
+    Filesystem,
+    /// The operating system's idle hint for the login session (keyboard
+    /// and mouse), as reported by the desktop to logind.
+    System,
+    /// Interaction with Vault Desktop, reported over the control socket.
+    Desktop,
+}
+
+/// Whether and how a session may be extended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExtendRule {
+    #[default]
+    OneClick,
+    /// Proof of the key (passphrase) for each extension.
+    Reauthenticate,
+    Prohibited,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Policy {
     /// Countdown from unlock; `None` disables only this trigger.
     pub ttl: Option<Duration>,
-    /// Revoke after this long with no filesystem request.
+    /// Revoke after this long without activity (see `idle_source`).
     pub idle: Option<Duration>,
     /// No extension may take the session past this, from unlock.
     pub max_life: Option<Duration>,
     pub lock_on_sleep: bool,
+    /// Revoke when the screen locks or the login session is switched away.
+    pub lock_on_screen_lock: bool,
+    pub idle_source: IdleSource,
+    pub extend: ExtendRule,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
     Expired,
     Idle,
+    /// Detected on resume, from the clocks.
     Slept,
+    /// Announced by the system before suspending.
+    Suspending,
+    ScreenLocked,
+    SessionSwitched,
+    LoggedOut,
+    DeviceRemoved,
+    /// A monitor the policy depends on stopped working.
+    MonitorFailed,
+    WatchdogFailed,
     Locked,
     Emergency,
 }
@@ -78,10 +117,28 @@ impl std::fmt::Display for Reason {
             Reason::Expired => "session expired",
             Reason::Idle => "idle timeout",
             Reason::Slept => "system slept",
+            Reason::Suspending => "system going to sleep",
+            Reason::ScreenLocked => "screen locked",
+            Reason::SessionSwitched => "login session switched",
+            Reason::LoggedOut => "logged out",
+            Reason::DeviceRemoved => "required device removed",
+            Reason::MonitorFailed => "a required monitor failed",
+            Reason::WatchdogFailed => "watchdog failed",
             Reason::Locked => "locked",
             Reason::Emergency => "emergency lock",
         })
     }
+}
+
+/// Where a session is in its life, as `status` reports it. The earlier
+/// states (locked, authenticating, preparing the mount) belong to the
+/// command that starts the worker; a worker exists only once mounted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Mounted,
+    /// A normal unmount is saving and detaching; requests still served.
+    GracefulLocking,
+    Revoked(Reason),
 }
 
 struct State {
@@ -91,6 +148,7 @@ struct State {
     /// `boot − awake` when the session began.
     gap: Duration,
     revoked: Option<Reason>,
+    graceful: bool,
 }
 
 pub struct Session {
@@ -112,6 +170,7 @@ impl Session {
             last_use: t.boot,
             gap: t.boot.saturating_sub(t.awake),
             revoked: None,
+            graceful: false,
         };
         Session {
             policy,
@@ -152,9 +211,38 @@ impl Session {
         match self.evaluate(&mut st, t) {
             Some(r) => Err(r),
             None => {
-                st.last_use = t.boot;
+                if self.policy.idle_source == IdleSource::Filesystem {
+                    st.last_use = t.boot;
+                }
                 Ok(())
             }
+        }
+    }
+
+    /// Activity from the configured non-filesystem source.
+    pub fn touch(&self) {
+        let t = self.clock.now();
+        let mut st = self.state();
+        if self.evaluate(&mut st, t).is_none() {
+            st.last_use = t.boot;
+        }
+    }
+
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    pub fn begin_graceful(&self) {
+        self.state().graceful = true;
+    }
+
+    pub fn phase(&self) -> Phase {
+        let t = self.clock.now();
+        let mut st = self.state();
+        match self.evaluate(&mut st, t) {
+            Some(r) => Phase::Revoked(r),
+            None if st.graceful => Phase::GracefulLocking,
+            None => Phase::Mounted,
         }
     }
 
@@ -184,11 +272,18 @@ impl Session {
     /// Adds `by` to the countdown, up to the maximum lifetime; returns the
     /// new time left. Checked under the same lock as expiry, so an
     /// extension can never revive a session that has already ended.
-    pub fn extend(&self, by: Duration) -> Result<Duration, String> {
+    /// `proven` says the caller proved knowledge of the key, which an
+    /// [`ExtendRule::Reauthenticate`] policy requires.
+    pub fn extend(&self, by: Duration, proven: bool) -> Result<Duration, String> {
         let t = self.clock.now();
         let mut st = self.state();
         if let Some(r) = self.evaluate(&mut st, t) {
             return Err(format!("the session has ended ({r})"));
+        }
+        match self.policy.extend {
+            ExtendRule::Prohibited => return Err("this session's policy does not allow extensions".into()),
+            ExtendRule::Reauthenticate if !proven => return Err("this session's policy requires the passphrase to extend".into()),
+            _ => {}
         }
         let Some(d) = st.deadline else {
             return Err("the session has no countdown to extend".into());
@@ -252,7 +347,7 @@ mod tests {
         assert_eq!(s.admit(), Err(Reason::Expired));
         assert_eq!(s.remaining(), Some(Duration::ZERO));
         // Nothing revives it: not an extension, not a later revoke reason.
-        assert!(s.extend(Duration::from_secs(M)).is_err());
+        assert!(s.extend(Duration::from_secs(M), false).is_err());
         assert_eq!(s.revoke(Reason::Locked), Reason::Expired);
         assert_eq!(s.check(), Some(Reason::Expired));
     }
@@ -264,7 +359,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(s.remaining(), None);
-        assert!(s.extend(Duration::from_secs(M)).is_err());
+        assert!(s.extend(Duration::from_secs(M), false).is_err());
         c.run(10_000);
         assert_eq!(s.admit(), Err(Reason::Idle));
     }
@@ -327,9 +422,9 @@ mod tests {
             ..Default::default()
         });
         c.run(10 * M);
-        assert_eq!(s.extend(Duration::from_secs(15 * M)), Ok(Duration::from_secs(20 * M)));
-        assert_eq!(s.extend(Duration::from_secs(60 * M)), Ok(Duration::from_secs(50 * M)));
-        assert!(s.extend(Duration::from_secs(M)).is_err());
+        assert_eq!(s.extend(Duration::from_secs(15 * M), false), Ok(Duration::from_secs(20 * M)));
+        assert_eq!(s.extend(Duration::from_secs(60 * M), false), Ok(Duration::from_secs(50 * M)));
+        assert!(s.extend(Duration::from_secs(M), false).is_err());
         c.run(50 * M);
         assert_eq!(s.admit(), Err(Reason::Expired));
     }
@@ -353,6 +448,55 @@ mod tests {
     }
 
     #[test]
+    fn extension_rules() {
+        let p = Policy {
+            ttl: Some(Duration::from_secs(M)),
+            ..Default::default()
+        };
+        let (_, s) = session(Policy {
+            extend: ExtendRule::Prohibited,
+            ..p
+        });
+        assert!(s.extend(Duration::from_secs(M), true).is_err());
+        let (_, s) = session(Policy {
+            extend: ExtendRule::Reauthenticate,
+            ..p
+        });
+        assert!(s.extend(Duration::from_secs(M), false).is_err());
+        assert_eq!(s.extend(Duration::from_secs(M), true), Ok(Duration::from_secs(2 * M)));
+    }
+
+    #[test]
+    fn idle_sources() {
+        let p = Policy {
+            idle: Some(Duration::from_secs(M)),
+            idle_source: IdleSource::System,
+            ..Default::default()
+        };
+        let (c, s) = session(p);
+        // Filesystem requests do not count; touches do.
+        c.run(M - 1);
+        assert_eq!(s.admit(), Ok(()));
+        s.touch();
+        c.run(M - 1);
+        assert_eq!(s.check(), None);
+        c.run(1);
+        assert_eq!(s.admit(), Err(Reason::Idle));
+        s.touch();
+        assert_eq!(s.check(), Some(Reason::Idle), "a touch never revives");
+    }
+
+    #[test]
+    fn phases() {
+        let (_, s) = session(Policy::default());
+        assert_eq!(s.phase(), Phase::Mounted);
+        s.begin_graceful();
+        assert_eq!(s.phase(), Phase::GracefulLocking);
+        s.revoke(Reason::ScreenLocked);
+        assert_eq!(s.phase(), Phase::Revoked(Reason::ScreenLocked));
+    }
+
+    #[test]
     fn extension_racing_expiry_never_revives() {
         let (c, s) = session(Policy {
             ttl: Some(Duration::from_secs(M)),
@@ -361,11 +505,11 @@ mod tests {
         let s = Arc::new(s);
         let t = {
             let s = Arc::clone(&s);
-            std::thread::spawn(move || (0..1000).filter(|_| s.extend(Duration::from_secs(1)).is_ok()).count())
+            std::thread::spawn(move || (0..1000).filter(|_| s.extend(Duration::from_secs(1), false).is_ok()).count())
         };
         c.run(100 * M);
         t.join().unwrap();
         assert_eq!(s.admit(), Err(Reason::Expired));
-        assert!(s.extend(Duration::from_secs(M)).is_err());
+        assert!(s.extend(Duration::from_secs(M), false).is_err());
     }
 }
