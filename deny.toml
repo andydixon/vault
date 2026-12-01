@@ -13,6 +13,8 @@ allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-3-Clause",
+    # Boost: GPL-compatible (FSF); Windows clipboard crates of vault-desktop.
+    "BSL-1.0",
     "CDLA-Permissive-2.0",
     "GPL-3.0-or-later",
     "ISC",
@@ -22,6 +24,12 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.9
+exceptions = [
+    # egui's bundled fonts (epaint_default_fonts), vault-desktop only: Hack and Noto Emoji
+    # under OFL-1.1, Ubuntu Light under the Ubuntu Font Licence. Both permit embedding in and
+    # redistributing with software. Only this crate may use them.
+    { allow = ["OFL-1.1", "Ubuntu-font-1.0"], crate = "epaint_default_fonts" },
+]
 
 [bans]
 multiple-versions = "warn"

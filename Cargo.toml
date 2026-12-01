@@ -9,6 +9,12 @@ homepage = "https://dixon.cx/vault"
 repository = "https://github.com/andydixon/vault"
 publish = false
 
+# The CLI is the root package and the default build; the desktop app is a
+# separate member so the CLI never depends on GUI crates.
+[workspace]
+members = ["desktop"]
+exclude = ["fuzz"]
+
 [dependencies]
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize", "parallel"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
