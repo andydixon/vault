@@ -4,8 +4,22 @@ Each mount worker listens on a Unix stream socket,
 `$XDG_RUNTIME_DIR/vault-UID/mount-HASH` (falling back to a 0700 directory
 under the temporary directory), where `HASH` is derived from the
 canonical mount point. The socket is 0600 in a 0700 directory, and every
-connection's peer credentials (`SO_PEERCRED`) must match the worker's
-user, or the connection is closed without a reply.
+connection's peer credentials (`SO_PEERCRED` on Linux, `getpeereid` on
+macOS and FreeBSD) must match the worker's user, or the connection is
+closed without a reply.
+
+On Windows (unverified) the endpoint is the named pipe
+`\\.\pipe\vault-USER-mount-HASH`, `USER` being a hash of the user's SID.
+Its security descriptor has one entry, full access for that SID; remote
+clients are rejected; the worker creates it as the first instance (so a
+pipe of that name made by anyone else makes the mount fail) and always
+keeps a spare instance, so the name is never free for another process to
+take. Pipes have no read deadline: a client waits for the reply on a
+thread it abandons after the deadline.
+
+Every connection is read on its own thread (with the deadline), and only
+a complete request reaches the worker's loop, so a slow client cannot
+hold up enforcement.
 
 ## Framing
 

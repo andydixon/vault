@@ -22,19 +22,29 @@ Revocation happens once; the first reason is kept and logged.
 Time is `CLOCK_BOOTTIME` (counts suspended time) compared with
 `CLOCK_MONOTONIC` (does not): a gap between them means the machine slept,
 which revokes when lock-on-sleep is on, even if no suspend signal arrived.
+macOS uses `CLOCK_MONOTONIC_RAW` and `CLOCK_UPTIME_RAW`, Windows the
+interrupt time and the unbiased interrupt time (both unverified); on
+FreeBSD neither is known to count suspended time, so the protection is
+reported `unsupported` there (`platform/clock.rs`).
 
 ## Monitors
 
 | Monitor | Source | Event | Status when unavailable |
 |---|---|---|---|
 | Sleep (before) | logind `PrepareForSleep`, with a *delay* inhibitor so the lock happens first | `system going to sleep` | `unsupported`; resume detection still applies |
-| Sleep (after) | the two clocks | `system slept` | always on (Linux) |
+| Sleep (after) | the two clocks | `system slept` | always on (Linux; macOS and Windows unverified; `unsupported` on FreeBSD) |
 | Screen lock | logind session `Lock` signal and `LockedHint` | `screen locked` | refused if required, else `unsupported` |
 | Session switch | logind `Active` false | `login session switched` | as screen lock |
 | Logout | logind `SessionRemoved`, `State` closing | `logged out` | `unsupported` |
 | System idle | logind `IdleHint`, every 2 s | idle timeout | refused (it was asked for) |
 | Device | kernel uevents plus a sysfs re-check every second | `required device removed` | refused (it was asked for) |
 | Watchdog | separate process, ping every 5 s | `watchdog failed` | refused |
+
+On macOS and Windows (`sentinel/screen.rs`, unverified) the screen lock,
+session switching and input idle time are polled every second from the
+window server or the terminal-services session state; there is no notice
+before suspend (caught on resume), logout ends the worker with the session,
+and device tethering is not available.
 
 A monitor whose source disappears later (the bus closes, the netlink
 socket fails) revokes with `a required monitor failed`.

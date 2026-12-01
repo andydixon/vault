@@ -21,8 +21,8 @@
 #   macOS:    Vault.app (Vault Desktop, with vault.icns; ad-hoc signed, or with SIGN_IDENTITY a
 #             Developer ID and the hardened runtime), vault, man/, LICENSE, SHA256SUMS
 #
-# Mounting is implemented on Linux only so far; Vault Desktop builds and runs everywhere and
-# says so (docs/PLATFORM_SUPPORT.md). The static release binaries vault-OS-ARCH come from
+# Mounting needs a FUSE library at run time: libfuse 3 or nothing extra on Linux, macFUSE or
+# FUSE-T on macOS, WinFsp on Windows; it is tested on Linux only (docs/PLATFORM_SUPPORT.md). The static release binaries vault-OS-ARCH come from
 # ./build.sh, unchanged. Same interface as every Uncomplex repo's scripts/build-all.sh.
 # Bash 3.2 compatible (macOS): no associative arrays, no ${x,,}, no readarray.
 set -u

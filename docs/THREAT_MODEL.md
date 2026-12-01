@@ -37,4 +37,8 @@ the key file's secrets; the fact that a second (decoy) identity exists.
   that fails later ends the session (`SENTINEL.md`).
 - A request after revocation is refused, even mid-operation; data not yet
   saved by then is lost rather than written after the deadline.
-- Platforms whose sleep-aware clock is unverified do not mount.
+- Where the clocks are not known to count suspended time (FreeBSD), a
+  sleep is not detected on resume: `sleep-on-resume` is reported
+  `unsupported` and only the countdown and other monitors apply.
+- Mounting outside Linux is implemented but untested (`PLATFORM_SUPPORT.md`);
+  every protection there reports what it could establish, never more.

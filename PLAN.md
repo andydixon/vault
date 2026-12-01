@@ -54,7 +54,9 @@ global budget (cache + dirty + 1). The identity's seed and private keys
 and the re-authentication key are `mlock`ed in the worker; failure refuses
 the mount. The maximum profile requires locked buffers. Tested: bounds,
 zeroing, guard-page fault (child process), `VmLck`, `/proc/PID/mem`
-refused. Not done: Windows `VirtualLock` (no Windows mount).
+refused. Windows (`VirtualAlloc`, `VirtualProtect` guards, `VirtualLock`
+with working-set growth), macOS (`PT_DENY_ATTACH`) and FreeBSD
+(`PROC_TRACE_CTL`): written and type-checked, **unverified**.
 
 ## Stage 3 — Sentinel session engine (done on Linux)
 
@@ -67,7 +69,10 @@ logind monitor (sleep delay inhibitor and `PrepareForSleep`, `Lock`,
 keyless watchdog process; IPC v1; `status --security`, `doctor`,
 `devices`, `lock --all`, activity log. Tested with a fake logind on a
 private bus, real `loginctl lock-session`, USB deauthorisation, a
-`SIGSTOP`ped worker. Not done: Windows named pipes (no Windows mount).
+`SIGSTOP`ped worker. Windows named pipes (user-SID DACL, first instance,
+spare instance), macOS/FreeBSD `getpeereid`, platform session clocks and the
+macOS/Windows screen-lock and idle monitors: written and type-checked,
+**unverified**.
 
 ## Stage 4 — VFS (partial)
 
@@ -86,9 +91,10 @@ tuning, request coalescing, cache profiles.
 | Platform | Backend | Status |
 |---|---|---|
 | Linux | kernel FUSE via `fuser` 0.19 (pure Rust, `fusermount3`) | **done, read/write and `--read-only`**; tested here |
-| FreeBSD | `fusefs` | not started (suspend-aware clock unverified) |
-| macOS | FSKit / macFUSE | not started |
-| Windows | WinFsp | not started |
+| Linux | libfuse 3 high-level API, loaded at run time (`VAULT_MOUNT_BACKEND=libfuse3`) | **done**; the whole `tests/mount.rs` passes on it |
+| FreeBSD | libfuse 3 on `fusefs` (same loader) | written, type-checked, **unverified**; sleep detection reported unsupported |
+| macOS | macFUSE 5 libfuse 3 or FUSE-T (same loader) | written, type-checked, **unverified** |
+| Windows | WinFsp FUSE 3 (same loader, its `stat` layout and environment argument) | written, type-checked, **unverified** |
 
 Linux mount: writable (exclusive vault lock) or `--read-only` (shared
 lock), `nosuid,nodev`, owner-only (no `allow_other`),
@@ -147,9 +153,12 @@ tray icon (StatusNotifierItem over zbus; click opens the window).
 
 Verified: build, unit tests, the tray against a stand-in
 StatusNotifierWatcher on a private bus, the window under Xvfb (unlock form,
-hardened dashboard). Not verified: notifications and the tray in a real
-desktop. Not done: tray menu (needs dbusmenu), global shortcut, creating a
-vault from the window (the CLI does it).
+hardened dashboard), the tray menu (dbusmenu) and the GlobalShortcuts
+portal binding against stand-ins on a private bus, creating a vault from
+the window (unit test). Windows (`Shell_NotifyIconW`, `RegisterHotKey`,
+balloon notifications) and macOS (`NSStatusItem`, Carbon hot key,
+`osascript` notifications): written and type-checked, **unverified**. Not
+verified anywhere: notifications, tray and shortcut in a real desktop.
 
 ## Stage 12 — distribution (partial)
 
@@ -166,8 +175,10 @@ installers (MSI/DMG/pkg), linux-aarch64 (needs zig).
 
 ## Stage 7 — OS events (done on Linux)
 
-See stage 3: logind events and USB tethering. macOS and Windows event
-sources are not implemented and report `unsupported`.
+See stage 3: logind events and USB tethering on Linux; on macOS and
+Windows, polled screen lock, session switching and input idle
+(`sentinel/screen.rs`, **unverified**). No notice before suspend there
+(caught on resume); USB tethering is Linux only.
 
 ## Stage 10 — storage optimisation (design only)
 
@@ -199,7 +210,7 @@ vault unmount DIR|--all [--emergency]
 | Criterion | Status |
 |---|---|
 | Existing vaults and CLI keep working | done (full suite green) |
-| Native mount functional | Linux, read/write and read-only |
+| Native mount functional | Linux (two backends), read/write and read-only; macOS, Windows, FreeBSD written, type-checked, not run |
 | Read without full extraction | done |
 | Writes transactional | done (Linux): copy-on-write, record-then-remove commit |
 | No plaintext staging files | done: drafts spill encrypted; tested with a marker |

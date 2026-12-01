@@ -9,66 +9,92 @@ use std::time::Duration;
 
 /// macOS: the window server's session dictionary. The screen counts as
 /// locked when `CGSSessionScreenIsLocked` is set or the session is not on
-/// the console (fast user switching).
+/// the console (fast user switching). CoreFoundation and CoreGraphics are
+/// loaded at run time, so building needs no Apple SDK.
 #[cfg(target_vendor = "apple")]
 mod imp {
     use std::ffi::{c_char, c_void};
+    use std::sync::OnceLock;
     use std::time::Duration;
 
     type Ref = *const c_void;
     const UTF8: u32 = 0x0800_0100;
 
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        fn CFStringCreateWithCString(alloc: Ref, s: *const c_char, enc: u32) -> Ref;
-        fn CFDictionaryGetValue(d: Ref, k: Ref) -> Ref;
-        fn CFBooleanGetValue(b: Ref) -> u8;
-        fn CFGetTypeID(r: Ref) -> usize;
-        fn CFBooleanGetTypeID() -> usize;
-        fn CFRelease(r: Ref);
+    struct Api {
+        _cf: libloading::Library,
+        _cg: libloading::Library,
+        string: unsafe extern "C" fn(Ref, *const c_char, u32) -> Ref,
+        get: unsafe extern "C" fn(Ref, Ref) -> Ref,
+        boolean: unsafe extern "C" fn(Ref) -> u8,
+        type_of: unsafe extern "C" fn(Ref) -> usize,
+        bool_type: unsafe extern "C" fn() -> usize,
+        release: unsafe extern "C" fn(Ref),
+        session: unsafe extern "C" fn() -> Ref,
+        idle: unsafe extern "C" fn(i32, u32) -> f64,
     }
 
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGSessionCopyCurrentDictionary() -> Ref;
-        fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
+    fn api() -> Option<&'static Api> {
+        static API: OnceLock<Option<Api>> = OnceLock::new();
+        API.get_or_init(|| {
+            // SAFETY: Apple's system frameworks, loaded from their fixed
+            // paths; each symbol is read with its documented C type.
+            unsafe {
+                let cf = libloading::Library::new("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation").ok()?;
+                let cg = libloading::Library::new("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics").ok()?;
+                Some(Api {
+                    string: *cf.get(b"CFStringCreateWithCString").ok()?,
+                    get: *cf.get(b"CFDictionaryGetValue").ok()?,
+                    boolean: *cf.get(b"CFBooleanGetValue").ok()?,
+                    type_of: *cf.get(b"CFGetTypeID").ok()?,
+                    bool_type: *cf.get(b"CFBooleanGetTypeID").ok()?,
+                    release: *cf.get(b"CFRelease").ok()?,
+                    session: *cg.get(b"CGSessionCopyCurrentDictionary").ok()?,
+                    idle: *cg.get(b"CGEventSourceSecondsSinceLastEventType").ok()?,
+                    _cf: cf,
+                    _cg: cg,
+                })
+            }
+        })
+        .as_ref()
     }
 
     /// A boolean entry of `d`, `None` when absent.
     ///
     /// SAFETY: `d` is a live CFDictionary.
-    unsafe fn flag(d: Ref, key: &std::ffi::CStr) -> Option<bool> {
+    unsafe fn flag(a: &Api, d: Ref, key: &std::ffi::CStr) -> Option<bool> {
         // SAFETY: a valid C string; the CFString is released below; values
         // from the dictionary are borrowed, never released.
         unsafe {
-            let k = CFStringCreateWithCString(std::ptr::null(), key.as_ptr(), UTF8);
+            let k = (a.string)(std::ptr::null(), key.as_ptr(), UTF8);
             if k.is_null() {
                 return None;
             }
-            let v = CFDictionaryGetValue(d, k);
-            CFRelease(k);
-            (!v.is_null() && CFGetTypeID(v) == CFBooleanGetTypeID()).then(|| CFBooleanGetValue(v) != 0)
+            let v = (a.get)(d, k);
+            (a.release)(k);
+            (!v.is_null() && (a.type_of)(v) == (a.bool_type)()).then(|| (a.boolean)(v) != 0)
         }
     }
 
     pub fn screen_locked() -> Option<bool> {
+        let a = api()?;
         // SAFETY: the copied dictionary is ours and released once.
         unsafe {
-            let d = CGSessionCopyCurrentDictionary();
+            let d = (a.session)();
             if d.is_null() {
                 return None;
             }
-            let locked = flag(d, c"CGSSessionScreenIsLocked").unwrap_or(false);
-            let console = flag(d, c"kCGSSessionOnConsoleKey").unwrap_or(true);
-            CFRelease(d);
+            let locked = flag(a, d, c"CGSSessionScreenIsLocked").unwrap_or(false);
+            let console = flag(a, d, c"kCGSSessionOnConsoleKey").unwrap_or(true);
+            (a.release)(d);
             Some(locked || !console)
         }
     }
 
     pub fn input_idle() -> Option<Duration> {
+        let a = api()?;
         // kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType.
         // SAFETY: plain values in, a number out.
-        let s = unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) };
+        let s = unsafe { (a.idle)(0, u32::MAX) };
         (s.is_finite() && s >= 0.0).then(|| Duration::from_secs_f64(s))
     }
 }

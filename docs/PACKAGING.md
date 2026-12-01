@@ -86,10 +86,10 @@ entitlements file).
 
 macFUSE is not bundled and must not be: it is a third-party kernel
 extension (or FSKit module) under its own licence, and installing it needs
-the user's approval in System Settings. Mounting is not built for macOS
-yet (`docs/PLATFORM_SUPPORT.md`); when it is, users will obtain macFUSE
-from https://macfuse.github.io/ (or use FSKit on macOS 15.4 and later), and
-the READ ME in the disk image says so.
+the user's approval in System Settings. Mounting loads macFUSE's libfuse 3
+or FUSE-T at run time (untested, `docs/PLATFORM_SUPPORT.md`): users obtain
+macFUSE from https://macfuse.github.io/ or FUSE-T from https://www.fuse-t.org/,
+and the READ ME in the disk image says so.
 
 ## Windows: per-user installer
 
@@ -113,9 +113,9 @@ iscc /DAppVersion=0.6.1 /DArch=amd64 /DSrcCli=dist\cli\windows-amd64 ^
   WinFsp records it), checks that `bin\winfsp-x64.dll` (or `winfsp-a64.dll`
   on Arm) exists and reads its version (2.0 or later expected). A page then
   says whether WinFsp is present and compatible and, if not, where to get
-  it: https://winfsp.dev/rel/. Mounting is not built for Windows yet, so
-  the page also says that the command line and Vault Desktop work without
-  it.
+  it: https://winfsp.dev/rel/. Mounting loads WinFsp at run time
+  (untested); the page also says that every other command, and Vault
+  Desktop's other pages, work without it.
 - It does not change `PATH` (it says where `vault.exe` is); it installs
   `LICENSE.txt` and the third-party notices beside the programs.
 - The executables are not Authenticode-signed by this script; sign them

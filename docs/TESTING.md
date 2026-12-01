@@ -34,6 +34,19 @@ Tests that need something missing print `SKIPPED: why` and pass; run with
 | Full disk | vault on a 48 MiB tmpfs, 64 MiB written through the mount | `ENOSPC`, old version intact, draft objects removed at unmount |
 | Vault Desktop window | Xvfb, screenshots of the unlock form and a hardened mount's dashboard | renders; real protection statuses shown |
 
+## Both Linux backends
+
+`tests/mount.rs` runs against whichever backend the worker picks; run it
+twice to cover both:
+
+```sh
+cargo test --locked --test mount
+VAULT_MOUNT_BACKEND=libfuse3 cargo test --locked --test mount
+```
+
+The second loads `libfuse3.so` through `platform/fuse3.rs`, the same code
+the macOS, FreeBSD and Windows builds use (with their own layouts).
+
 ## Not tested here
 
 - A real suspend and resume (the VM cannot sleep); covered by the fake
@@ -44,7 +57,12 @@ Tests that need something missing print `SKIPPED: why` and pass; run with
 - Power loss during a commit.
 - The tray icon and notifications in a real desktop (the tray is tested
   against a stand-in StatusNotifierWatcher on a private bus).
-- macOS, Windows and FreeBSD: nothing mounts there (`PLATFORM_SUPPORT.md`).
+- macOS, Windows and FreeBSD: never run. Their code is type-checked and
+  linted for `aarch64-apple-darwin`, `x86_64-pc-windows-gnu` and
+  `x86_64-unknown-freebsd` with stand-in C tools (no linking): set
+  `CC_<target>` and `AR_<target>` to scripts that write empty files (and
+  `WINDRES`/`AR` for the desktop's Windows resources), then
+  `cargo clippy --target T -p vault --all-targets -- -D warnings`.
 
 ## Writing tests
 

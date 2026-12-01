@@ -791,7 +791,14 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
         ),
         ("not-debuggable", if DEBUG_BLOCKED { Prot::Active } else { Prot::Unsupported }),
         ("guard-pages", Prot::Active),
-        ("sleep-on-resume", on(o.policy.lock_on_sleep)),
+        (
+            "sleep-on-resume",
+            if o.policy.lock_on_sleep && !crate::platform::clock::SEES_SLEEP {
+                Prot::Unsupported
+            } else {
+                on(o.policy.lock_on_sleep)
+            },
+        ),
         ("sleep-before-suspend", os.suspend),
         ("screen-lock", os.screen),
         ("logout", os.logout),

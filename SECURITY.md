@@ -73,10 +73,11 @@ intermediate buffer), the agent:
    `MADV_DONTDUMP`, all checked.
 
 Any failure is reported to `unlock` and the agent exits without the key;
-there is no fallback to unprotected memory. On other Unix systems (macOS,
-the BSDs, illumos) steps 1 and 3 apply; there is no portable equivalent of
-`PR_SET_DUMPABLE`, so another process of the same user may be able to read
-the agent's memory with a debugger.
+there is no fallback to unprotected memory. On other Unix systems steps 1
+and 3 apply; macOS adds `PT_DENY_ATTACH` and FreeBSD
+`PROC_TRACE_CTL_DISABLE` (both unverified). Elsewhere (the other BSDs,
+illumos) there is no equivalent of `PR_SET_DUMPABLE`, so another process of
+the same user may be able to read the agent's memory with a debugger.
 
 The socket lives in a directory that must be owned by you with mode exactly
 0700 (refused otherwise); the socket is 0600, checked before readiness. Each
@@ -89,7 +90,7 @@ seconds for the agent to report and kills it otherwise.
 Windows: the agent is not supported (`unlock` says so); every command asks
 for the passphrase.
 
-## Mounts (`vault mount`, Linux)
+## Mounts (`vault mount`; tested on Linux)
 
 A mount is a session: it ends at the first of its countdown, an idle
 timeout, a system sleep, a screen lock or session switch (where enabled),

@@ -37,5 +37,15 @@ configured). None of this is erasure from physical memory.
 
 ## Other platforms
 
-The arena's non-Unix fallback is plain heap memory with the same API and
-all protections reported as unavailable; no other platform mounts yet.
+The same types run everywhere through a small per-OS layer
+(`platform/memory.rs`, module `os`):
+
+- macOS and FreeBSD: `mmap`, `mprotect` guards and `mlock` as on Linux,
+  but no `MADV_DONTDUMP` or `MADV_WIPEONFORK` (reported as such);
+  `RLIMIT_CORE` 0, and `PT_DENY_ATTACH` (macOS) or
+  `PROC_TRACE_CTL_DISABLE` (FreeBSD) against debuggers. Unverified.
+- Windows: `VirtualAlloc`, `VirtualProtect(PAGE_NOACCESS)` guards and
+  `VirtualLock`, raising the working-set minimum when locking needs it.
+  There is no dump exclusion and no way to stop a process of the same
+  user reading memory: `not-debuggable` is reported unsupported.
+  Unverified.

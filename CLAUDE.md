@@ -18,13 +18,20 @@ reach the same code; `src/main.rs` only calls `cli::main`.
 - `src/vfs.rs` - the platform-independent filesystem: tree from the
   catalogue, cached range reads, copy-on-write drafts committed in the
   crash-safe order (`src/vfs/tests.rs`); adapters map its `E` errors.
-- `src/mount.rs` - Linux FUSE mount (`fuser`, feature `mount`): hidden
-  `__mount` helper, control socket; `mount`/`mounts`/`extend`/`unmount`.
+- `src/mount.rs` - the mount worker (feature `mount`): hidden `__mount`
+  helper, control endpoint, session loop; `mount`/`mounts`/`extend`/
+  `unmount`. Adapters: `mount/fuser.rs` (Linux kernel protocol, default)
+  and `mount/pathfs.rs` (paths, for `platform/fuse3.rs`: libfuse 3,
+  macFUSE/FUSE-T, WinFsp, loaded at run time; `VAULT_MOUNT_BACKEND=libfuse3`
+  selects it on Linux). Only Linux is tested.
 - `desktop/` - Vault Desktop (eframe/egui), a separate workspace member so
   the CLI has no GUI dependencies; it drives the same mount helper.
+  `shell.rs` (Linux tray, menu, shortcut portal, notifications over D-Bus),
+  `native.rs` (the same on Windows and macOS, unverified).
 - `src/sentinel/` - profiles and mount `Options`; monitors: `logind.rs`
   (sleep inhibitor, screen lock, switch, logout, idle hint over zbus),
-  `usb.rs` (presence tether, device registry), `watchdog.rs` (keyless
+  `usb.rs` (presence tether, device registry), `screen.rs` (macOS and
+  Windows screen lock and idle, polled), `watchdog.rs` (keyless
   `__watchdog` process per mount). Control protocol v1 is in `mount.rs`.
 - `src/doctor.rs` (`vault doctor`, `status --security`), `src/activity.rs`
   (privacy-preserving activity log), `src/verify.rs` (`vault verify`).
@@ -45,9 +52,12 @@ reach the same code; `src/main.rs` only calls `cli::main`.
 - `src/pipeline.rs` - the one bounded worker pool and the eight reusable
   object buffers; coordinators run on the caller's thread.
 - `src/platform/` - all `unsafe` and OS specifics: `fs.rs` (no-clobber
-  publish, `Dir` confined extraction, epoch times, dir sync), `lock.rs`
-  (fcntl / LockFileEx / lock file), `memory.rs` (mlock, undumpable),
-  `term.rs` (prompts).
+  publish, `Dir` confined extraction, epoch times, dir sync, capacity),
+  `lock.rs` (fcntl / LockFileEx / lock file), `memory.rs` (mlock or
+  VirtualLock, guard pages, undumpable), `term.rs` (prompts), `clock.rs`
+  (session clocks per OS), `ipc.rs` (Unix socket or named pipe control
+  channel, raw stdin, watchdog's parent handle), `fuse3.rs` (FUSE 3
+  library FFI), `desktop.rs` (macOS/Windows screen lock and input idle).
 - `src/net/` - `add URL` and `mirror` with limits; `url.rs` (Go `net/url`
   semantics), `html.rs` (tokenizer and link rewriting).
 - `src/absorb.rs` - tar (optionally gzipped) from stdin, streamed in.
@@ -88,6 +98,7 @@ cargo fmt --check
 cargo build --release --locked
 cargo build --locked -p vault-desktop   # the desktop app
 cargo test --locked --test mount        # real FUSE mounts; skipped without /dev/fuse
+VAULT_MOUNT_BACKEND=libfuse3 cargo test --locked --test mount   # the same on libfuse 3
 scripts/build-all.sh                    # CLI + desktop into dist/<platform>/
 ./build.sh                              # all buildable targets, into ./dist
 TARGETS="linux/amd64" ./build.sh        # a subset

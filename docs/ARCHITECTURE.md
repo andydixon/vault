@@ -21,10 +21,11 @@ undumpable, locked key memory) before it reads the key.
 ## Layers
 
 ```
- cli.rs / desktop ──► mount.rs (FUSE adapter, control socket, worker loop)
+ cli.rs / desktop ──► mount.rs (worker loop, control endpoint)
+                       mount/fuser.rs (Linux) or mount/pathfs.rs (FUSE 3 library)
                          │            │
                          ▼            ▼
-                      vfs.rs      sentinel/ (logind, usb, watchdog) ─► session.rs
+                      vfs.rs      sentinel/ (logind or screen, usb, watchdog) ─► session.rs
                          │
                          ▼
                       store/  (records, objects, catalogue, commit primitives)
@@ -32,7 +33,8 @@ undumpable, locked key memory) before it reads the key.
                          ▼
                       crypto/ (Fury files, STREAM, hybrid FrodoKEM + ML-KEM)
                          │
-                      platform/ (all unsafe: fs, locks, memory, terminal)
+                      platform/ (all unsafe: fs, locks, memory, terminal,
+                                 clocks, IPC, the FUSE 3 library, desktop session)
 ```
 
 - `session.rs` decides: every filesystem request is admitted by it, and

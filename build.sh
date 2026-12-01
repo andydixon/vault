@@ -14,11 +14,13 @@
 #   --sentinel    the components that enforce sessions. Sentinel (the session
 #                 engine) and the mount helper run inside the `vault` binary
 #                 (hidden `__mount`) built with the `mount` feature, so this
-#                 builds that binary for the platforms where mounting exists
-#                 (Linux). There is no separate Sentinel binary.
+#                 builds that binary for every target. There is no separate
+#                 Sentinel binary.
 #   --adapters    the filesystem adapters: the same `mount` feature (Linux FUSE
-#                 through the pure-Rust fuser crate; no other backend exists
-#                 yet), so the same output as --sentinel
+#                 through the pure-Rust fuser crate, or libfuse 3; macFUSE or
+#                 FUSE-T on macOS, WinFsp on Windows, libfuse 3 on FreeBSD, all
+#                 loaded at run time, so nothing extra is linked), so the same
+#                 output as --sentinel
 #   --installers  Linux .deb/.rpm/Arch packages (packaging/package.sh), the
 #                 macOS .dmg and .pkg (on a Mac), the Windows installer (with
 #                 Inno Setup's iscc)
@@ -185,7 +187,7 @@ build_one() {
 			# Without Apple's SDK there is no Security framework to link, so
 			# the cross-built binary trusts the bundled Mozilla roots rather
 			# than the macOS keychain.
-			cmd=(cargo zigbuild --no-default-features)
+			cmd=(cargo zigbuild --no-default-features --features mount)
 		else
 			why="needs a Mac, or cargo-zigbuild and zig"
 			echo "SKIPPED $comp $want: $why" >&2; record "$comp" "$want" skipped "$why"; return 1
@@ -200,8 +202,9 @@ build_one() {
 		why="needs the Rust standard library for $triple (rustup target add $triple)"
 		echo "SKIPPED $comp $want: $why" >&2; record "$comp" "$want" skipped "$why"; return 1
 	fi
-	# The default features (system-roots, mount) apart from the zig-built
-	# macOS binary; sentinel names mount explicitly (the same build).
+	# The default features (system-roots, mount); the zig-built macOS binary
+	# has mount without system-roots; sentinel names mount explicitly (the
+	# same build).
 	[[ $comp == sentinel ]] && cmd+=(--features mount)
 	local flags=$RUSTFLAGS
 	# zig's musl getrandom() never reaches the kernel on riscv64 (it spins);
@@ -223,8 +226,8 @@ build_one() {
 		}
 	fi
 	[[ $comp == cli ]] && cp -- "$bin" "$OUT_DIR/$name"
-	# Cargo features as built (mount compiles to nothing off Linux).
-	[[ " ${cmd[*]} " == *" --no-default-features "* ]] && feats="" || feats=system-roots,mount
+	# Cargo features as built.
+	[[ " ${cmd[*]} " == *" --no-default-features "* ]] && feats=mount || feats=system-roots,mount
 	printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$comp" "$want" "$triple" "${cmd[*]}" "$feats" "$comp/${want/\//-}/vault$ext" >>"$logs/built.tsv"
 	record "$comp" "$want" built
 	echo "built  $comp $want ($triple)"
@@ -261,9 +264,9 @@ fi
 # ---- Sentinel and the filesystem adapters (the mount feature) --------------
 if [[ $want_sentinel == 1 ]]; then
 	rm -rf -- "$out/sentinel" "$out"/manifests/sentinel-* "$out"/manifests/sbom/sentinel-* "$out"/manifests/status-sentinel.tsv
-	echo "sentinel: the session engine and mount helper are part of the vault binary (feature mount); building it for Linux"
+	echo "sentinel: the session engine and mount helper are part of the vault binary (feature mount); mounting is tested on Linux only (docs/PLATFORM_SUPPORT.md)"
 	for t in $targets; do
-		[[ $t == linux/* ]] && in_table table "$t" || { [[ -n $explicit_targets ]] && echo "n/a    sentinel $t: mounting exists on Linux only (docs/PLATFORM_SUPPORT.md)"; continue; }
+		in_table table "$t" || continue
 		build_one sentinel "$t" || status=1
 	done
 fi

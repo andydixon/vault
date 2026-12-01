@@ -41,8 +41,12 @@ vault-mount, vault-mounts, vault-extend, vault-unmount \- use the vault as a fol
 asks for the passphrase (or uses the key remembered by
 .BR "vault unlock" ),
 then shows every file the key can open under the empty directory \fIDIR\fR, which belongs to you and does not overlap the vault or
-hold the key file. Linux only, through the kernel FUSE driver
-(\fBfusermount3\fR must be installed). Only you can see into the mount.
+hold the key file. On Linux it uses the kernel FUSE driver
+(\fBfusermount3\fR must be installed); on macOS macFUSE or FUSE-T, on
+FreeBSD libfuse 3, on Windows WinFsp, each loaded when the mount starts
+(those three are untested). On Windows \fIDIR\fR is a free drive letter
+such as \fBV:\fR or a folder that does not exist yet. Only you can see into
+the mount.
 .PP
 A helper process serves the mount. It receives the key over a pipe, is not
 debuggable by other processes and cannot dump core; if it cannot arrange
@@ -198,6 +202,14 @@ stays readable to it. The key is locked in the helper's memory; plaintext
 buffers are locked when the locked-memory limit allows (\fBvault doctor\fR
 says whether it does). Anything running as you can read the mount while it
 is mounted.
+.SH ENVIRONMENT
+.TP
+.B VAULT_MOUNT_BACKEND
+On Linux, \fBlibfuse3\fR serves the mount through libfuse 3 instead of the
+built-in kernel protocol client.
+.TP
+.B VAULT_LIBFUSE
+The FUSE library file to load instead of the usual ones.
 .SH SEE ALSO
 .BR vault (1),
 .BR vault\-unlock (1),

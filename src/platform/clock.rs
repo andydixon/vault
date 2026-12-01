@@ -5,6 +5,11 @@
 
 use std::time::Duration;
 
+/// Whether [`boot_awake`]'s two clocks are known to differ by the time
+/// spent asleep. Where not (FreeBSD and its relatives), a sleep is not
+/// seen from the clocks, and mounts report that protection unsupported.
+pub const SEES_SLEEP: bool = !cfg!(any(target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd"));
+
 /// `(including sleep, excluding sleep)`.
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub fn boot_awake() -> (Duration, Duration) {

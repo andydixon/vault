@@ -1,7 +1,9 @@
 # Filesystem compatibility
 
-How the mounted filesystem behaves for applications (Linux FUSE backend;
-other platforms do not mount yet, see `PLATFORM_SUPPORT.md`).
+How the mounted filesystem behaves for applications, as tested on Linux
+(both backends). The library backends on macOS, FreeBSD and Windows serve
+the same operations; their differences are listed in
+`PLATFORM_SUPPORT.md`.
 
 | Operation | Behaviour |
 |---|---|
