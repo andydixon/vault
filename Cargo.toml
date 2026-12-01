@@ -36,6 +36,7 @@ flate2 = { version = "1.1", default-features = false, features = ["rust_backend"
 ureq = { version = "3.4", default-features = false, features = ["rustls", "gzip"] }
 # FIDO2 assertion signatures (authenticated tethering).
 p256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
+zstd = { version = "0.14", default-features = false }
 
 [features]
 default = ["system-roots", "mount"]

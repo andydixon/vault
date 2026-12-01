@@ -27,5 +27,6 @@ pub mod store;
 #[cfg(test)]
 mod testutil;
 pub mod util;
+pub mod v3;
 pub mod verify;
 pub mod vfs;

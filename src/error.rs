@@ -25,6 +25,26 @@ pub enum Kind {
     NoSpace,
     /// Stored data failed authentication or does not match its record.
     Corrupt,
+    /// The name is already taken.
+    Exists,
+    /// A directory was needed.
+    NotDir,
+    /// A file was needed, not a directory.
+    IsDir,
+    /// The directory is not empty.
+    NotEmpty,
+    /// Someone else committed since this view was read.
+    Conflict,
+    /// The vault or view cannot be changed.
+    ReadOnly,
+    /// The session was revoked; nothing more may be read or written.
+    Revoked,
+    /// A quota's hard limit would be exceeded.
+    Quota,
+    /// The format or platform does not support the operation.
+    Unsupported,
+    /// An argument or name is not acceptable.
+    Invalid,
 }
 
 impl Error {
