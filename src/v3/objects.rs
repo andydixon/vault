@@ -53,7 +53,15 @@ impl Objects {
     /// The whole object file, refusing anything larger than an object.
     pub fn read(&self, id: &Id) -> Result<Vec<u8>> {
         let p = self.path(id);
-        let f = std::fs::File::open(&p).map_err(|e| Error::io("open", &p, &e))?;
+        let f = std::fs::File::open(&p).map_err(|e| {
+            let k = e.kind();
+            let e = Error::io("open", &p, &e);
+            if k == std::io::ErrorKind::NotFound {
+                e.with_kind(crate::error::Kind::NotFound)
+            } else {
+                e
+            }
+        })?;
         let mut b = Vec::new();
         f.take(MAX_OBJECT as u64 + 1)
             .read_to_end(&mut b)
@@ -158,6 +166,26 @@ impl Objects {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Error::io("remove", &p, &e)),
         }
+    }
+
+    /// Removes temporary files left by interrupted writes. Only safe
+    /// with the vault's exclusive lock held (nothing is writing).
+    pub fn remove_temporaries(&self) -> Result<u64> {
+        let mut n = 0;
+        for b in 0..=255u8 {
+            let d = self.dir.join(format!("{b:02x}"));
+            let Ok(entries) = std::fs::read_dir(&d) else { continue };
+            for e in entries.flatten() {
+                if e.file_name().to_string_lossy().starts_with(".pending-") {
+                    let p = e.path();
+                    std::fs::remove_file(&p).map_err(|e| Error::io("remove", &p, &e))?;
+                    self.unsynced.lock().unwrap_or_else(|e| e.into_inner()).insert(b);
+                    n += 1;
+                }
+            }
+        }
+        self.sync()?;
+        Ok(n)
     }
 
     /// Every object: its ID and file size. Stray files are skipped.

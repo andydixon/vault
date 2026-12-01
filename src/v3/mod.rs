@@ -6,6 +6,7 @@
 
 pub mod crypto;
 pub mod objects;
+pub mod ops;
 pub mod tree;
 pub mod vault;
 

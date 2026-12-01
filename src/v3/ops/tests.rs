@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use super::*;
+use crate::v3::vault::tests::{fresh, ident};
+use crate::v3::vault::{Settings, Vault};
+
+fn put(v: &Vault, path: &str, data: &[u8]) -> u64 {
+    let (dir, name) = split(path);
+    let parent = v.mkdir_all(&dir).unwrap();
+    let ino = match v.lookup(parent, &name).unwrap() {
+        Some(i) => {
+            v.truncate(i, 0).unwrap();
+            i
+        }
+        None => v.create(parent, &name, 0o600).unwrap(),
+    };
+    v.write(ino, 0, data).unwrap();
+    ino
+}
+
+fn random(n: usize) -> Vec<u8> {
+    let mut b = vec![0u8; n];
+    crate::rng::os().fill(&mut b);
+    b
+}
+
+fn text(v: &Vault, path: &str) -> String {
+    let ino = v.resolve(path).unwrap();
+    String::from_utf8(v.read(ino, 0, 1 << 20).unwrap().to_vec()).unwrap()
+}
+
+#[test]
+fn snapshots_diff_and_restore() {
+    let (_d, dir, vid) = fresh("v3-snap");
+    let me = ident();
+    let v = Vault::open(&dir, vid, &me, None).unwrap();
+    put(&v, "docs/a", b"alpha");
+    put(&v, "docs/b", b"beta");
+    snapshot_create(&v, "first", "").unwrap();
+    assert_eq!(snapshot_create(&v, "first", "").unwrap_err().kind, Kind::Exists);
+    put(&v, "docs/a", b"changed");
+    let p = v.resolve("docs").unwrap();
+    v.unlink(p, "b", true).unwrap();
+    put(&v, "docs/c", b"new");
+    v.commit().unwrap();
+    let (_, first) = snapshot(&v, "first").unwrap();
+    let d = diff(&v, Some(&first), None).unwrap();
+    assert_eq!(
+        d,
+        vec![
+            (Change::Modified, "/docs/a".into()),
+            (Change::Removed, "/docs/b".into()),
+            (Change::Added, "/docs/c".into())
+        ]
+    );
+    // Restore one file as a copy elsewhere, then everything in place.
+    snapshot_restore(&v, "first", "docs/b", Some("old")).unwrap();
+    assert_eq!(text(&v, "old/b"), "beta");
+    snapshot_restore(&v, "first", "", None).unwrap();
+    assert_eq!(text(&v, "docs/a"), "alpha");
+    assert_eq!(text(&v, "docs/b"), "beta");
+    assert_eq!(text(&v, "docs/c"), "new", "files not in the snapshot stay");
+    // A protective snapshot was taken each time; the changed file is in the bin.
+    let names: Vec<String> = snapshots(&v).unwrap().into_iter().map(|s| s.1.name).collect();
+    assert_eq!(names.len(), 3);
+    assert!(names[1].starts_with("before-restore-"));
+    assert!(trash(&v).unwrap().iter().any(|t| t.1.path == "/docs/a"));
+    let s = snapshot_delete(&v, "first").unwrap();
+    assert_eq!(s.name, "first");
+    assert!(snapshot(&v, "first").is_err());
+}
+
+#[test]
+fn history_restore_copy_pin_and_remove() {
+    let (_d, dir, vid) = fresh("v3-hist");
+    let me = ident();
+    let mut s = Settings::default();
+    s.history.coalesce = 0;
+    let v = Vault::open(&dir, vid, &me, Some(s)).unwrap();
+    let f = put(&v, "notes", b"v1");
+    v.commit().unwrap();
+    put(&v, "notes", b"v2");
+    v.commit().unwrap();
+    put(&v, "notes", b"v3");
+    v.commit().unwrap();
+    let vs = versions(&v, f).unwrap();
+    assert_eq!(vs.len(), 2);
+    let (n1, n2) = (vs[0].0, vs[1].0);
+    version_restore(&v, f, n1, Some("notes-v1")).unwrap();
+    assert_eq!(text(&v, "notes-v1"), "v1");
+    version_restore(&v, f, n1, None).unwrap();
+    assert_eq!(text(&v, "notes"), "v1");
+    let vs = versions(&v, f).unwrap();
+    assert_eq!(vs.last().unwrap().1.why, "before restore");
+    let cur = vs.last().unwrap().0;
+    assert_eq!(
+        String::from_utf8(v.read_inode(&as_inode(&vs.last().unwrap().1), 0, 10).unwrap().to_vec()).unwrap(),
+        "v3"
+    );
+    version_pin(&v, f, n2, true, Some("keep")).unwrap();
+    version_remove(&v, f, cur).unwrap();
+    let vs = versions(&v, f).unwrap();
+    assert!(vs.iter().any(|x| x.0 == n2 && x.1.pinned && x.1.label == "keep"));
+    assert!(!vs.iter().any(|x| x.0 == cur));
+}
+
+#[test]
+fn recycle_bin_restore_and_remove() {
+    let (_d, dir, vid) = fresh("v3-bin");
+    let me = ident();
+    let v = Vault::open(&dir, vid, &me, None).unwrap();
+    put(&v, "a/x", b"xx");
+    put(&v, "a/y", b"yy");
+    let a = v.resolve("a").unwrap();
+    assert!(v.unlink(a, "x", false).unwrap());
+    assert!(v.unlink(a, "y", false).unwrap());
+    v.commit().unwrap();
+    assert_eq!(v.root().unwrap().stats.files, 0);
+    let items = trash(&v).unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].2, 2, "size shown");
+    assert_eq!(trash_restore(&v, items[0].0, None).unwrap(), "/a/x");
+    assert_eq!(text(&v, "a/x"), "xx");
+    trash_restore(&v, items[1].0, Some("elsewhere/y2")).unwrap();
+    assert_eq!(text(&v, "elsewhere/y2"), "yy");
+    v.unlink(a, "x", false).unwrap();
+    v.commit().unwrap();
+    let left = trash(&v).unwrap();
+    assert_eq!(trash_remove(&v, &[left[0].0]).unwrap(), 1);
+    assert!(trash(&v).unwrap().is_empty());
+}
+
+#[test]
+fn gc_removes_only_this_identitys_unreferenced_objects() {
+    let (_d, dir, vid) = fresh("v3-gc");
+    let (me, other) = (ident(), ident());
+    let o = Vault::open(&dir, vid, &other, None).unwrap();
+    put(&o, "theirs", &vec![5u8; 100_000]);
+    o.commit().unwrap();
+    let mut s = Settings::default();
+    s.history.keep = 0;
+    s.trash.enabled = false;
+    let v = Vault::open(&dir, vid, &me, Some(s)).unwrap();
+    put(&v, "keep", &vec![1u8; 300_000]);
+    put(&v, "drop", &random(320_000));
+    v.commit().unwrap();
+    snapshot_create(&v, "snap", "").unwrap();
+    v.unlink(1, "keep", true).unwrap();
+    v.unlink(1, "drop", true).unwrap();
+    v.commit().unwrap();
+    let cancel = AtomicBool::new(false);
+    let r = gc(&v, false, 4, &cancel, &mut |_| {}).unwrap();
+    // Only pages of superseded generations go; the snapshot holds the data.
+    assert_eq!(r.removed.objects, r.removed.bytes / 4096, "{r:?}");
+    let (_, snap) = snapshot(&v, "snap").unwrap();
+    let held = files(&v, snap.tree.as_deref()).unwrap();
+    for (_, i) in held.values() {
+        assert_eq!(v.read_inode(i, 0, 1 << 20).unwrap().len() as u64, i.size);
+    }
+    snapshot_delete(&v, "snap").unwrap();
+    let before = v.objs.list().unwrap().len();
+    let dry = gc(&v, true, 4, &cancel, &mut |_| {}).unwrap();
+    assert!(dry.removed.objects > 0);
+    assert_eq!(v.objs.list().unwrap().len(), before, "a dry run removes nothing");
+    let r = gc(&v, false, 4, &cancel, &mut |_| {}).unwrap();
+    assert!(r.removed.objects >= dry.removed.objects && r.other > 0, "{r:?}");
+    // The other identity and the filler are intact.
+    let o = Vault::open(&dir, vid, &other, None).unwrap();
+    assert_eq!(text(&o, "theirs").len(), 100_000);
+    let st = storage(&v).unwrap();
+    assert_eq!(st.unreferenced.objects, 0);
+    assert!(st.other.objects > 0);
+}
+
+#[test]
+fn scrub_finds_damage_and_names_files() {
+    let (_d, dir, vid) = fresh("v3-scrub");
+    let me = ident();
+    let v = Vault::open(
+        &dir,
+        vid,
+        &me,
+        Some(Settings {
+            chunk: 262_144,
+            ..Settings::default()
+        }),
+    )
+    .unwrap();
+    let f = put(&v, "one", &random(640_000));
+    put(&v, "two", b"fine");
+    v.commit().unwrap();
+    let cancel = AtomicBool::new(false);
+    let ok = scrub(&v, false, None, 0, None, &cancel, &mut |_| {}).unwrap();
+    assert!(ok.problems.is_empty() && ok.chunks == 4, "{ok:?}");
+    let entries = v.map_entries(&v.inode_of(f).unwrap().map).unwrap();
+    let bad = v.objs.path(&Id::parse(&entries[1].1.o).unwrap());
+    let mut b = std::fs::read(&bad).unwrap();
+    b[1000] ^= 1;
+    std::fs::write(&bad, &b).unwrap();
+    std::fs::remove_file(v.objs.path(&Id::parse(&entries[2].1.o).unwrap())).unwrap();
+    let r = scrub(&v, false, None, 0, None, &cancel, &mut |_| {}).unwrap();
+    let classes: Vec<Damage> = r.problems.iter().map(|p| p.class).collect();
+    assert_eq!(classes, vec![Damage::Corrupt, Damage::Missing], "{r:?}");
+    assert_eq!(r.problems[0].paths, vec!["/one".to_string()]);
+    let m = scrub(&v, true, None, 0, None, &cancel, &mut |_| {}).unwrap();
+    assert!(m.problems.is_empty() && m.pages > 0);
+    let part = scrub(&v, false, None, 0, Some(1), &cancel, &mut |_| {}).unwrap();
+    assert!(part.cursor.is_some());
+}

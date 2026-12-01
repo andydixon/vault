@@ -472,7 +472,7 @@ impl Pages for PageIo {
 }
 
 fn missing(e: Error, what: &str) -> Error {
-    if e.msg.contains("No such file") || e.msg.contains("not found") || e.msg.contains("cannot find") {
+    if e.kind == Kind::NotFound {
         err(Kind::NotFound, format!("{what} missing: {}", e.msg))
     } else {
         e
@@ -1472,6 +1472,37 @@ impl Vault {
         Ok(ino)
     }
 
+    /// Replaces a file's content with an existing map (restoring a
+    /// version); the current content becomes a version first.
+    pub fn set_content(&self, ino: u64, size: u64, map: &Map, why: &str) -> Result<()> {
+        let mut st = self.writable()?;
+        let mut i = self.inode(&st, ino)?;
+        if i.k != NodeKind::File {
+            return Err(err(Kind::IsDir, "is a directory"));
+        }
+        self.flush_file(&mut st, ino)?;
+        let cur = self.inode(&st, ino)?;
+        st.touched.remove(&ino);
+        let coalesce = std::mem::replace(&mut st.root.settings.history.coalesce, 0);
+        let r = self.before_change(&mut st, ino, &cur);
+        st.root.settings.history.coalesce = coalesce;
+        r?;
+        if let Some((k, v)) = st.tree.prefix(&self.pages, &keys::version_prefix(ino))?.pop() {
+            let mut v: Version = serde_json::from_slice(&v).map_err(|_| err(Kind::Corrupt, "a version entry is malformed"))?;
+            if v.map == cur.map {
+                v.why = why.to_string();
+                self.put_json(&mut st, &k, &v)?;
+            }
+        }
+        st.dirty.retain(|&(f, _), _| f != ino);
+        st.root.stats.logical = st.root.stats.logical.saturating_sub(cur.size) + size;
+        i.map = map.clone();
+        i.size = size;
+        i.mtime = now_ns();
+        i.ctime = i.mtime;
+        self.put_inode(&mut st, ino, &i)
+    }
+
     /// Forgets an inode in the bin and its versions.
     pub fn forget_inode(&self, ino: u64) -> Result<()> {
         let mut st = self.writable()?;
@@ -1592,13 +1623,26 @@ impl Vault {
     /// records, root slots, pages and chunks, from the live tree,
     /// versions, the recycle bin and every snapshot.
     pub fn reachable(&self) -> Result<HashSet<Id>> {
-        let st = self.lock()?;
-        let mut seen = HashSet::new();
+        let (mut pages, mut chunks) = (HashSet::new(), HashSet::new());
+        self.walk(&mut pages, &mut chunks)?;
         for i in 0..2 {
-            seen.insert(crypto::locator(&self.k_loc, &key_label(i)));
-            seen.insert(crypto::locator(&self.k_loc, &root_label(i as u64)));
+            pages.insert(crypto::locator(&self.k_loc, &key_label(i)));
+            pages.insert(crypto::locator(&self.k_loc, &root_label(i as u64)));
         }
+        pages.extend(chunks);
+        Ok(pages)
+    }
+
+    /// Every metadata page (tree and chunk-map pages, snapshots
+    /// included), each authenticated and decoded on the way.
+    pub fn pages_of(&self, pages: &mut HashSet<Id>) -> Result<()> {
+        self.walk(pages, &mut HashSet::new())
+    }
+
+    fn walk(&self, seen: &mut HashSet<Id>, chunks: &mut HashSet<Id>) -> Result<()> {
+        let st = self.lock()?;
         let mut trees = vec![st.root.tree.clone()];
+        drop(st);
         let mut done_trees = HashSet::new();
         while let Some(t) = trees.pop() {
             let Some(t) = t else { continue };
@@ -1608,43 +1652,40 @@ impl Vault {
             let tree = Tree::at(Some(parse_id(&t)?));
             tree.pages(&self.pages, &mut |id| seen.insert(*id))?;
             for (k, v) in tree.prefix(&self.pages, b"")? {
-                let maps: Vec<Map> = match k.first() {
-                    Some(b'i') => vec![
+                let m: Map = match k.first() {
+                    Some(b'i') => {
                         serde_json::from_slice::<Inode>(&v)
                             .map_err(|_| err(Kind::Corrupt, "an inode is malformed"))?
-                            .map,
-                    ],
-                    Some(b'h') => vec![
+                            .map
+                    }
+                    Some(b'h') => {
                         serde_json::from_slice::<Version>(&v)
                             .map_err(|_| err(Kind::Corrupt, "a version is malformed"))?
-                            .map,
-                    ],
+                            .map
+                    }
                     Some(b's') => {
                         trees.push(
                             serde_json::from_slice::<Snapshot>(&v)
                                 .map_err(|_| err(Kind::Corrupt, "a snapshot is malformed"))?
                                 .tree,
                         );
-                        vec![]
+                        continue;
                     }
-                    _ => vec![],
+                    _ => continue,
                 };
-                for m in maps {
-                    if let Some(mt) = &m.tree {
-                        let id = parse_id(mt)?;
-                        if !seen.contains(&id) {
-                            Tree::at(Some(id)).pages(&self.pages, &mut |p| seen.insert(*p))?;
-                        } else {
-                            continue;
-                        }
+                if let Some(mt) = &m.tree {
+                    let id = parse_id(mt)?;
+                    if seen.contains(&id) {
+                        continue;
                     }
-                    for (_, c) in self.map_entries(&m)? {
-                        seen.insert(parse_id(&c.o)?);
-                    }
+                    Tree::at(Some(id)).pages(&self.pages, &mut |p| seen.insert(*p))?;
+                }
+                for (_, c) in self.map_entries(&m)? {
+                    chunks.insert(parse_id(&c.o)?);
                 }
             }
         }
-        Ok(seen)
+        Ok(())
     }
 
     /// Calls `f` on every entry of the committed tree `tree` (a snapshot).
@@ -1735,4 +1776,4 @@ pub(crate) fn read_root(objs: &Objects, keys: &Keys, k_loc: &SecretArray<32>) ->
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
