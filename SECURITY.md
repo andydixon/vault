@@ -89,6 +89,48 @@ seconds for the agent to report and kills it otherwise.
 Windows: the agent is not supported (`unlock` says so); every command asks
 for the passphrase.
 
+## Mounts (`vault mount`, Linux)
+
+A mount is a session: it ends at the first of its countdown, an idle
+timeout, a system sleep or `vault unmount`, and never resumes.
+
+While mounted:
+
+- **Who can read it**: you, and anything running as you. The FUSE mount is
+  owner-only (no `allow_other`), read-only, `nosuid`, `nodev`. Root can
+  read it. A session limits *how long* access lasts, not *who* has it.
+- **The helper** is started like the agent (key over a pipe, passphrase
+  variables removed, nothing secret in argv, its own session). Before the
+  key arrives it takes the vault lock shared without waiting, sets the core
+  limit to zero and, on Linux, `PR_SET_DUMPABLE` 0; any failure ends it.
+  The seed passes through a locked page, but the derived key objects then
+  live in ordinary heap memory, **not** locked against swapping, as in
+  every other command. Decrypted file pieces (up to eight 4 MiB objects)
+  are cached in ordinary memory and zeroed when evicted or on revocation.
+- **Time** is `CLOCK_BOOTTIME`: it includes sleep and ignores wall-clock
+  changes. Every request is checked against it, and a read is checked again
+  before its plaintext is returned, so expiry does not depend on a timer
+  thread. Sleep is detected on wake (the gap between `CLOCK_BOOTTIME` and
+  `CLOCK_MONOTONIC` grows), before any further request is served; nothing
+  acts *before* the suspend, so RAM, and with hibernation the disk, holds
+  the key while asleep. Use full-disk encryption.
+- **Revocation**: files are opened with `FOPEN_DIRECT_IO`, so the kernel
+  page cache never serves mount data and every read reaches the session
+  check. An emergency lock (or expiry, idle or sleep) revokes first, then
+  lazily detaches the mount and exits the helper, which aborts the FUSE
+  connection: open files get errors from then on. A normal unmount fails
+  while files are open. The key is released by the helper's exit and is
+  not otherwise zeroed in that case.
+- **Not reachable**: copies programs made of what they read (their memory,
+  caches, thumbnails, recent-file lists, search indexes). Unmounting does
+  not erase them.
+- **Control**: a 0600 socket in the private runtime directory, peer UID
+  checked, one bounded line per request: status, extend, lock, emergency.
+  No key material crosses it, unlike the agent's.
+- **Integrity**: each piece read is authenticated whole and bound to its
+  file and position; a range read does not authenticate the rest of the
+  file, as `vault get` does.
+
 ## Filesystem safety
 
 - Output is published with an atomic no-replace primitive

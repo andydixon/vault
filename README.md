@@ -97,6 +97,12 @@ vault rm -rf old                 # the same, without asking
 vault unlock                     # remember the key for 5 minutes (--for 30m)
 vault unlock --idle              # ... or until 5 minutes go by unused
 vault lock                       # forget it now
+vault mount ~/Private            # read-only folder for an hour (Linux, FUSE)
+vault mount ~/Private --for 15m --idle-timeout 5m
+vault mounts                     # what is mounted, and time left
+vault extend ~/Private --for 30m
+vault unmount ~/Private          # fails while files are open
+vault unmount --all --emergency  # cut off access now, open files included
 ```
 
 Commands that change the vault take an exclusive lock on `DIR/.lock`, and

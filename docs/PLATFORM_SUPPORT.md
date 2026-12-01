@@ -1,0 +1,35 @@
+# Platform support for mounts
+
+`vault mount` needs an operating-system filesystem driver. What exists today
+and what has actually been run:
+
+| Platform | Backend | Mounts | Tested |
+|---|---|---|---|
+| Linux | kernel FUSE through `fuser` 0.19 (pure Rust; needs `fusermount3`) | read-only | yes: `tests/mount.rs` on Linux 7.0 x86-64 |
+| FreeBSD | `fusefs` | not built | no |
+| macOS | FSKit or macFUSE | not built | no |
+| Windows | WinFsp | not built | no |
+
+On every other platform, and in builds without the `mount` feature
+(`--no-default-features`), `mount`, `mounts`, `extend` and `unmount` say
+they are unsupported. Every other command is unaffected.
+
+FreeBSD is held back because the session clock relies on Linux's
+`CLOCK_BOOTTIME` (which counts suspended time); FreeBSD's equivalent has
+not been verified, and the design requires failing closed until it is.
+
+## Linux backend capabilities
+
+| Capability | Status |
+|---|---|
+| Read-only mount | yes |
+| Read/write mount | no (see `PLAN.md`, stage 6) |
+| Random access reads | yes, per 4 MiB object |
+| Kernel page cache | off (`FOPEN_DIRECT_IO`), so revocation covers open files |
+| Memory-mapped access | depends on the kernel allowing `mmap` with direct I/O; not tested |
+| File locking | kernel-local only; not implemented by vault |
+| Forced revocation | yes: requests refused, mount lazily detached, helper exits |
+| Unmount while busy | refused normally; `--emergency` detaches |
+| Extended attributes, notifications | no |
+| Access | owner only (no `allow_other`), `nosuid`, `nodev` |
+| Names | any vault name; a file shadowed by a folder of the same name is counted and reported, not shown |

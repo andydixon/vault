@@ -1,0 +1,112 @@
+.TH VAULT-MOUNT 1 "December 2026" "vault" "User Commands"
+.SH NAME
+vault-mount, vault-mounts, vault-extend, vault-unmount \- use the vault as a read-only folder for a limited time
+.SH SYNOPSIS
+.B vault mount
+.I DIR
+.RB [ \-\-for
+.IR DURATION " | " \fB\-\-no\-expiry\fR ]
+.RB [ \-\-idle\-timeout
+.IR DURATION ]
+.RB [ \-\-max\-life
+.IR DURATION ]
+.RB [ \-\-lock\-on\-sleep=false ]
+.br
+.B vault mounts
+.br
+.B vault extend
+.I DIR
+.B \-\-for
+.I DURATION
+.br
+.B vault unmount
+.IR DIR " | " \fB\-\-all\fR
+.RB [ \-\-emergency ]
+.SH DESCRIPTION
+.B mount
+asks for the passphrase (or uses the key remembered by
+.BR "vault unlock" ),
+then shows every file the key can open, read-only, under the empty
+directory \fIDIR\fR, which belongs to you and does not overlap the vault or
+hold the key file. Linux only, through the kernel FUSE driver
+(\fBfusermount3\fR must be installed). Only you can see into the mount.
+.PP
+A helper process serves the mount. It receives the key over a pipe, is not
+debuggable by other processes and cannot dump core; if it cannot arrange
+that, the mount fails. While it runs it holds the vault lock, so commands
+that change the vault wait until it is unmounted. A mount that starts while
+another command is changing the vault fails at once rather than waiting.
+.PP
+The session ends, and the vault is unmounted, at the first of:
+.IP \(bu 2
+the countdown, \fIDURATION\fR after the passphrase was accepted (default 1h);
+.IP \(bu 2
+\fB\-\-idle\-timeout\fR with no file access in the mount;
+.IP \(bu 2
+the computer sleeping or hibernating (unless \fB\-\-lock\-on\-sleep=false\fR),
+detected when it wakes, before anything else is read;
+.IP \(bu 2
+.BR "vault unmount" .
+.PP
+Time is measured with a clock that keeps counting while the computer
+sleeps and ignores changes to the date, so neither extends a session. Each
+request in the mount is checked against the clock itself, so access ends
+on time even if the helper is otherwise busy. A session that has ended
+never resumes: mount again.
+.PP
+Files are read on demand: reading part of a large file decrypts and
+authenticates only the 4 MiB pieces that hold it. Every byte returned has
+been authenticated as part of this file at that position, but, unlike
+.BR "vault get" ,
+a read does not check the rest of the file. A file and a folder with the
+same name cannot both be shown; the folder is, and
+.B mount
+says how many files are hidden. They remain reachable with
+.BR "vault get" .
+.PP
+.B mounts
+lists your mounts and their time left.
+.B extend
+adds \fIDURATION\fR, up to \fB\-\-max\-life\fR from the passphrase if that
+was given, and fails once a session has ended.
+.PP
+.B unmount
+unmounts normally, which fails while files in the mount are open.
+With \fB\-\-emergency\fR, access ends at once: every further read fails,
+even on files already open, and the mount is detached and its helper exits.
+.SH OPTIONS
+.TP
+.BI \-\-for " DURATION"
+Countdown for \fBmount\fR (default 1h), or time to add for \fBextend\fR.
+.TP
+.B \-\-no\-expiry
+No countdown. The other triggers still apply.
+.TP
+.BI \-\-idle\-timeout " DURATION"
+End the session after this long with no access to the mount. Any program
+reading the mount counts, including indexers and file managers.
+.TP
+.BI \-\-max\-life " DURATION"
+Never let the session last longer than this from the passphrase.
+.TP
+.B \-\-lock\-on\-sleep=false
+Keep the session across sleep. The countdown still includes time asleep.
+.TP
+.B \-\-all
+With \fBunmount\fR, every mount of yours.
+.TP
+.B \-\-emergency
+With \fBunmount\fR, end access now even if files are open.
+.SH LIMITS
+Programs that read files from the mount may keep their own copies, in
+memory, caches, thumbnails or recent-file lists; unmounting cannot reach
+them. Data already read by a program stays readable to it. The key stays in
+the helper's memory until it exits; it is not locked against swapping
+there, so use encrypted swap. Anything running as you can read the mount
+while it is mounted.
+.SH SEE ALSO
+.BR vault (1),
+.BR vault\-unlock (1),
+.BR fusermount3 (1)
+.SH AUTHOR
+Andy Dixon <vault@dixon.cx>, https://www.dixon.cx
