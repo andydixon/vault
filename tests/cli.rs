@@ -680,3 +680,63 @@ fn crash_mid_write_keeps_the_vault_consistent() {
     e.ok(RUST, Some(REAL), &["add", "v2/f"]);
     assert_eq!(e.get(RUST, REAL, "f"), big);
 }
+
+/// `verify`: clean vault (filler and decoy files are not errors), then a
+/// damaged object; JSON shape; no file names unless --names.
+#[test]
+fn verify_reports_and_exit_status() {
+    let e = Env::new("verify");
+    genkey(&e, RUST, true);
+    e.ok(RUST, Some(REAL), &["init"]);
+    e.write("secret-name.txt", b"some contents");
+    e.ok(RUST, Some(REAL), &["add", "secret-name.txt"]);
+    e.write("decoy.txt", b"decoy contents");
+    e.ok(RUST, Some(DECOY), &["add", "decoy.txt"]);
+
+    let text = e.ok(RUST, Some(REAL), &["verify"]);
+    assert!(text.contains("result: ok"), "{text}");
+    assert!(!text.contains("secret-name"), "{text}");
+    let j: serde_json::Value = serde_json::from_str(&e.ok(RUST, Some(REAL), &["verify", "--json"])).unwrap();
+    assert_eq!(j["records"]["readable"], 1);
+    assert!(j["records"]["not_readable_with_this_key"].as_u64().unwrap() >= 9);
+    assert_eq!(j["objects"]["checked"], 1);
+    assert!(j["objects"]["unreferenced"].as_u64().unwrap() >= 9);
+    assert_eq!(j["problems"].as_array().unwrap().len(), 0);
+    assert_eq!(j["interrupted_replaces"].as_array().unwrap().len(), 0);
+    e.ok(RUST, Some(DECOY), &["verify"]);
+    let o = e.run(RUST, Some(REAL), &["verify", "--repair", "-f"]);
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("nothing to repair"));
+    assert!(!e.run(RUST, Some(REAL), &["verify", "-f"]).status.success(), "-f needs --repair");
+
+    // Damage every object: ours is corrupt, the rest are not ours to judge.
+    for p in walk_files(&e.dir.join("store").join("objects")) {
+        let mut b = std::fs::read(&p).unwrap();
+        let n = b.len() - 10;
+        b[n] ^= 1;
+        std::fs::write(&p, b).unwrap();
+    }
+    let o = e.run(RUST, Some(REAL), &["verify", "--json"]);
+    assert_eq!(o.status.code(), Some(1));
+    let j: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let p = j["problems"].as_array().unwrap();
+    assert_eq!(p.len(), 1);
+    assert_eq!(p[0]["class"], "corrupt");
+    assert_eq!(p[0]["object"], 0);
+    assert!(p[0].get("name").is_none());
+    let o = e.run(RUST, Some(REAL), &["verify", "--names"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("secret-name.txt"));
+}
+
+fn walk_files(p: &std::path::Path) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    for e in std::fs::read_dir(p).unwrap().flatten() {
+        if e.file_type().unwrap().is_dir() {
+            v.extend(walk_files(&e.path()));
+        } else {
+            v.push(e.path());
+        }
+    }
+    v
+}

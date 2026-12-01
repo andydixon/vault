@@ -51,6 +51,9 @@ pub const USAGE: &str = "Usage:
     vault rm NAME                   delete a stored file
     vault rm -r FOLDER [-f]         delete a folder and everything under it;
                                     asks first unless -f (or -rf) is given
+    vault verify [--json] [--names] check every record and object this key
+    [--repair [-f] [--keep-older]]  opens; --repair finishes interrupted
+                                    replaces after asking (-f: without)
     vault unlock [--for DURATION]   remember the passphrase for DURATION
     [--idle]                        (default 5m), so commands skip asking;
                                     with --idle, DURATION since last used
@@ -135,6 +138,10 @@ struct Flags {
     emergency: bool,
     all: bool,
     read_only: bool,
+    repair: bool,
+    json: bool,
+    names: bool,
+    keep_older: bool,
 }
 
 enum FlagKind {
@@ -146,7 +153,8 @@ enum FlagKind {
 fn flag_kind(name: &str) -> Option<FlagKind> {
     Some(match name {
         "key" | "vault" | "o" | "filler" | "workers" | "max-bytes" | "max-pages" => FlagKind::Str,
-        "yes" | "idle" | "r" | "f" | "rf" | "fr" | "no-expiry" | "lock-on-sleep" | "emergency" | "all" | "read-only" => FlagKind::Bool,
+        "yes" | "idle" | "r" | "f" | "rf" | "fr" | "no-expiry" | "lock-on-sleep" | "emergency" | "all" | "read-only" | "repair"
+        | "json" | "names" | "keep-older" => FlagKind::Bool,
         "for" | "timeout" | "idle-timeout" | "max-life" => FlagKind::Dur,
         _ => return None,
     })
@@ -174,6 +182,10 @@ impl Flags {
                     "emergency" => &mut self.emergency,
                     "all" => &mut self.all,
                     "read-only" => &mut self.read_only,
+                    "repair" => &mut self.repair,
+                    "json" => &mut self.json,
+                    "names" => &mut self.names,
+                    "keep-older" => &mut self.keep_older,
                     "yes" => &mut self.yes,
                     "idle" => &mut self.idle,
                     "r" => &mut self.r,
@@ -679,6 +691,10 @@ fn run(cmd: &str, args: &[String]) -> Result<i32> {
                 say!("removed {} file(s), {}", names.len(), human_size(size));
             }
         }
+        "verify" => {
+            want(0, 0)?;
+            return verify(&mut ctx);
+        }
         "unlock" => {
             want(0, 0)?;
             let ttl = ctx.flags.ttl.unwrap_or(5 * 60 * 1_000_000_000);
@@ -964,6 +980,51 @@ fn confirm_overwrite(names: &[String]) -> bool {
         names,
         &format!("overwrite {} file(s)? [y/N]", names.len()),
     )
+}
+
+/// `vault verify`: reports on standard output, as text or JSON; with
+/// --repair, previews the repairs and applies them only once confirmed.
+fn verify(ctx: &mut Ctx) -> Result<i32> {
+    let f = &ctx.flags;
+    let opt = crate::verify::Options {
+        names: f.names,
+        keep_older: f.keep_older,
+    };
+    let (repair, forced, json) = (f.repair, f.f, f.json);
+    if forced && !repair {
+        crate::bail!("-f only applies with --repair");
+    }
+    let (s, _lock) = ctx.open(repair)?;
+    let (mut rep, mut cat) = crate::verify::verify(&s, &opt)?;
+    let plan = rep.plan_lines();
+    if repair {
+        if plan.is_empty() {
+            say!("nothing to repair");
+        } else if forced
+            || confirm(
+                "these repairs will be made:",
+                &plan,
+                &format!("apply {} repair(s)? [y/N]", plan.len()),
+            )
+        {
+            crate::verify::repair(&s, &mut cat, &mut rep)?;
+        } else {
+            say!("repair cancelled; nothing changed (-f skips the question)");
+        }
+    } else if !plan.is_empty() {
+        say!("vault verify --repair would finish {} interrupted replace(s)", plan.len());
+    }
+    if json {
+        out(&format!(
+            "{}\n",
+            serde_json::to_string_pretty(&rep).map_err(|e| Error::new(e.to_string()))?
+        ));
+    } else {
+        for l in rep.text() {
+            out(&format!("{l}\n"));
+        }
+    }
+    Ok(if rep.failed() { 1 } else { 0 })
 }
 
 /// Shows `intro` and the first 20 names, then asks on the terminal. No

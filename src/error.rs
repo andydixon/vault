@@ -23,6 +23,8 @@ pub enum Kind {
     NotFound,
     /// The storage holding the vault is full.
     NoSpace,
+    /// Stored data failed authentication or does not match its record.
+    Corrupt,
 }
 
 impl Error {
