@@ -19,7 +19,16 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(any(windows, target_os = "macos"))]
+mod native;
 mod shell;
+
+// The tray, its menu and the emergency-lock shortcut: over D-Bus on Linux,
+// natively on Windows and macOS.
+#[cfg(any(windows, target_os = "macos"))]
+use native::tray;
+#[cfg(target_os = "linux")]
+use shell::tray;
 
 use eframe::egui::{self, Color32, RichText};
 use shell::Settings;
@@ -61,7 +70,6 @@ const ICON: &[u8] = include_bytes!("../../assets/icons/vault_64.rgba");
 fn main() -> eframe::Result {
     // The mount helper and its watchdog are this same executable, started
     // with hidden arguments.
-    #[cfg(target_os = "linux")]
     {
         let a: Vec<std::ffi::OsString> = std::env::args_os().collect();
         if a.len() == 6 && a[1] == vault::mount::MOUNT_CMD {
@@ -77,12 +85,9 @@ fn main() -> eframe::Result {
             ));
         }
     }
-    // The passphrase passes through this process: no core dumps, and on
-    // Linux not debuggable by other processes of this user.
-    #[cfg(unix)]
-    let hardened = vault::platform::memory::harden_process().is_ok();
-    #[cfg(not(unix))]
-    let hardened = false;
+    // The passphrase passes through this process: no core dumps, and where
+    // the system allows it not debuggable by other processes of this user.
+    let hardened = vault::platform::memory::harden_process().is_ok() && vault::platform::memory::DEBUG_BLOCKED;
     let icon = egui::IconData {
         rgba: ICON.to_vec(),
         width: 64,
@@ -144,9 +149,9 @@ struct Device {
     registered: Option<String>,
 }
 
-#[cfg(target_os = "linux")]
 mod backend {
     use super::*;
+    #[cfg(target_os = "linux")]
     use vault::sentinel::usb;
 
     pub fn mounts() -> Vec<Row> {
@@ -180,6 +185,11 @@ mod backend {
         }
         opts.forensic = o.forensic;
         opts.writable = !o.read_only && !o.forensic;
+        #[cfg(not(target_os = "linux"))]
+        if o.device.is_some() {
+            return Err("Requiring a device is available on Linux only.".into());
+        }
+        #[cfg(target_os = "linux")]
         if let Some(name) = &o.device {
             let list = usb::load(&usb::registry_path().map_err(s)?).map_err(s)?;
             opts.device = Some(usb::resolve(&list, name).ok_or_else(|| format!("No registered device {name:?}."))?);
@@ -222,6 +232,7 @@ mod backend {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub fn devices() -> Result<Vec<Device>, String> {
         let reg = usb::load(&usb::registry_path().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
         let attached = usb::list();
@@ -249,6 +260,7 @@ mod backend {
         Ok(out)
     }
 
+    #[cfg(target_os = "linux")]
     pub fn register(name: &str, d: &Device) -> Result<String, String> {
         let path = usb::registry_path().map_err(|e| e.to_string())?;
         let mut reg = usb::load(&path).map_err(|e| e.to_string())?;
@@ -267,6 +279,7 @@ mod backend {
         Ok(format!("Registered {name}."))
     }
 
+    #[cfg(target_os = "linux")]
     pub fn unregister(name: &str) -> Result<String, String> {
         let path = usb::registry_path().map_err(|e| e.to_string())?;
         let mut reg = usb::load(&path).map_err(|e| e.to_string())?;
@@ -274,32 +287,20 @@ mod backend {
         usb::save(&path, &reg).map_err(|e| e.to_string())?;
         Ok(format!("Removed {name}."))
     }
-}
 
-#[cfg(not(target_os = "linux"))]
-mod backend {
-    use super::*;
-    const NO: &str = "Not available on this platform yet.";
-    pub fn mounts() -> Vec<Row> {
-        Vec::new()
-    }
-    pub fn mount(_: &Path, _: &Path, _: &Path, _: Zeroizing<String>, _: Opts) -> Result<String, String> {
-        Err(NO.into())
-    }
-    pub fn control(_: &Path, _: &str) -> Result<String, String> {
-        Err(NO.into())
-    }
-    pub fn extend(_: &Path, _: u64, _: Option<(PathBuf, Zeroizing<String>)>) -> Result<u64, String> {
-        Err(NO.into())
-    }
+    #[cfg(not(target_os = "linux"))]
+    const NO_DEVICES: &str = "USB tethering is available on Linux only.";
+    #[cfg(not(target_os = "linux"))]
     pub fn devices() -> Result<Vec<Device>, String> {
-        Err(NO.into())
+        Err(NO_DEVICES.into())
     }
+    #[cfg(not(target_os = "linux"))]
     pub fn register(_: &str, _: &Device) -> Result<String, String> {
-        Err(NO.into())
+        Err(NO_DEVICES.into())
     }
+    #[cfg(not(target_os = "linux"))]
     pub fn unregister(_: &str) -> Result<String, String> {
-        Err(NO.into())
+        Err(NO_DEVICES.into())
     }
 }
 
@@ -341,9 +342,9 @@ enum Page {
     Settings,
 }
 
-#[cfg(target_os = "linux")]
-type TrayHandle = Arc<shell::tray::Tray>;
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+type TrayHandle = Arc<tray::Tray>;
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 type TrayHandle = ();
 
 /// Emergency-locks every mount; the number that could not be locked.
@@ -378,8 +379,8 @@ struct App {
     notify_on: Arc<AtomicBool>,
     discreet: Arc<AtomicBool>,
     tray: Result<TrayHandle, String>,
-    #[cfg(target_os = "linux")]
-    shortcut: shell::shortcut::State,
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    shortcut: Arc<Mutex<Result<String, String>>>,
     creating: bool,
     new_pass: [Zeroizing<String>; 4],
     hardened: bool,
@@ -412,7 +413,7 @@ impl App {
         let discreet = Arc::new(AtomicBool::new(settings.discreet));
         let mounts = Arc::new(Mutex::new(Vec::new()));
         let tray = Self::start_tray(&ctx);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         let tray_menu = tray.as_ref().ok().cloned();
         // Status comes from the helpers' sockets, off the UI thread; the
         // window repaints only when something changed.
@@ -431,9 +432,11 @@ impl App {
                             if let Some(b) = &bus {
                                 let _ = shell::notify::send(b, &_summary, &_body);
                             }
+                            #[cfg(any(windows, target_os = "macos"))]
+                            let _ = native::notify::send(&_summary, &_body);
                         }
                     }
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
                     if let Some(t) = &tray_menu {
                         let discreet = discreet.load(Ordering::Relaxed);
                         t.set_mounts(
@@ -463,8 +466,15 @@ impl App {
                 }
             });
         }
-        #[cfg(target_os = "linux")]
-        let shortcut: shell::shortcut::State = Arc::new(Mutex::new(Err("waiting for the desktop".into())));
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        let shortcut: Arc<Mutex<Result<String, String>>> = Arc::new(Mutex::new(Err("waiting for the desktop".into())));
+        #[cfg(any(windows, target_os = "macos"))]
+        native::shortcut::start(
+            Arc::new(|| {
+                std::thread::spawn(lock_all_now);
+            }),
+            Arc::clone(&shortcut),
+        );
         #[cfg(target_os = "linux")]
         match zbus::blocking::Connection::session() {
             Ok(c) => shell::shortcut::start(
@@ -500,7 +510,7 @@ impl App {
             notify_on,
             discreet,
             tray,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             shortcut,
             creating: false,
             new_pass: std::array::from_fn(|_| Zeroizing::new(String::with_capacity(PASS_CAPACITY))),
@@ -510,36 +520,38 @@ impl App {
         app
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     fn start_tray(ctx: &egui::Context) -> Result<TrayHandle, String> {
-        use shell::tray::Action;
-        let conn = zbus::blocking::Connection::session().map_err(|e| format!("no session bus ({e})"))?;
+        use shell::Action;
         let c = ctx.clone();
-        let t = shell::tray::start(
-            &conn,
-            shell::tray::argb(ICON, 64, 64),
-            Arc::new(move |a| match a {
-                Action::Open => {
-                    c.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    c.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    c.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
-                // Off the D-Bus thread: a lock can take a while.
-                Action::LockAll => {
-                    std::thread::spawn(lock_all_now);
-                }
-                Action::Lock(m) => {
-                    std::thread::spawn(move || backend::control(&m, "lock"));
-                }
-                Action::Quit => c.send_viewport_cmd(egui::ViewportCommand::Close),
-            }),
-        )?;
+        let on: Arc<dyn Fn(Action) + Send + Sync> = Arc::new(move |a| match a {
+            Action::Open => {
+                c.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                c.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                c.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            // Off the tray's thread: a lock can take a while.
+            Action::LockAll => {
+                std::thread::spawn(lock_all_now);
+            }
+            Action::Lock(m) => {
+                std::thread::spawn(move || backend::control(&m, "lock"));
+            }
+            Action::Quit => c.send_viewport_cmd(egui::ViewportCommand::Close),
+        });
+        #[cfg(target_os = "linux")]
+        let t = {
+            let conn = zbus::blocking::Connection::session().map_err(|e| format!("no session bus ({e})"))?;
+            tray::start(&conn, tray::argb(ICON, 64, 64), on)?
+        };
+        #[cfg(any(windows, target_os = "macos"))]
+        let t = tray::start(ICON, on)?;
         Ok(Arc::new(t))
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     fn start_tray(_: &egui::Context) -> Result<TrayHandle, String> {
-        Err("not available on this platform yet".into())
+        Err("not available on this platform".into())
     }
 
     /// The form's defaults for a profile; each can still be changed.
@@ -1037,10 +1049,10 @@ impl App {
             if let Err(e) = &self.tray {
                 ui.label(theme::muted(ui, e).small());
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             let sc = self.shortcut.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            #[cfg(not(target_os = "linux"))]
-            let sc: Result<String, String> = Err("not available on this platform yet".into());
+            #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+            let sc: Result<String, String> = Err("not available on this platform".into());
             match sc {
                 Ok(t) => theme::status_row(ui, "Emergency-lock shortcut", theme::Status::Active(t)),
                 Err(e) => {
@@ -1105,6 +1117,10 @@ fn protection_label(k: &str) -> &str {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
+        #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+        if let Ok(t) = &self.tray {
+            t.pump();
+        }
         let mounts = self.mounts.lock().unwrap_or_else(|e| e.into_inner()).clone();
         egui::Panel::top("bar").show(ui, |ui| {
             ui.add_space(theme::SP[0]);

@@ -3604,8 +3604,12 @@ name = "vault-desktop"
 version = "0.6.1"
 dependencies = [
  "eframe",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "serde_json",
  "vault",
+ "windows-sys 0.61.2",
  "winit",
  "winresource",
  "zbus",

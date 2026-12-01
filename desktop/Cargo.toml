@@ -22,5 +22,15 @@ winit = { version = "0.30", default-features = false, features = ["wayland-dlope
 # Tray icon (StatusNotifierItem) and notifications, over the session bus.
 zbus = { version = "5.19", default-features = false, features = ["blocking-api", "async-io"] }
 
+[target.'cfg(windows)'.dependencies]
+# Tray icon, menu, notifications and the emergency-lock hot key.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# Status-bar item and menu (already used by eframe's windowing).
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSData", "NSGeometry", "NSObject"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSResponder", "NSView", "NSMenu", "NSMenuItem", "NSImage", "objc2-core-foundation"] }
+
 [build-dependencies]
 winresource = "0.1"

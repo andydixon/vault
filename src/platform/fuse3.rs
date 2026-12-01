@@ -748,6 +748,14 @@ fn candidates() -> Vec<std::ffi::OsString> {
     names.into_iter().map(Into::into).collect()
 }
 
+/// Which FUSE library would be used, for `vault doctor`.
+pub fn available() -> io::Result<String> {
+    load()?;
+    Ok(LOADED.get().cloned().unwrap_or_default())
+}
+
+static LOADED: OnceLock<String> = OnceLock::new();
+
 fn load() -> io::Result<&'static Api> {
     if let Some(a) = API.get() {
         return Ok(a);
@@ -759,6 +767,7 @@ fn load() -> io::Result<&'static Api> {
         match unsafe { libloading::Library::new(&name) } {
             Ok(lib) => {
                 let api = bind(lib).map_err(|e| io::Error::other(format!("{}: {e}", name.to_string_lossy())))?;
+                let _ = LOADED.set(name.to_string_lossy().into_owned());
                 return Ok(API.get_or_init(|| api));
             }
             Err(e) => last = Some(e),

@@ -241,15 +241,53 @@ fn logind(v: &mut Vec<Check>) {
 
 #[cfg(not(target_os = "linux"))]
 fn platform(v: &mut Vec<Check>) {
-    v.push(check(
-        "filesystem",
-        Status::Unsupported,
-        "mounting is not available on this platform yet; see docs/PLATFORM_SUPPORT.md",
-    ));
+    #[cfg(feature = "mount")]
+    {
+        #[cfg(target_vendor = "apple")]
+        let name = "macFUSE or FUSE-T";
+        #[cfg(windows)]
+        let name = "WinFsp";
+        #[cfg(not(any(target_vendor = "apple", windows)))]
+        let name = "libfuse 3";
+        v.push(match crate::platform::fuse3::available() {
+            Ok(lib) => check(
+                "filesystem",
+                Status::Unverified,
+                format!("{name} found ({lib}); mounting on this platform is written to its documentation but not yet tested"),
+            ),
+            Err(e) => check("filesystem", Status::Unsupported, e.to_string()),
+        });
+        let screen = crate::platform::desktop::screen_locked().is_some();
+        v.push(check(
+            "screen-lock-monitoring",
+            if screen { Status::Unverified } else { Status::Unsupported },
+            if screen {
+                "the screen lock and session switching are polled every second (untested on this platform)"
+            } else {
+                "the screen lock cannot be seen from this session"
+            },
+        ));
+        v.push(check(
+            "sleep-monitoring",
+            Status::Unverified,
+            "no notice before suspend here; a sleep is caught on resume from the clocks (untested on this platform)",
+        ));
+    }
+    #[cfg(not(feature = "mount"))]
+    v.push(check("filesystem", Status::Unsupported, "this build has no mount support"));
     v.push(check(
         "memory-locking",
         Status::Unverified,
-        "the command line clears secrets after use; locked memory is used only where documented in docs/SECURE_MEMORY.md",
+        if cfg!(windows) {
+            "keys and plaintext buffers are locked with VirtualLock, growing the working set as needed (untested); a process of the same user can still read them"
+        } else {
+            "keys and plaintext buffers are locked with mlock within the locked-memory limit (untested on this platform)"
+        },
+    ));
+    v.push(check(
+        "device-monitoring",
+        Status::Unsupported,
+        "USB tethering is available on Linux only",
     ));
 }
 

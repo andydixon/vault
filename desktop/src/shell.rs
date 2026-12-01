@@ -62,6 +62,16 @@ impl Settings {
     }
 }
 
+/// What the tray asks the application to do.
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(not(any(target_os = "linux", windows, target_os = "macos")), allow(dead_code))]
+pub enum Action {
+    Open,
+    LockAll,
+    Lock(PathBuf),
+    Quit,
+}
+
 #[cfg(target_os = "linux")]
 pub mod notify {
     use std::collections::HashMap;
@@ -96,14 +106,7 @@ pub mod tray {
     type Props = HashMap<String, OwnedValue>;
     type Layout = (i32, Props, Vec<OwnedValue>);
 
-    /// What the tray asks the application to do.
-    #[derive(Clone, Debug, PartialEq)]
-    pub enum Action {
-        Open,
-        LockAll,
-        Lock(PathBuf),
-        Quit,
-    }
+    pub use super::Action;
     type Handler = Arc<dyn Fn(Action) + Send + Sync>;
 
     struct Item {
@@ -324,6 +327,9 @@ pub mod tray {
     }
 
     impl Tray {
+        /// Nothing to do on the UI thread here (D-Bus serves the menu).
+        pub fn pump(&self) {}
+
         /// Shows these mounts in the menu, each with its label.
         pub fn set_mounts(&self, mounts: Vec<(PathBuf, String)>) {
             let rev = {
