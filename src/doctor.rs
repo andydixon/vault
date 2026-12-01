@@ -195,9 +195,14 @@ fn logind(v: &mut Vec<Check>) {
     ) else {
         return;
     };
+    // The same lookup as the mount worker's (sentinel::logind).
     let session = m
         .call::<_, _, zbus::zvariant::OwnedObjectPath>("GetSessionByPID", &(std::process::id(),))
-        .ok();
+        .ok()
+        .or_else(|| {
+            let id = std::env::var("XDG_SESSION_ID").ok().filter(|s| !s.is_empty())?;
+            m.call::<_, _, zbus::zvariant::OwnedObjectPath>("GetSession", &(id,)).ok()
+        });
     let delay = m.get_property::<u64>("InhibitDelayMaxUSec").ok();
     v.push(check(
         "sleep-monitoring",

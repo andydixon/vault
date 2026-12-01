@@ -44,35 +44,30 @@ Threat model for mounted vaults: `docs/THREAT_MODEL.md`.
 - Accepted by: unit tests reading arbitrary ranges across object
   boundaries; a tampered object fails the read, never returns bytes.
 
-## Stage 2 — secure memory (partial)
+## Stage 2 — secure memory (done on Linux)
 
-Done: the mount worker reuses `harden_process` (core limit 0,
-`PR_SET_DUMPABLE` 0) and receives the seed into a `LockedBuf` over a pipe,
-exactly as the agent does; failure aborts the mount.
+Done: `SecureArena` (`src/platform/memory.rs`): one mapping, a
+`PROT_NONE` guard page around each slot, `MADV_DONTDUMP`,
+`MADV_WIPEONFORK`, `mlock` when the limit allows (status reported), slots
+zeroed on release. The VFS draws every plaintext buffer from it with one
+global budget (cache + dirty + 1). The identity's seed and private keys
+and the re-authentication key are `mlock`ed in the worker; failure refuses
+the mount. The maximum profile requires locked buffers. Tested: bounds,
+zeroing, guard-page fault (child process), `VmLck`, `/proc/PID/mem`
+refused. Not done: Windows `VirtualLock` (no Windows mount).
 
-Not started: `SecureArena`, guard pages, Windows `VirtualLock`, protecting
-the decrypted object cache (up to 4 MiB per object, far beyond default
-`RLIMIT_MEMLOCK`, so it is zeroed on eviction but not locked — documented).
+## Stage 3 — Sentinel session engine (done on Linux)
 
-## Stage 3 — Sentinel session engine (partial)
-
-Done (`src/session.rs`):
-
-- Session with absolute countdown, idle timeout, maximum lifetime,
-  extensions bounded by the lifetime cap, revoke-once state.
-- Time from `CLOCK_BOOTTIME` (counts suspend); wall clock is never used.
-- Suspend detection without D-Bus: `BOOTTIME − MONOTONIC` grows only while
-  the machine sleeps, so a jump revokes the session on resume (fail-closed).
-- Every filesystem request is admitted against the clock itself, so a
-  stalled timer thread cannot extend access past the deadline.
-- Extension is atomic with expiry: after revocation or deadline, refused.
-- Local control over a Unix socket in the per-user 0700 directory, peer UID
-  checked, bounded line protocol; no key material ever crosses it.
-- Deterministic tests with a fake clock.
-
-Not started: pre-suspend revocation (logind `PrepareForSleep` inhibitor),
-screen lock, logout, hardware tethering, watchdog process separate from the
-worker, Windows named pipes.
+Done (`src/session.rs`, `src/sentinel/`): countdown, idle (filesystem,
+system or desktop source), maximum life, extension rules (click,
+passphrase with challenge-response proof, never), phases, revoke-once
+with the first reason kept; profiles standard, hardened and maximum;
+logind monitor (sleep delay inhibitor and `PrepareForSleep`, `Lock`,
+`LockedHint`, switching, logout, idle hint); USB presence tether;
+keyless watchdog process; IPC v1; `status --security`, `doctor`,
+`devices`, `lock --all`, activity log. Tested with a fake logind on a
+private bus, real `loginctl lock-session`, USB deauthorisation, a
+`SIGSTOP`ped worker. Not done: Windows named pipes (no Windows mount).
 
 ## Stage 4 — VFS (partial)
 
@@ -138,20 +133,23 @@ the failed-commit test, not by killing the helper at each boundary. Not
 done: tidying unreferenced objects left by an interrupted save (none are
 ever deleted automatically, by design), shared `mmap` writes (untested).
 
-## Stage 8 — Vault Desktop (partial)
+## Stages 8 and 9 — Vault Desktop, tray and notifications (done on Linux, partly verified)
 
-Done (`desktop/`, eframe 0.37, Salvage's design tokens): unlock card
-(vault, key, mount point, passphrase, countdown presets, idle timeout,
-lock on sleep), one Sentinel dashboard per mount (live countdown, +15 min,
-+1 h, open folder, lock, emergency lock, every protection with its real
-status: Active, Off or Not available). The window enforces nothing; closing
-it leaves each mount's helper enforcing its session. Screenshot-checked
-under Xvfb on Linux.
+Done (`desktop/`): pages Mounts, Devices, Diagnostics, Activity and
+Settings; unlock with profile, custom countdown, idle timeout, required
+device, screen-lock, read-only and forensic choices; per-mount dashboard
+with every protection's real status (active, off, not available, failed,
+unverified), extensions of 5, 15, 30 and 60 minutes with the passphrase
+when the policy demands it, lock, emergency lock and lock all; device
+registration; settings persisted without secrets; notifications
+(org.freedesktop.Notifications, neutral wording, discreet by default);
+tray icon (StatusNotifierItem over zbus; click opens the window).
 
-Not started: vault registration persisted across launches, navigation
-sections (Security, Hardware, Integrity, Activity, Settings), custom
-durations, maximum lifetime, notifications, tray/menu bar, global shortcut.
-On macOS and Windows the app builds but mounting reports "not available".
+Verified: build, unit tests, the tray against a stand-in
+StatusNotifierWatcher on a private bus. Not verified: the window itself
+since this rewrite (no display here), notifications and the tray in a real
+desktop. Not done: tray menu (needs dbusmenu), global shortcut, creating a
+vault from the window (the CLI does it).
 
 ## Stage 12 — distribution (partial)
 
@@ -166,11 +164,24 @@ Info.plist (assembled on Linux with the Linux binary). **Not run**: any
 macOS or Windows build (no Mac or Windows host here), notarisation,
 installers (MSI/DMG/pkg), linux-aarch64 (needs zig).
 
-## Stages 7, 9–11 (not started)
+## Stage 7 — OS events (done on Linux)
 
-OS event integration beyond suspend, tray and notifications, storage
-format v3 design, hardening. Each will be planned in detail when started;
-nothing here is claimed.
+See stage 3: logind events and USB tethering. macOS and Windows event
+sources are not implemented and report `unsupported`.
+
+## Stage 10 — storage optimisation (design only)
+
+`docs/STORAGE_FORMAT.md`: a version 3 design with per-object generations
+so saves rewrite only changed objects, with its leakage trade-off.
+Nothing implemented: the format is frozen.
+
+## Stage 11 — hardening (partial)
+
+Done: fuzz target `control` (options, status replies, uevents, escaping)
+alongside the existing seven; `vault verify` with explicit repair;
+watchdog and logind failure paths tested. Not done: crash injection at
+every commit step by killing the worker, ENOSPC tests on a real full
+filesystem, mount benchmarks (`docs/PERFORMANCE.md`).
 
 ## CLI added in this pass
 
@@ -194,9 +205,9 @@ vault unmount DIR|--all [--emergency]
 | Independent sessions per vault | done (one worker per mount) |
 | Countdown set before mounting, extendable | done (CLI) |
 | Expiry without GUI | done |
-| Sleep revokes | done on resume (Linux); pre-suspend not yet |
-| Hardware removal revokes | not started |
+| Sleep revokes | done (Linux): before suspend via logind, and on resume |
+| Hardware removal revokes | done (Linux): USB presence, tested by deauthorisation |
 | Mandatory key memory protection verified | done (mount aborts if hardening fails) |
 | Emergency lock does not wait for open handles | done |
-| Desktop application | partial: Linux-verified dashboard and mount flow |
-| Distribution artefacts | `dist/<platform>/` via `scripts/build-all.sh`; Linux verified, macOS/Windows unverified |
+| Desktop application | Linux: builds and unit-tested; window not re-verified since the rewrite |
+| Distribution artefacts | `build.sh --all`: Linux CLI, desktop and packages verified; macOS and Windows installers written, never run |

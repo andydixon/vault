@@ -3602,9 +3602,11 @@ name = "vault-desktop"
 version = "0.6.1"
 dependencies = [
  "eframe",
+ "serde_json",
  "vault",
  "winit",
  "winresource",
+ "zbus",
  "zeroize",
 ]
 
