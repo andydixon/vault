@@ -677,6 +677,9 @@ struct Api {
     mount: unsafe extern "C" fn(F, P) -> c_int,
     #[cfg(unix)]
     looped: unsafe extern "C" fn(F) -> c_int,
+    /// The multi-threaded loop taking `clone_fd`, where the library has it.
+    #[cfg(unix)]
+    looped_mt: Option<unsafe extern "C" fn(F, c_int) -> c_int>,
     #[cfg(unix)]
     exit: unsafe extern "C" fn(F),
     #[cfg(unix)]
@@ -689,6 +692,8 @@ struct Api {
     mount: unsafe extern "C" fn(*const Env, F, P) -> c_int,
     #[cfg(windows)]
     looped: unsafe extern "C" fn(*const Env, F) -> c_int,
+    #[cfg(windows)]
+    looped_mt: Option<unsafe extern "C" fn(*const Env, F, c_int) -> c_int>,
     #[cfg(windows)]
     exit: unsafe extern "C" fn(*const Env, F),
     #[cfg(windows)]
@@ -817,6 +822,9 @@ fn bind(lib: libloading::Library) -> Result<Api, libloading::Error> {
             new: get(&lib, &["fuse_new_31", "fuse_new"])?,
             mount: get(&lib, &["fuse_mount"])?,
             looped: get(&lib, &["fuse_loop"])?,
+            // Only the 3.0 signature, by its own name: plain `fuse_loop_mt`
+            // is a different function in libfuse 3.0, 3.2 and 3.12.
+            looped_mt: get(&lib, &["fuse_loop_mt_31"]).ok(),
             exit: get(&lib, &["fuse_exit"])?,
             unmount: get(&lib, &["fuse_unmount"])?,
             destroy: get(&lib, &["fuse_destroy"])?,
@@ -837,6 +845,7 @@ fn bind(lib: libloading::Library) -> Result<Api, libloading::Error> {
             new: get(&lib, &["fsp_fuse3_new"])?,
             mount: get(&lib, &["fsp_fuse3_mount"])?,
             looped: get(&lib, &["fsp_fuse3_loop"])?,
+            looped_mt: get(&lib, &["fsp_fuse3_loop_mt_31"]).ok(),
             exit: get(&lib, &["fsp_fuse3_exit"])?,
             unmount: get(&lib, &["fsp_fuse3_unmount"])?,
             destroy: get(&lib, &["fsp_fuse3_destroy"])?,
@@ -910,14 +919,24 @@ pub fn mount(mnt: &Path, opts: &str, fs: Box<dyn Ops>) -> io::Result<Mount> {
 }
 
 impl Mount {
-    /// Serves until unmounted or [`exit`]; then unmounts and destroys,
-    /// which calls [`Ops::destroy`].
+    /// Serves until unmounted or [`exit`], on several threads where the
+    /// library can (the operations are `Sync`); then unmounts and
+    /// destroys, which calls [`Ops::destroy`].
     pub fn run(self) {
         let (api, f) = (self.api, self.f.0);
-        // SAFETY: `f` is mounted; the loop and the teardown run on this
-        // thread only, once.
+        // SAFETY: `f` is mounted; the loop and the teardown are started
+        // from this thread only, once; the loop returns after its threads.
         unsafe {
-            api!(api, looped, f);
+            match api.looped_mt {
+                Some(mt) => {
+                    #[cfg(unix)]
+                    let r = mt(f, 0);
+                    #[cfg(windows)]
+                    let r = mt(&api.env, f, 0);
+                    r
+                }
+                None => api!(api, looped, f),
+            };
             api!(api, unmount, f);
             api!(api, destroy, f);
         }

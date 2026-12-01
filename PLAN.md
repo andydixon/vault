@@ -85,7 +85,8 @@ on revocation); writes (stage 6).
 
 Done: read-ahead of the next object for sequential readers, decryption
 outside the lock with shared in-flight objects (four request threads on
-the default Linux backend), `--cache` presets `documents`, `photos`,
+the default Linux backend; the library's multi-threaded loop on the
+libfuse 3 backend, unverified on macFUSE, FUSE-T and WinFsp), `--cache` presets `documents`, `photos`,
 `media` (also in Vault Desktop). Tested: unit tests and concurrent readers
 on a real mount (both Linux backends); the speed-up is not measured.
 

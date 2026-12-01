@@ -28,8 +28,9 @@ mount performance and what has not been measured yet.
   files will be slow.
 - **Worker threads**: encryption uses the shared pool (`--workers`, at
   most 8 by default). The Linux default backend takes up to four requests
-  at once; the FUSE library backends take one at a time (read-ahead still
-  runs alongside). Everything but decryption for reads holds the
+  at once; the FUSE library backends use the library's multi-threaded
+  loop (`fuse_loop_mt_31`, `fsp_fuse3_loop_mt_31` on WinFsp; tested with
+  libfuse 3 on Linux), or one at a time where a library lacks it. Everything but decryption for reads holds the
   filesystem lock, so writes and metadata are still served one at a time.
 
 ## Not yet measured
