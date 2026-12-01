@@ -73,3 +73,21 @@ path = "fuzz_targets/control.rs"
 test = false
 doc = false
 bench = false
+[[bin]]
+name = "v3_page"
+path = "fuzz_targets/v3_page.rs"
+test = false
+doc = false
+bench = false
+[[bin]]
+name = "v3_object"
+path = "fuzz_targets/v3_object.rs"
+test = false
+doc = false
+bench = false
+[[bin]]
+name = "backup_manifest"
+path = "fuzz_targets/backup_manifest.rs"
+test = false
+doc = false
+bench = false

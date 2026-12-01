@@ -19,6 +19,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod data;
 #[cfg(any(windows, target_os = "macos"))]
 mod native;
 mod shell;
@@ -352,6 +353,7 @@ fn create_vault(dir: &Path, key: &Path, pass: Zeroizing<String>, decoy: Zeroizin
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Mounts,
+    Data,
     Devices,
     Diagnostics,
     Activity,
@@ -401,6 +403,9 @@ struct App {
     creating: bool,
     new_pass: [Zeroizing<String>; 4],
     hardened: bool,
+    data: data::Data,
+    /// Mounts seen last frame: when one ends, the Data page is cleared.
+    mounted_before: usize,
 }
 
 /// The CLI's defaults: $VAULT_DIR / $VAULT_KEY, else under ~/.vault.
@@ -533,6 +538,8 @@ impl App {
             creating: false,
             new_pass: std::array::from_fn(|_| Zeroizing::new(String::with_capacity(PASS_CAPACITY))),
             hardened,
+            data: data::Data::default(),
+            mounted_before: 0,
         };
         app.apply_profile(p);
         app
@@ -1160,6 +1167,12 @@ impl eframe::App for App {
             t.pump();
         }
         let mounts = self.mounts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        // A session ended (revoked, expired or locked): forget what the
+        // Data page showed, as the mount forgot its plaintext.
+        if mounts.len() < self.mounted_before {
+            self.data.clear();
+        }
+        self.mounted_before = mounts.len();
         egui::Panel::top("bar").show(ui, |ui| {
             ui.add_space(theme::SP[0]);
             ui.horizontal(|ui| {
@@ -1167,6 +1180,7 @@ impl eframe::App for App {
                 ui.add_space(theme::SP[1]);
                 for (p, label) in [
                     (Page::Mounts, "Mounts"),
+                    (Page::Data, "Data"),
                     (Page::Devices, "Devices"),
                     (Page::Diagnostics, "Diagnostics"),
                     (Page::Activity, "Activity"),
@@ -1183,7 +1197,8 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let n = mounts.len();
-                    if n > 0 && ui.add(theme::danger(ui, "Lock all")).clicked() {
+                    if (n > 0 || self.data.running() > 0) && ui.add(theme::danger(ui, "Lock all")).clicked() {
+                        self.data.clear();
                         self.run(ui.ctx(), move || match lock_all_now() {
                             0 => Ok("Every vault was locked.".into()),
                             n => Err(format!("{n} could not be locked; see vault mounts.")),
@@ -1219,6 +1234,10 @@ impl eframe::App for App {
                         self.unlock_card(ui);
                         ui.add_space(theme::SP[1]);
                         self.create_card(ui);
+                    }
+                    Page::Data => {
+                        let (dir, key) = (self.settings.vault_dir.clone(), self.settings.key.clone());
+                        self.data.page(ui, &dir, &key);
                     }
                     Page::Devices => self.devices_page(ui),
                     Page::Diagnostics => self.diagnostics_page(ui),

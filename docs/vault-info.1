@@ -1,0 +1,36 @@
+.TH VAULT-INFO 1 "December 2026" "vault" "User Commands"
+.SH NAME
+vault\-info \- show a vault's format and capabilities
+.SH SYNOPSIS
+.B vault info
+.RB [ \-\-json ]
+.br
+.B vault capabilities
+.RB [ \-\-json ]
+.SH DESCRIPTION
+.B vault info
+prints the vault's format (VAULT 2 or VAULT 3), its vault ID (VAULT 3) and
+the size of the vault directory. It needs no key and changes nothing.
+.PP
+.B vault capabilities
+lists, for the vault's format, which features are supported (snapshots,
+history, recycle bin, persistent directories and so on), so scripts can
+check rather than guess.
+.SH EXIT STATUS
+0 on success, 1 on any failure.
+.SH ENVIRONMENT
+.TP
+.B VAULT_PASSPHRASE
+Passphrase, instead of prompting on the terminal.
+.TP
+.B VAULT_KEY ", " VAULT_DIR
+Defaults for
+.B \-\-key
+and
+.BR \-\-vault .
+.SH SEE ALSO
+.BR vault (1),
+.BR vault-init (1),
+.BR vault-upgrade (1)
+.SH AUTHOR
+Andy Dixon <vault@dixon.cx>, https://www.dixon.cx

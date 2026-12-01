@@ -1,0 +1,60 @@
+.TH VAULT-TRASH 1 "December 2026" "vault" "User Commands"
+.SH NAME
+vault\-trash \- the recycle bin of a VAULT 3 vault
+.SH SYNOPSIS
+.B vault trash
+.RB [ list ]
+.br
+.B vault trash restore
+.I N
+.RI [ PATH ]
+.br
+.B vault trash remove
+.IR N ...
+.br
+.B vault trash empty
+.RB [ \-f ]
+.SH DESCRIPTION
+On VAULT 3,
+.B vault rm
+moves files to the recycle bin unless it is turned off
+.RB ( "vault settings set trash off" )
+or
+.B \-\-permanent
+is given, and says which happened.
+.B restore
+puts an item back at its old path, or at
+.IR PATH ;
+.B remove
+and
+.B empty
+delete items for good
+.RB ( empty
+asks unless
+.BR \-f ).
+Items older than
+.B trash.days
+(default 30) are removed by
+.BR "vault gc" .
+Space is freed by
+.B vault gc
+after removal. This command needs a VAULT 3 vault; on VAULT 2 it fails and suggests
+.BR "vault upgrade" .
+.SH EXIT STATUS
+0 on success, 1 on any failure.
+.SH ENVIRONMENT
+.TP
+.B VAULT_PASSPHRASE
+Passphrase, instead of prompting on the terminal.
+.TP
+.B VAULT_KEY ", " VAULT_DIR
+Defaults for
+.B \-\-key
+and
+.BR \-\-vault .
+.SH SEE ALSO
+.BR vault (1),
+.BR vault-rm (1),
+.BR vault-gc (1)
+.SH AUTHOR
+Andy Dixon <vault@dixon.cx>, https://www.dixon.cx

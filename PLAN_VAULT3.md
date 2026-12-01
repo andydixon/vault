@@ -84,14 +84,14 @@ no history, snapshots, backups, recovery tool or upgrade path.
 | 4 | metadata B+tree, persistent directories, transactions, recovery | done |
 | 5 | Sentinel publish gate, VFS adapter, mounts | done (mount on Linux, both backends, tested; snapshot mount not implemented; other platforms unverified) |
 | 6 | compression, deduplication, accounting, quotas | done (quotas, compression, per-key dedup; evaluation numbers outstanding, stage 13) |
-| 7 | Time Machine: snapshots, versions, recycle bin | done (CLI; desktop views outstanding) |
-| 8 | Observatory: statistics, metrics, scrub, garbage collection | done (CLI; desktop views outstanding) |
+| 7 | Time Machine: snapshots, versions, recycle bin | done |
+| 8 | Observatory: statistics, metrics, scrub, garbage collection | done |
 | 9 | backups | done |
 | 10 | Lifeboat | done |
 | 11 | upgrade from VAULT 2 | done |
-| 12 | CLI parity and desktop | CLI done; desktop not started |
-| 13 | hardening: fuzzing, crash tests, leakage review, benchmarks | not started |
-| 14 | release: builds, docs, report | not started |
+| 12 | CLI parity and desktop | done (CLI; desktop Data page: history, bin, snapshots, storage, integrity, gc, backups, recovery, upgrade wizard, operation centre, cleared when a session ends; its operations tested on Linux; the UI itself not exercised by tests) |
+| 13 | hardening: fuzzing, crash tests, leakage review, benchmarks | done (mutation tests, kill test, leakage test, benchmarks; fuzz targets written but not run) |
+| 14 | release: builds, docs, report | done (docs, man pages, build.sh --lifeboat, packaging, docs/VAULT3_REPORT.md); independent review outstanding |
 
 ## Acceptance tracker
 

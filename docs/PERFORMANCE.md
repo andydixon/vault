@@ -33,8 +33,34 @@ mount performance and what has not been measured yet.
   libfuse 3 on Linux), or one at a time where a library lacks it. Everything but decryption for reads holds the
   filesystem lock, so writes and metadata are still served one at a time.
 
-## Not yet measured
+## VAULT 2 against VAULT 3
 
-Mount throughput (sequential and random, read and write), commit latency
-by file size, memory use under the three profiles, and the gain from
-read-ahead and concurrent reads have not been benchmarked. Until they are, no figures are claimed.
+`cargo bench --bench v3` (`benches/v3.rs`): one 64 MiB file of
+incompressible data through the filesystem layer a mount uses (`Vfs`), in
+process, no FUSE. Then 16 writes of 4 KiB at random offsets, each
+committed (as on close), counting the bytes of every file that appeared
+in the vault directory. One run, release build, 4 virtual CPUs (AMD Ryzen
+9 9950X host), vault on tmpfs, so disk and `fsync` costs are not included;
+default settings (VAULT 3: 1 MiB chunks, balanced padding, compression on
+but ineffective on this data).
+
+| | VAULT 2 | VAULT 3 |
+|---|---|---|
+| sequential write | 462 MB/s | 497 MB/s |
+| sequential read (128 KiB requests) | 716 MB/s | 786 MB/s |
+| 4 KiB random write, committed | 199 ms | 4.1 ms |
+| bytes written per 4 KiB write | 67 457 568 | 1 066 496 |
+| write amplification | 16 469× | 260× |
+
+VAULT 2 re-encrypts the whole file (16 objects of 4 MiB, plus a record)
+on every commit; VAULT 3 writes one chunk object (1 MiB, padded) and the
+metadata pages on the path to it plus a root. With `--chunk 256K` the
+chunk part drops to a quarter; metadata pages and the root are about
+20 KiB per commit. Reads first measured 116 MB/s on VAULT 3: each 128 KiB
+request decrypted the whole 1 MiB chunk. A cache of the last four
+decrypted chunks (cleared on revocation) fixed it.
+
+Not measured: real disks with `fsync`, FUSE overhead on either format,
+many small files, deduplication and compression savings on real data,
+memory under the three profiles, and other machines. No figures are
+claimed for them.

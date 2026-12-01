@@ -1,0 +1,28 @@
+.TH VAULT-MKDIR 1 "December 2026" "vault" "User Commands"
+.SH NAME
+vault\-mkdir \- create a directory in a VAULT 3 vault
+.SH SYNOPSIS
+.B vault mkdir
+.I PATH
+.SH DESCRIPTION
+Creates the directory
+.I PATH
+and any missing parents. Directories are real on VAULT 3, so an empty one
+persists. This command needs a VAULT 3 vault; on VAULT 2 it fails and suggests
+.BR "vault upgrade" .
+.SH EXIT STATUS
+0 on success, 1 on any failure.
+.SH ENVIRONMENT
+.TP
+.B VAULT_PASSPHRASE
+Passphrase, instead of prompting on the terminal.
+.TP
+.B VAULT_KEY ", " VAULT_DIR
+Defaults for
+.B \-\-key
+and
+.BR \-\-vault .
+.SH SEE ALSO
+.BR vault (1)
+.SH AUTHOR
+Andy Dixon <vault@dixon.cx>, https://www.dixon.cx

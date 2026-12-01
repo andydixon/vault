@@ -1,0 +1,55 @@
+.TH VAULT-UPGRADE 1 "December 2026" "vault" "User Commands"
+.SH NAME
+vault\-upgrade \- copy a VAULT 2 vault into a new VAULT 3 vault
+.SH SYNOPSIS
+.B vault upgrade \-\-dry\-run \-o
+.I DEST
+.br
+.B vault upgrade \-\-to 3 \-o
+.I DEST
+.br
+.B vault upgrade \-\-resume \-o
+.I DEST
+.br
+.B vault upgrade
+.RB { \-\-status | \-\-verify | \-\-activate | \-\-cancel }
+.B \-o
+.I DEST
+.br
+.B vault upgrade \-\-to 2 \-o
+.I OUT
+.SH DESCRIPTION
+Never changes the VAULT 2 vault. First copies every file of it, byte for
+byte and verified, into
+.IR DEST/legacy ,
+so data of every key is kept; then imports this key's files into its
+VAULT 3 tree in resumable batches. Each other key (the decoy) imports
+separately with its own passphrase and
+.BR \-\-resume .
+.B \-\-verify
+compares every imported file with the original;
+.B \-\-activate
+is allowed only after it passes;
+.B \-\-cancel
+removes what this key imported.
+.B \-\-to 2
+writes a VAULT 3 key's files into a new VAULT 2 vault. See
+docs/VAULT2_UPGRADE.md and docs/MIGRATION_RECOVERY.md.
+.SH EXIT STATUS
+0 on success, 1 on any failure.
+.SH ENVIRONMENT
+.TP
+.B VAULT_PASSPHRASE
+Passphrase, instead of prompting on the terminal.
+.TP
+.B VAULT_KEY ", " VAULT_DIR
+Defaults for
+.B \-\-key
+and
+.BR \-\-vault .
+.SH SEE ALSO
+.BR vault (1),
+.BR vault-info (1),
+.BR vault-backup (1)
+.SH AUTHOR
+Andy Dixon <vault@dixon.cx>, https://www.dixon.cx

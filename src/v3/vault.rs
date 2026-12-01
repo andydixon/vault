@@ -509,7 +509,14 @@ pub struct Vault {
     state: Mutex<State>,
     pub gate: Arc<Gate>,
     pub read_only: bool,
+    /// The last chunks decrypted, by object ID (objects never change, so
+    /// an entry cannot go stale): sequential reads smaller than a chunk
+    /// decrypt it once.
+    chunks: Mutex<std::collections::VecDeque<(String, SecretVec)>>,
 }
+
+/// Decrypted chunks kept for reads.
+const CHUNK_CACHE: usize = 4;
 
 /// Locator labels.
 fn key_label(i: u8) -> String {
@@ -585,6 +592,7 @@ impl Vault {
                 key_written,
             }),
             gate: Arc::new(Gate::default()),
+            chunks: Mutex::new(Default::default()),
             read_only,
         };
         if fresh {
@@ -1322,7 +1330,6 @@ impl Vault {
         let mut out = Zeroizing::new(Vec::with_capacity(end.saturating_sub(offset) as usize));
         let cs = self.chunk_data(st) as u64;
         let mut pos = offset;
-        let mut buf = SecretVec::with_capacity(cs as usize);
         while pos < end {
             let idx = pos / cs;
             let within = (pos % cs) as usize;
@@ -1330,8 +1337,22 @@ impl Vault {
             let src: &[u8] = if let Some(d) = st.dirty.get(&(ino, idx)) {
                 d.expose()
             } else if let Some(c) = self.map_get(st, ino, i, idx)? {
-                self.load_chunk(&c, &mut buf)?;
-                buf.expose()
+                let mut cache = self.chunks.lock().unwrap_or_else(|e| e.into_inner());
+                if !cache.iter().any(|(o, _)| *o == c.o) {
+                    let mut b = SecretVec::with_capacity(cs as usize);
+                    self.load_chunk(&c, &mut b)?;
+                    if cache.len() >= CHUNK_CACHE {
+                        cache.pop_front();
+                    }
+                    cache.push_back((c.o.clone(), b));
+                }
+                let d = cache.iter().find(|(o, _)| *o == c.o).expect("just cached").1.expose();
+                let have = d.len().saturating_sub(within).min(n);
+                out.extend_from_slice(&d[within.min(d.len())..within.min(d.len()) + have]);
+                let l = out.len();
+                out.resize(l + n - have, 0);
+                pos += n as u64;
+                continue;
             } else {
                 &[]
             };
@@ -1718,8 +1739,16 @@ impl Vault {
     }
 
     /// Clears keys from memory: nothing more can be read or written.
+    /// Ends the session: nothing more is published, and decrypted caches
+    /// are dropped (zeroed) unless a reader holds them right now.
     pub fn revoke(&self) {
         self.gate.revoke();
+        if let Ok(mut c) = self.chunks.try_lock() {
+            c.clear();
+        }
+        if let Ok(mut c) = self.pages.cache.try_lock() {
+            c.clear();
+        }
     }
 }
 

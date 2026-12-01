@@ -80,3 +80,7 @@ harness = false
 [[bench]]
 name = "aead_probe"
 harness = false
+
+[[bench]]
+name = "v3"
+harness = false

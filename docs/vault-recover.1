@@ -1,0 +1,59 @@
+.TH VAULT-RECOVER 1 "December 2026" "vault" "User Commands"
+.SH NAME
+vault\-recover \- save what can be read from a damaged VAULT 3 vault
+.SH SYNOPSIS
+.B vault recover
+.RB [ \-\-scan ]
+.RB [ \-\-dry\-run ]
+.RB [ \-o
+.IR OUT ]
+.RB [ \-\-plain ]
+.br
+.B vault\-lifeboat
+.RB [ \-\-scan ]
+.RB [ \-\-dry\-run ]
+.RB [ \-o
+.IR OUT ]
+.RB [ \-\-plain ]
+.SH DESCRIPTION
+Opens the vault read-only and classifies every object, then recovers
+this key's files from the newest intact state, else the newest state with
+complete metadata, else a namespace rebuilt from every readable metadata
+page. Files with missing data keep their size; the missing ranges read as
+zeros and are listed. The output is a new VAULT 3 vault for the same key
+(with LIFEBOAT\-REPORT.txt), or with
+.B \-\-plain
+ordinary plaintext files.
+.B vault\-lifeboat
+is the same code as a separate, small program. See docs/LIFEBOAT.md.
+.SH OPTIONS
+.TP
+.B \-\-scan
+Classify and report only.
+.TP
+.B \-\-dry\-run
+Show what would be recovered.
+.TP
+.BI \-o " OUT"
+Where to write; must not exist or be empty.
+.TP
+.B \-\-plain
+Write plaintext files instead of an encrypted vault: only on a disk you trust.
+.SH EXIT STATUS
+0 on success, 1 on any failure.
+.SH ENVIRONMENT
+.TP
+.B VAULT_PASSPHRASE
+Passphrase, instead of prompting on the terminal.
+.TP
+.B VAULT_KEY ", " VAULT_DIR
+Defaults for
+.B \-\-key
+and
+.BR \-\-vault .
+.SH SEE ALSO
+.BR vault (1),
+.BR vault-scrub (1),
+.BR vault-backup (1)
+.SH AUTHOR
+Andy Dixon <vault@dixon.cx>, https://www.dixon.cx

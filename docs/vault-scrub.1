@@ -1,0 +1,53 @@
+.TH VAULT-SCRUB 1 "December 2026" "vault" "User Commands"
+.SH NAME
+vault\-scrub \- check every object of a VAULT 3 key
+.SH SYNOPSIS
+.B vault scrub
+.RB [ \-\-metadata ]
+.RB [ \-\-rate
+.IR SIZE ]
+.RB [ \-\-budget
+.IR SIZE ]
+.RB [ \-\-resume ]
+.RB [ \-\-json ]
+.SH DESCRIPTION
+Reads and authenticates every metadata page and (unless
+.BR \-\-metadata )
+every chunk this key references, and reports each problem as missing,
+corrupt or unreadable with the files it affects.
+.B vault verify
+does the same on VAULT 3. Nothing is repaired; see
+.BR vault\-recover (1).
+.SH OPTIONS
+.TP
+.B \-\-metadata
+Check metadata pages only.
+.TP
+.BI \-\-rate " SIZE"
+Read at most SIZE bytes per second.
+.TP
+.BI \-\-budget " SIZE"
+Stop after SIZE bytes; with
+.BR \-\-resume ,
+remember where, and continue there next time.
+.TP
+.B \-\-json
+Machine-readable report.
+.SH EXIT STATUS
+0 if everything checked is intact, 1 if anything is damaged or the check fails.
+.SH ENVIRONMENT
+.TP
+.B VAULT_PASSPHRASE
+Passphrase, instead of prompting on the terminal.
+.TP
+.B VAULT_KEY ", " VAULT_DIR
+Defaults for
+.B \-\-key
+and
+.BR \-\-vault .
+.SH SEE ALSO
+.BR vault (1),
+.BR vault-recover (1),
+.BR vault-backup (1)
+.SH AUTHOR
+Andy Dixon <vault@dixon.cx>, https://www.dixon.cx

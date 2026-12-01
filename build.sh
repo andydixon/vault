@@ -3,7 +3,7 @@
 # architectures, with checksums, manifests, SBOMs and installers.
 #
 #   ./build.sh                                   # the CLI, every target this host can build (as before)
-#   ./build.sh --cli | --desktop | --sentinel | --adapters | --installers | --all | --test
+#   ./build.sh --cli | --desktop | --sentinel | --adapters | --lifeboat | --installers | --all | --test
 #   TARGETS="linux/amd64 darwin/arm64" ./build.sh --all
 #   OUT=/tmp/release JOBS=4 ./build.sh
 #
@@ -21,6 +21,8 @@
 #                 FUSE-T on macOS, WinFsp on Windows, libfuse 3 on FreeBSD, all
 #                 loaded at run time, so nothing extra is linked), so the same
 #                 output as --sentinel
+#   --lifeboat    vault-lifeboat, the stand-alone VAULT 3 recovery program
+#                 (docs/LIFEBOAT.md), for every CLI target, into lifeboat/
 #   --installers  Linux .deb/.rpm/Arch packages (packaging/package.sh), the
 #                 macOS .dmg and .pkg (on a Mac), the Windows installer (with
 #                 Inno Setup's iscc)
@@ -115,14 +117,15 @@ openbsd/arm64 openbsd/ppc64 openbsd/riscv64 plan9/386 plan9/amd64 plan9/arm sola
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed -e '/^set -euo/d' -e 's/^# \{0,1\}//'; }
 
-want_cli=0 want_desktop=0 want_sentinel=0 want_installers=0 want_test=0 any=0
+want_cli=0 want_desktop=0 want_sentinel=0 want_lifeboat=0 want_installers=0 want_test=0 any=0
 for a in "$@"; do
 	case $a in
 	--cli) want_cli=1 any=1 ;;
 	--desktop) want_desktop=1 any=1 ;;
 	--sentinel | --adapters) want_sentinel=1 any=1 ;;
+	--lifeboat) want_lifeboat=1 any=1 ;;
 	--installers) want_installers=1 any=1 ;;
-	--all) want_cli=1 want_desktop=1 want_sentinel=1 want_installers=1 any=1 ;;
+	--all) want_cli=1 want_desktop=1 want_sentinel=1 want_lifeboat=1 want_installers=1 any=1 ;;
 	--test) want_test=1 ;;
 	-h | --help) usage; exit 0 ;;
 	*) echo "unknown option: $a (see --help)" >&2; exit 2 ;;
@@ -158,7 +161,7 @@ record() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:-}" >>"$OUT_DIR/manifes
 # build_one COMPONENT OS/ARCH: the vault binary. COMPONENT cli also writes the
 # flat vault-OS-ARCH name; sentinel builds with the mount feature named.
 build_one() {
-	local comp=$1 want=$2 row os triple method name ext="" tdir bin dir feats="" why
+	local comp=$1 want=$2 row os triple method name ext="" tdir bin dir feats="" why prog=vault
 	row=$(table | awk -v t="$want" '$1 == t')
 	if [[ -z $row ]]; then
 		if grep -qw -- "$want" <<<"$unsupported"; then
@@ -206,6 +209,7 @@ build_one() {
 	# has mount without system-roots; sentinel names mount explicitly (the
 	# same build).
 	[[ $comp == sentinel ]] && cmd+=(--features mount)
+	[[ $comp == lifeboat ]] && prog=vault-lifeboat && cmd+=(--bin vault-lifeboat)
 	local flags=$RUSTFLAGS
 	# zig's musl getrandom() never reaches the kernel on riscv64 (it spins);
 	# make the getrandom crate issue the system call itself.
@@ -216,11 +220,11 @@ build_one() {
 		record "$comp" "$want" failed "see target/build-sh-logs/$comp-$name.log"
 		return 1
 	fi
-	bin=$tdir/$triple/release/vault$ext
+	bin=$tdir/$triple/release/$prog$ext
 	mkdir -p -- "$dir"
-	cp -- "$bin" "$dir/vault$ext"
+	cp -- "$bin" "$dir/$prog$ext"
 	if [[ $triple == *-musl* ]] && command -v file >/dev/null; then
-		file -L "$dir/vault$ext" | grep -q 'static' || {
+		file -L "$dir/$prog$ext" | grep -q 'static' || {
 			echo "FAILED $comp $want: not statically linked" >&2
 			record "$comp" "$want" failed "not statically linked"; rm -rf -- "$dir"; return 1
 		}
@@ -228,7 +232,7 @@ build_one() {
 	[[ $comp == cli ]] && cp -- "$bin" "$OUT_DIR/$name"
 	# Cargo features as built.
 	[[ " ${cmd[*]} " == *" --no-default-features "* ]] && feats=mount || feats=system-roots,mount
-	printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$comp" "$want" "$triple" "${cmd[*]}" "$feats" "$comp/${want/\//-}/vault$ext" >>"$logs/built.tsv"
+	printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$comp" "$want" "$triple" "${cmd[*]}" "$feats" "$comp/${want/\//-}/$prog$ext" >>"$logs/built.tsv"
 	record "$comp" "$want" built
 	echo "built  $comp $want ($triple)"
 }
@@ -246,7 +250,7 @@ in_table() { "$1" | awk '{print $1}' | grep -qx -- "$2"; }
 if [[ -n $explicit_targets ]]; then
 	for t in $targets; do
 		ok=0
-		[[ $want_cli == 1 || $want_installers == 1 ]] && ok=1
+		[[ $want_cli == 1 || $want_lifeboat == 1 || $want_installers == 1 ]] && ok=1
 		[[ $want_desktop == 1 ]] && in_table desktop_table "$t" && ok=1
 		[[ $want_sentinel == 1 && $t == linux/* ]] && in_table table "$t" && ok=1
 		[[ $want_test == 1 && $any == 0 ]] && ok=1
@@ -259,6 +263,12 @@ if [[ $want_cli == 1 ]]; then
 	rm -f -- "$out"/vault-* "$out"/SHA256SUMS "$out"/manifests/cli-* "$out"/manifests/sbom/cli-* "$out"/manifests/status-cli.tsv
 	rm -rf -- "$out/cli"
 	printf '%s\n' $targets | xargs -P "$jobs" -I{} bash -c 'build_one cli {}' || status=1
+fi
+
+# ---- Lifeboat (VAULT 3 recovery) ---------------------------------------------
+if [[ $want_lifeboat == 1 ]]; then
+	rm -rf -- "$out/lifeboat" "$out"/manifests/lifeboat-* "$out"/manifests/sbom/lifeboat-* "$out"/manifests/status-lifeboat.tsv
+	printf '%s\n' $targets | xargs -P "$jobs" -I{} bash -c 'build_one lifeboat {}' || status=1
 fi
 
 # ---- Sentinel and the filesystem adapters (the mount feature) --------------
@@ -333,7 +343,7 @@ fi
 # ---- metadata for everything built in this run -----------------------------
 if [[ -s $logs/built.tsv ]]; then
 	meta version "$out/manifests/version.json"
-	[[ $want_cli == 1 || $want_sentinel == 1 ]] && meta notices vault "$out/manifests/THIRD_PARTY_NOTICES-cli.txt"
+	[[ $want_cli == 1 || $want_sentinel == 1 || $want_lifeboat == 1 ]] && meta notices vault "$out/manifests/THIRD_PARTY_NOTICES-cli.txt"
 	while IFS=$'\t' read -r comp want triple method feats path; do
 		plat=${want/\//-}
 		pkg=vault

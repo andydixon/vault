@@ -159,6 +159,14 @@ impl Node {
     }
 }
 
+/// Fuzzing: decodes a page body and re-encodes what was accepted (with
+/// the body's own generation), so callers can check it is canonical.
+#[doc(hidden)]
+pub fn page_roundtrip(body: &[u8]) -> Option<Bytes> {
+    let node = Node::decode(&Id([0; 16]), body, None).ok()?;
+    Some(node.encode(u64::from_le_bytes(body[4..12].try_into().ok()?)))
+}
+
 /// A tree: its root (a page, or nodes changed since the last flush).
 #[derive(Clone)]
 pub struct Tree {
@@ -567,5 +575,41 @@ mod tests {
             Node::decode(&id, &[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], None).is_err(),
             "branch at level 0"
         );
+    }
+
+    /// What the fuzz target checks, on mutations of real pages: never a
+    /// panic, and nothing non-canonical accepted.
+    #[test]
+    fn mutated_pages_are_refused_or_canonical() {
+        let mut rng = crate::rng::Entropy::Seeded([3; 32]).rng(b"tree");
+        let mut keys: Vec<Vec<u8>> = (0..20u32).map(key).collect();
+        keys.sort();
+        let leaf = Node::Leaf(keys.iter().map(|k| (bytes(k), bytes(&k[..4]))).collect()).encode(9);
+        let branch = Node::Branch {
+            level: 1,
+            kids: (0..5usize)
+                .map(|i| (if i == 0 { bytes(b"") } else { bytes(&keys[i]) }, Child::Page(Id([i as u8; 16]))))
+                .collect(),
+        }
+        .encode(9);
+        for page in [&leaf, &branch] {
+            assert_eq!(page_roundtrip(page).as_deref().map(|v| &v[..]), Some(&page[..]));
+            for _ in 0..3000 {
+                let mut b = page.to_vec();
+                for _ in 0..1 + rng.below(4) {
+                    match rng.below(3) {
+                        0 if !b.is_empty() => {
+                            let i = rng.below(b.len() as u64) as usize;
+                            b[i] ^= 1 << rng.below(8);
+                        }
+                        1 => b.truncate(rng.below(b.len() as u64 + 1) as usize),
+                        _ => b.push(rng.below(256) as u8),
+                    }
+                }
+                if let Some(again) = page_roundtrip(&b) {
+                    assert_eq!(&again[..], &b[..], "non-canonical page accepted");
+                }
+            }
+        }
     }
 }

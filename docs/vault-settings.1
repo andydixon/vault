@@ -1,0 +1,39 @@
+.TH VAULT-SETTINGS 1 "December 2026" "vault" "User Commands"
+.SH NAME
+vault\-settings \- show or change a VAULT 3 key's settings
+.SH SYNOPSIS
+.B vault settings
+.RB [ show ]
+.br
+.B vault settings set
+.I KEY VALUE
+.SH DESCRIPTION
+Settings are per key and stored encrypted in its root. Keys:
+.BR compress " (off, fast, balanced, maximum), "
+.BR dedup " (on, off), "
+.BR padding " (balanced, conservative), "
+.BR history.keep ", " history.days ", " history.budget ", " history.coalesce ,
+.BR trash " (on, off), " trash.days ,
+.BR quota.logical ", " quota.physical ", " quota.warn .
+Changes apply to new writes; nothing already stored is rewritten. See
+docs/COMPRESSION.md, docs/DEDUPLICATION.md, docs/STORAGE_QUOTAS.md and
+docs/INFORMATION_LEAKAGE.md for the trade-offs. This command needs a VAULT 3 vault; on VAULT 2 it fails and suggests
+.BR "vault upgrade" .
+.SH EXIT STATUS
+0 on success, 1 on any failure.
+.SH ENVIRONMENT
+.TP
+.B VAULT_PASSPHRASE
+Passphrase, instead of prompting on the terminal.
+.TP
+.B VAULT_KEY ", " VAULT_DIR
+Defaults for
+.B \-\-key
+and
+.BR \-\-vault .
+.SH SEE ALSO
+.BR vault (1),
+.BR vault-history (1),
+.BR vault-trash (1)
+.SH AUTHOR
+Andy Dixon <vault@dixon.cx>, https://www.dixon.cx

@@ -33,6 +33,7 @@ chosen components exists for is an error.
 | `--cli` | the `vault` binary (default features: system trust store, `mount`) | all 16 in `docs/PLATFORMS.md` |
 | `--desktop` | Vault Desktop (`desktop/`, egui) | linux, windows, darwin on amd64 and arm64 |
 | `--sentinel`, `--adapters` | the `vault` binary with the `mount` feature named explicitly | Linux targets |
+| `--lifeboat` | `vault-lifeboat`, the stand-alone VAULT 3 recovery program (`docs/LIFEBOAT.md`), in `dist/lifeboat/` | every CLI target |
 | `--installers` | `.deb`, `.rpm`, Arch packages; `.dmg` and `.pkg`; Windows setup | see `docs/PACKAGING.md` |
 
 Sentinel is not a separate program. The session engine (`src/session.rs`)

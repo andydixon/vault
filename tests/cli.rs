@@ -894,3 +894,46 @@ fn v3_upgrade_backup_and_recover() {
     assert!(o.status.success(), "{}", stderr(&o));
     assert_eq!(std::fs::read(e.dir.join("saved/in/big.bin")).unwrap(), big);
 }
+
+/// VAULT 3 crash consistency: `vault add` killed (SIGKILL) at varying
+/// points while replacing a file leaves the old content or the new, never
+/// a mix, and a vault that scrubs clean; `vault gc` then reclaims the
+/// strays and the vault still scrubs clean.
+#[test]
+#[cfg(unix)]
+fn v3_killed_writes_leave_old_or_new() {
+    let e = Env::new("v3crash");
+    genkey(&e, RUST, false);
+    e.ok(RUST, None, &["init", "--format", "3"]);
+    let mut current = pattern(1 << 20, 0);
+    e.write("f", &current);
+    e.ok(RUST, Some(REAL), &["add", "f"]);
+    let (mut old, mut new) = (0, 0);
+    for i in 1..=12u8 {
+        let next = pattern(6 << 20, i);
+        e.write("f", &next);
+        let mut c = e
+            .cmd(RUST, Some(REAL))
+            .args(["add", "--yes", "f"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(i) * 12));
+        let _ = c.kill();
+        let _ = c.wait();
+        let got = e.get(RUST, REAL, "f");
+        if got == next {
+            new += 1;
+            current = next;
+        } else {
+            assert!(got == current, "round {i}: neither the old nor the new content");
+            old += 1;
+        }
+        e.ok(RUST, Some(REAL), &["scrub"]);
+    }
+    eprintln!("killed runs: {old} kept the old content, {new} the new");
+    e.ok(RUST, Some(REAL), &["gc"]);
+    e.ok(RUST, Some(REAL), &["scrub"]);
+    assert_eq!(e.get(RUST, REAL, "f"), current);
+}

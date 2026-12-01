@@ -195,9 +195,15 @@ pub fn manifest(dest: &Path, generation: u64) -> Result<Manifest> {
     let f = std::fs::File::open(&p).map_err(|e| Error::io("open", &p, &e))?;
     let mut b = Vec::new();
     f.take(MAX_MANIFEST).read_to_end(&mut b).map_err(|e| Error::io("read", &p, &e))?;
-    let m: Manifest = serde_json::from_slice(&b).map_err(|_| err(Kind::Corrupt, format!("{}: not a valid manifest", p.display())))?;
+    parse_manifest(&b, generation).map_err(|why| err(Kind::Corrupt, format!("{}: {why}", p.display())))
+}
+
+/// Parses and checks a manifest: paths relative without `..`, hashes
+/// lower-case SHA-256 hex.
+pub fn parse_manifest(b: &[u8], generation: u64) -> std::result::Result<Manifest, &'static str> {
+    let m: Manifest = serde_json::from_slice(b).map_err(|_| "not a valid manifest")?;
     if m.v != 1 || m.generation != generation {
-        return Err(err(Kind::Corrupt, format!("{}: not a valid manifest", p.display())));
+        return Err("not a valid manifest");
     }
     for e in &m.entries {
         let bad_path = e.path.is_empty()
@@ -205,7 +211,7 @@ pub fn manifest(dest: &Path, generation: u64) -> Result<Manifest> {
             || e.path.split('/').any(|c| c.is_empty() || c == "." || c == "..")
             || e.path.contains('\\');
         if bad_path || e.sha256.len() != 64 || !e.sha256.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
-            return Err(err(Kind::Corrupt, format!("{}: an entry is invalid", p.display())));
+            return Err("an entry is invalid");
         }
     }
     Ok(m)
@@ -499,5 +505,22 @@ mod tests {
         let victim = blob(&dest, &m.entries.last().unwrap().sha256);
         std::fs::write(&victim, b"bad").unwrap();
         assert!(!verify(&dest, 3).unwrap().ok());
+    }
+
+    #[test]
+    fn manifests_with_escaping_paths_are_refused() {
+        let h = "0".repeat(64);
+        let m = |path: &str| {
+            format!(
+                r#"{{"v":1,"generation":1,"mode":"opaque","created":0,"source":"","entries":[{{"path":"{path}","size":1,"sha256":"{h}"}}]}}"#
+            )
+        };
+        assert!(parse_manifest(m("objects/ab/x").as_bytes(), 1).is_ok());
+        for bad in ["", "/etc/passwd", "../x", "a/../b", "a//b", "a/./b", "a\\\\b"] {
+            assert!(parse_manifest(m(bad).as_bytes(), 1).is_err(), "{bad}");
+        }
+        assert!(parse_manifest(m("x").as_bytes(), 2).is_err(), "other generation");
+        assert!(parse_manifest(m("x").replace(&h, &"A".repeat(64)).as_bytes(), 1).is_err());
+        assert!(parse_manifest(b"{", 1).is_err());
     }
 }

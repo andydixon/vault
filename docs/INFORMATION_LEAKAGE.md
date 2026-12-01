@@ -48,3 +48,24 @@ change more precisely.
 
 Cover traffic (writing filler continuously) is not implemented: it costs
 space and wear, and would need explicit configuration and measurement.
+
+## Review (stage 13)
+
+What was checked, and how:
+
+| Property | Check |
+|---|---|
+| Object sizes are buckets (or the 16 KiB key record) | `storage_host_sees_only_padded_epoch_ciphertext` (src/v3/vault/tests.rs), after files, a directory, history, a snapshot, removal and gc |
+| Object and shard mtimes are the epoch | the same test |
+| No plaintext, file, directory or snapshot names in any object | the same test (searches every object) |
+| Nothing but `.vault` and `objects/` in the vault directory (the lock file appears only while locked) | the same test |
+| Objects bound to vault, ID, class and owner | `src/v3/crypto.rs` tests: every substitution fails |
+| Parsers refuse malformed input without panicking | `mutated_pages_are_refused_or_canonical` (tree), `manifests_with_escaping_paths_are_refused` (backups); fuzz targets `v3_page`, `v3_object`, `backup_manifest` in `fuzz/` (written, not yet run: they need nightly and `libfuzzer-sys`, which this machine did not have offline) |
+| Mount plaintext stays out of the vault directory | both mount tests search the vault directory for a marker written through the mount |
+
+Accepted leaks, unchanged by the review: object count and bucket sizes
+and their change over time; the root slots rewritten at each commit
+(commit times); compression and deduplication side channels when on
+(off in the hardened profile); a shared lock file's timestamps.
+
+Not reviewed by anyone independent.

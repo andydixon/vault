@@ -1,0 +1,59 @@
+.TH VAULT-BACKUP 1 "December 2026" "vault" "User Commands"
+.SH NAME
+vault\-backup \- keyless, incremental backups of a vault
+.SH SYNOPSIS
+.B vault backup create
+.I DEST
+.RB [ \-\-identity ]
+.RB [ \-\-dry\-run ]
+.br
+.B vault backup list
+.I DEST
+.br
+.B vault backup verify
+.I DEST
+.RI [ GEN ]
+.br
+.B vault backup restore
+.I DEST GEN OUT
+.br
+.B vault backup prune
+.I DEST
+.B \-\-keep
+.I N
+.RB [ \-\-dry\-run ]
+.SH DESCRIPTION
+Copies the vault's ciphertext into
+.I DEST
+as content-addressed blobs plus one manifest per generation; unchanged
+files are not copied again, and an interrupted run resumes. Works on
+VAULT 2 and VAULT 3 without a key.
+.B \-\-identity
+(VAULT 3) unlocks the key and backs up only that key's objects.
+.B verify
+re-hashes a generation;
+.B restore
+writes it into a new or empty directory
+.IR OUT ;
+.B prune
+keeps the newest
+.I N
+generations and always the newest verified one. See
+docs/BACKUP_AND_RESTORE.md.
+.SH EXIT STATUS
+0 on success, 1 on any failure.
+.SH ENVIRONMENT
+.TP
+.B VAULT_PASSPHRASE
+Passphrase, instead of prompting on the terminal.
+.TP
+.B VAULT_KEY ", " VAULT_DIR
+Defaults for
+.B \-\-key
+and
+.BR \-\-vault .
+.SH SEE ALSO
+.BR vault (1),
+.BR vault-recover (1)
+.SH AUTHOR
+Andy Dixon <vault@dixon.cx>, https://www.dixon.cx

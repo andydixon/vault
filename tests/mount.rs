@@ -647,6 +647,11 @@ fn vault3_mount() {
     assert_eq!(s, "keep me\n");
     drop(f);
     std::fs::rename(m.join("a"), m.join("b")).unwrap();
+    let marker = b"PLAINTEXT-MARKER-v3-91c4";
+    std::fs::write(m.join("b/marker.txt"), marker).unwrap();
+    let raw = all_bytes(&e.dir.join("s"));
+    assert!(!raw.windows(marker.len()).any(|w| w == marker), "plaintext in the vault");
+    std::fs::remove_file(m.join("b/marker.txt")).unwrap();
     assert!(e.vault(&["unmount", "m"]).status.success());
     assert!(wait_unmounted(&m, Duration::from_secs(5)));
     assert_eq!(String::from_utf8(e.vault(&["ls", "b"]).stdout).unwrap(), "big.bin\nempty/\nx\n");

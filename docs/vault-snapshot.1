@@ -1,0 +1,72 @@
+.TH VAULT-SNAPSHOT 1 "December 2026" "vault" "User Commands"
+.SH NAME
+vault\-snapshot \- named, read-only states of a VAULT 3 vault
+.SH SYNOPSIS
+.B vault snapshot create
+.I NAME
+.RB [ \-\-label
+.IR TEXT ]
+.br
+.B vault snapshot list
+.br
+.B vault snapshot show
+.I NAME
+.br
+.B vault snapshot diff
+.I A
+.RI [ B ]
+.br
+.B vault snapshot restore
+.I NAME
+.RI [ PATH ]
+.RB [ \-o
+.IR DIR ]
+.br
+.B vault snapshot delete
+.I NAME
+.SH DESCRIPTION
+A snapshot records the vault's committed state under a name. It costs no
+space until files change afterwards.
+.PP
+.B diff
+lists files added (+), removed (\-) and modified (M) between two
+snapshots, or between a snapshot and now.
+.PP
+.B restore
+is a new change, never a rewind: it first takes a protective snapshot
+(before\-restore\-TIME), then writes the snapshot's files (all of them,
+or those at or under
+.IR PATH )
+back. Live files in the way go to the recycle bin; files the snapshot does
+not have are left alone. With
+.B \-o
+.IR DIR ,
+the files are restored under
+.I DIR
+instead.
+.PP
+.B delete
+removes the snapshot;
+.B vault gc
+then frees the space only it held. Snapshots are never removed
+automatically. This command needs a VAULT 3 vault; on VAULT 2 it fails and suggests
+.BR "vault upgrade" .
+.SH EXIT STATUS
+0 on success, 1 on any failure.
+.SH ENVIRONMENT
+.TP
+.B VAULT_PASSPHRASE
+Passphrase, instead of prompting on the terminal.
+.TP
+.B VAULT_KEY ", " VAULT_DIR
+Defaults for
+.B \-\-key
+and
+.BR \-\-vault .
+.SH SEE ALSO
+.BR vault (1),
+.BR vault-history (1),
+.BR vault-trash (1),
+.BR vault-gc (1)
+.SH AUTHOR
+Andy Dixon <vault@dixon.cx>, https://www.dixon.cx

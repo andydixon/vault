@@ -1,0 +1,33 @@
+.TH VAULT-STORAGE 1 "December 2026" "vault" "User Commands"
+.SH NAME
+vault\-storage \- where a VAULT 3 vault's space goes
+.SH SYNOPSIS
+.B vault storage
+.RB [ \-\-json ]
+.SH DESCRIPTION
+Measures, for this key, the space used by live files, versions only,
+the recycle bin only, snapshots only, metadata, unreferenced objects
+(reclaimable with
+.BR "vault gc" )
+and objects that are not this key's (filler, other keys, the legacy
+layer), each object counted once, and the space deduplication saved.
+This command needs a VAULT 3 vault; on VAULT 2 it fails and suggests
+.BR "vault upgrade" .
+.SH EXIT STATUS
+0 on success, 1 on any failure.
+.SH ENVIRONMENT
+.TP
+.B VAULT_PASSPHRASE
+Passphrase, instead of prompting on the terminal.
+.TP
+.B VAULT_KEY ", " VAULT_DIR
+Defaults for
+.B \-\-key
+and
+.BR \-\-vault .
+.SH SEE ALSO
+.BR vault (1),
+.BR vault-gc (1),
+.BR vault-settings (1)
+.SH AUTHOR
+Andy Dixon <vault@dixon.cx>, https://www.dixon.cx

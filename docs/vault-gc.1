@@ -1,0 +1,34 @@
+.TH VAULT-GC 1 "December 2026" "vault" "User Commands"
+.SH NAME
+vault\-gc \- reclaim a VAULT 3 key's unreferenced data
+.SH SYNOPSIS
+.B vault gc
+.RB [ \-\-dry\-run ]
+.SH DESCRIPTION
+Applies the recycle-bin and history retention limits, then marks
+every object this key's committed state references (live tree,
+versions, the bin, snapshots) and deletes the objects that carry this
+key's ownership tag but are not referenced, plus leftover temporary
+files. Objects of other keys, filler and the legacy layer are never
+touched. Safe to interrupt; a later run finishes the job.
+.B \-\-dry\-run
+reports without deleting. This command needs a VAULT 3 vault; on VAULT 2 it fails and suggests
+.BR "vault upgrade" .
+.SH EXIT STATUS
+0 on success, 1 on any failure.
+.SH ENVIRONMENT
+.TP
+.B VAULT_PASSPHRASE
+Passphrase, instead of prompting on the terminal.
+.TP
+.B VAULT_KEY ", " VAULT_DIR
+Defaults for
+.B \-\-key
+and
+.BR \-\-vault .
+.SH SEE ALSO
+.BR vault (1),
+.BR vault-storage (1),
+.BR vault-scrub (1)
+.SH AUTHOR
+Andy Dixon <vault@dixon.cx>, https://www.dixon.cx

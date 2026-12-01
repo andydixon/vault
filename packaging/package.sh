@@ -89,6 +89,7 @@ build_packages() {
 		[[ $t == riscv64*-musl ]] && flags+=' --cfg getrandom_backend="linux_raw"'
 		(cd "$src" && RUSTFLAGS=$flags cargo zigbuild --quiet --release --locked --target "$t") || die "build for $arch failed"
 		install -D -m 0755 "$src/target/$t/release/$NAME" "$work/bin-$arch/$NAME"
+		install -D -m 0755 "$src/target/$t/release/vault-lifeboat" "$work/bin-$arch/vault-lifeboat"
 		{
 			cat <<-EOF
 			name: $PACKAGE
@@ -106,6 +107,9 @@ build_packages() {
 			contents:
 			  - src: $work/bin-$arch/$NAME
 			    dst: /usr/bin/$NAME
+			    file_info: {mode: 0755}
+			  - src: $work/bin-$arch/vault-lifeboat
+			    dst: /usr/bin/vault-lifeboat
 			    file_info: {mode: 0755}
 			EOF
 			for m in $(cd "$src" && ls $MANPAGES); do

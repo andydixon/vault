@@ -1,0 +1,63 @@
+.TH VAULT-HISTORY 1 "December 2026" "vault" "User Commands"
+.SH NAME
+vault\-history \- earlier versions of a file in a VAULT 3 vault
+.SH SYNOPSIS
+.B vault history
+.I PATH
+.br
+.B vault history show
+.I PATH N
+.RB [ \-o
+.IR FILE ]
+.br
+.B vault history restore
+.I PATH N
+.br
+.B vault history copy
+.I PATH N NEWPATH
+.br
+.B vault history pin
+.I PATH N
+.RB [ \-\-label
+.IR TEXT ]
+.br
+.B vault history unpin
+.I PATH N
+.br
+.B vault history remove
+.I PATH N
+.SH DESCRIPTION
+When a file is changed, its previous content is kept as a version,
+sharing unchanged data with the current file. The list shows each
+version's number, time, size and reason.
+.B show \-o
+writes a version's content to a file;
+.B restore
+makes it current again (the current content becomes a version);
+.B copy
+restores it as a new file. Pinned versions are never removed by the
+retention policy, which is set with
+.BR "vault settings set history.keep" ,
+.BR history.days ,
+.B history.budget
+and
+.BR history.coalesce . This command needs a VAULT 3 vault; on VAULT 2 it fails and suggests
+.BR "vault upgrade" .
+.SH EXIT STATUS
+0 on success, 1 on any failure.
+.SH ENVIRONMENT
+.TP
+.B VAULT_PASSPHRASE
+Passphrase, instead of prompting on the terminal.
+.TP
+.B VAULT_KEY ", " VAULT_DIR
+Defaults for
+.B \-\-key
+and
+.BR \-\-vault .
+.SH SEE ALSO
+.BR vault (1),
+.BR vault-settings (1),
+.BR vault-snapshot (1)
+.SH AUTHOR
+Andy Dixon <vault@dixon.cx>, https://www.dixon.cx

@@ -341,3 +341,58 @@ fn rollback_and_files_larger_than_the_dirty_limit() {
     assert!(v.resolve("scratch").is_err());
     assert_eq!(v.stat(f).unwrap().size, 80 << 20);
 }
+
+/// The leakage review's checks on what the storage host sees after
+/// ordinary use (files, directories, history, snapshot, gc): every object
+/// a bucket size (or the fixed key-record size), every mtime and shard
+/// directory mtime the epoch, no plaintext and no names anywhere.
+#[test]
+fn storage_host_sees_only_padded_epoch_ciphertext() {
+    let (_d, dir, vid) = fresh("v3-leak");
+    let v = Vault::open(&dir, vid, &ident(), None).unwrap();
+    let secret = b"SECRET-PLAINTEXT-7d2e";
+    let docs = v.mkdir(ROOT_INO, "confidential-folder", 0o700).unwrap();
+    for i in 0..5u8 {
+        let f = v.create(docs, &format!("name-{i}.txt"), 0o600).unwrap();
+        let mut body = secret.repeat(1000 * (i as usize + 1));
+        body.push(i);
+        v.write(f, 0, &body).unwrap();
+        v.commit().unwrap();
+    }
+    crate::v3::ops::snapshot_create(&v, "snap-name", "").unwrap();
+    let f = v.lookup(docs, "name-0.txt").unwrap().unwrap();
+    v.write(f, 3, b"changed").unwrap();
+    v.commit().unwrap();
+    v.unlink(docs, "name-1.txt", false).unwrap();
+    v.commit().unwrap();
+    crate::v3::ops::gc(&v, false, 64, &std::sync::atomic::AtomicBool::new(false), &mut |_| {}).unwrap();
+
+    let sizes: std::collections::HashSet<usize> = crypto::buckets(crypto::Padding::Balanced).into_iter().chain([KEY_RECORD]).collect();
+    let mut seen = 0;
+    let mut stack = vec![dir.join("objects")];
+    while let Some(p) = stack.pop() {
+        for e in std::fs::read_dir(&p).unwrap().flatten() {
+            let m = e.metadata().unwrap();
+            assert_eq!(m.modified().unwrap(), std::time::UNIX_EPOCH, "mtime of {}", e.path().display());
+            if m.is_dir() {
+                stack.push(e.path());
+                continue;
+            }
+            seen += 1;
+            assert!(sizes.contains(&(m.len() as usize)), "{} is {} bytes", e.path().display(), m.len());
+            let b = std::fs::read(e.path()).unwrap();
+            for needle in [&secret[..], b"confidential-folder", b"name-0", b"snap-name"] {
+                assert!(!b.windows(needle.len()).any(|w| w == needle), "plaintext in {}", e.path().display());
+            }
+        }
+    }
+    assert!(seen > 10);
+    // Outside objects/: only the marker, which holds the format and ID.
+    let mut top: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    top.sort();
+    assert_eq!(top, [".vault", "objects"]);
+}
