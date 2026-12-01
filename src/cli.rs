@@ -55,6 +55,16 @@ pub const USAGE: &str = "Usage:
     [--idle]                        (default 5m), so commands skip asking;
                                     with --idle, DURATION since last used
     vault lock                      forget it now
+    vault mount DIR                 mount the vault read-only at the empty
+    [--for DURATION | --no-expiry]  directory DIR (Linux); it locks itself
+    [--idle-timeout DURATION]       after DURATION (default 1h), after
+    [--max-life DURATION]           --idle-timeout without use, or when the
+    [--lock-on-sleep=false]         computer sleeps; --max-life caps extensions
+    vault mounts                    list mounted vaults and their time left
+    vault extend DIR --for DURATION add time to a mount's countdown
+    vault unmount DIR|--all         unmount; fails while files are open
+    [--emergency]                   unless --emergency, which cuts off
+                                    access at once
 
 Options (any command):
     --key PATH     key file (default $VAULT_KEY, else ~/.vault/key)
@@ -117,6 +127,12 @@ struct Flags {
     max_bytes: Option<String>,
     timeout: Option<i64>,
     max_pages: Option<String>,
+    idle_timeout: Option<i64>,
+    max_life: Option<i64>,
+    no_expiry: bool,
+    lock_on_sleep: Option<bool>,
+    emergency: bool,
+    all: bool,
 }
 
 enum FlagKind {
@@ -128,8 +144,8 @@ enum FlagKind {
 fn flag_kind(name: &str) -> Option<FlagKind> {
     Some(match name {
         "key" | "vault" | "o" | "filler" | "workers" | "max-bytes" | "max-pages" => FlagKind::Str,
-        "yes" | "idle" | "r" | "f" | "rf" | "fr" => FlagKind::Bool,
-        "for" | "timeout" => FlagKind::Dur,
+        "yes" | "idle" | "r" | "f" | "rf" | "fr" | "no-expiry" | "lock-on-sleep" | "emergency" | "all" => FlagKind::Bool,
+        "for" | "timeout" | "idle-timeout" | "max-life" => FlagKind::Dur,
         _ => return None,
     })
 }
@@ -147,7 +163,14 @@ impl Flags {
         match flag_kind(name).expect("known flag") {
             FlagKind::Bool => {
                 let b = go_parse_bool(value).ok_or_else(|| format!("invalid boolean value {value:?} for -{name}: parse error"))?;
+                if name == "lock-on-sleep" {
+                    self.lock_on_sleep = Some(b);
+                    return Ok(());
+                }
                 *match name {
+                    "no-expiry" => &mut self.no_expiry,
+                    "emergency" => &mut self.emergency,
+                    "all" => &mut self.all,
                     "yes" => &mut self.yes,
                     "idle" => &mut self.idle,
                     "r" => &mut self.r,
@@ -158,7 +181,12 @@ impl Flags {
             }
             FlagKind::Dur => {
                 let d = util::parse_duration(value).map_err(|_| format!("invalid value {value:?} for flag -{name}: parse error"))?;
-                *if name == "for" { &mut self.ttl } else { &mut self.timeout } = Some(d);
+                *match name {
+                    "for" => &mut self.ttl,
+                    "idle-timeout" => &mut self.idle_timeout,
+                    "max-life" => &mut self.max_life,
+                    _ => &mut self.timeout,
+                } = Some(d);
             }
             FlagKind::Str => {
                 let v = Some(value.to_string());
@@ -403,6 +431,15 @@ pub fn main() -> i32 {
     if args.len() < 2 {
         say!("{USAGE}");
         return 2;
+    }
+    #[cfg(all(feature = "mount", target_os = "linux"))]
+    if args[1] == crate::mount::MOUNT_CMD && args.len() == 6 {
+        return crate::mount::run(
+            Path::new(&args[2]),
+            Path::new(&args[3]),
+            Path::new(&args[4]),
+            &args[5].to_string_lossy(),
+        );
     }
     if args[1] == agent::AGENT_CMD && args.len() == 5 {
         agent::run(Path::new(&args[2]), &args[3].to_string_lossy(), &args[4].to_string_lossy());
@@ -670,10 +707,152 @@ fn run(cmd: &str, args: &[String]) -> Result<i32> {
                 say!("nothing was unlocked");
             }
         }
+        "mount" => {
+            want(1, 1)?;
+            mounts::mount(&ctx, Path::new(&pos[0]))?;
+        }
+        "mounts" => {
+            want(0, 0)?;
+            for l in mounts::list()? {
+                out(&format!("{l}\n"));
+            }
+        }
+        "extend" => {
+            want(1, 1)?;
+            let by = match ctx.flags.ttl {
+                Some(t) if t >= 1_000_000_000 => t / 1_000_000_000,
+                _ => crate::bail!("extend needs --for DURATION of at least 1s, such as 30m"),
+            };
+            mounts::extend(Path::new(&pos[0]), by as u64)?;
+        }
+        "unmount" | "umount" => {
+            if ctx.flags.all {
+                want(0, 0)?;
+            } else {
+                want(1, 1)?;
+            }
+            mounts::unmount(pos.first().map(Path::new), ctx.flags.emergency)?;
+        }
         "help" | "-h" | "--help" => out(&format!("{USAGE}\n")),
         _ => crate::bail!("unknown command {cmd:?}\n\n{USAGE}"),
     }
     Ok(0)
+}
+
+/// `mount` and its companions; elsewhere each says it is unsupported.
+#[cfg(all(feature = "mount", target_os = "linux"))]
+mod mounts {
+    use super::*;
+    use crate::mount;
+    use crate::session::Policy;
+
+    fn positive(ns: Option<i64>, flag: &str) -> Result<Option<Duration>> {
+        match ns {
+            None => Ok(None),
+            Some(n) if n >= 1_000_000_000 => Ok(Some(Duration::from_nanos(n as u64))),
+            Some(_) => crate::bail!("--{flag} needs a duration of at least 1s, such as 15m or 1h"),
+        }
+    }
+
+    pub fn mount(ctx: &Ctx, mnt: &Path) -> Result<()> {
+        let f = &ctx.flags;
+        if f.no_expiry && f.ttl.is_some() {
+            crate::bail!("--for and --no-expiry cannot be used together");
+        }
+        let ttl = positive(f.ttl, "for")?.or((!f.no_expiry).then_some(Duration::from_secs(3600)));
+        let policy = Policy {
+            ttl,
+            idle: positive(f.idle_timeout, "idle-timeout")?,
+            max_life: positive(f.max_life, "max-life")?,
+            lock_on_sleep: f.lock_on_sleep.unwrap_or(true),
+        };
+        let (key, dir) = (ctx.key()?, ctx.vault_dir()?);
+        mount::check_mountpoint(mnt, &dir, &key)?;
+        let id = key_identity(&key)?;
+        let hidden = mount::start(&dir, mnt, &id, &policy)?;
+        id.close();
+        match ttl.or(policy.max_life) {
+            Some(d) => say!("mounted read-only at {}; locks in {}", mnt.display(), util::format_duration(d)),
+            None => say!("mounted read-only at {}; no countdown", mnt.display()),
+        }
+        if hidden > 0 {
+            say!("warning: {hidden} files are not shown because a folder has the same name; vault get still reaches them");
+        }
+        Ok(())
+    }
+
+    pub fn list() -> Result<Vec<String>> {
+        Ok(mount::list()?
+            .into_iter()
+            .map(|l| match l.split_once('\t') {
+                Some((m, "-")) => format!("{m}\tno countdown"),
+                Some((m, s)) => format!("{m}\t{} left", util::format_duration(Duration::from_secs(s.parse().unwrap_or(0)))),
+                None => l,
+            })
+            .collect())
+    }
+
+    fn answer(r: String) -> Result<String> {
+        match r.strip_prefix("ok") {
+            Some(rest) => Ok(rest.trim().to_string()),
+            None => Err(Error::new(r.strip_prefix("error ").unwrap_or(&r).to_string())),
+        }
+    }
+
+    pub fn extend(mnt: &Path, secs: u64) -> Result<()> {
+        let left: u64 = answer(mount::control(mnt, &format!("extend {secs}"))?)?.parse().unwrap_or(0);
+        say!("{} locks in {}", mnt.display(), util::format_duration(Duration::from_secs(left)));
+        Ok(())
+    }
+
+    pub fn unmount(mnt: Option<&Path>, emergency: bool) -> Result<()> {
+        let req = if emergency { "emergency" } else { "lock" };
+        let targets: Vec<PathBuf> = match mnt {
+            Some(m) => vec![m.to_path_buf()],
+            None => mount::list()?
+                .iter()
+                .filter_map(|l| l.split_once('\t').map(|(m, _)| PathBuf::from(m)))
+                .collect(),
+        };
+        if mnt.is_some() {
+            answer(mount::control(&targets[0], req)?)?;
+            say!("unmounted {}", targets[0].display());
+            return Ok(());
+        }
+        let mut ok = true;
+        for m in targets {
+            match mount::control(&m, req).and_then(answer) {
+                Ok(_) => say!("unmounted {}", m.display()),
+                Err(e) => {
+                    say!("vault: {}: {e}", m.display());
+                    ok = false;
+                }
+            }
+        }
+        if ok {
+            Ok(())
+        } else {
+            Err(Error::new("not every vault was unmounted"))
+        }
+    }
+}
+
+#[cfg(not(all(feature = "mount", target_os = "linux")))]
+mod mounts {
+    use super::*;
+    const UNSUPPORTED: &str = "mounting is not supported on this platform or build; see docs/PLATFORM_SUPPORT.md";
+    pub fn mount(_: &Ctx, _: &Path) -> Result<()> {
+        Err(Error::new(UNSUPPORTED))
+    }
+    pub fn list() -> Result<Vec<String>> {
+        Err(Error::new(UNSUPPORTED))
+    }
+    pub fn extend(_: &Path, _: u64) -> Result<()> {
+        Err(Error::new(UNSUPPORTED))
+    }
+    pub fn unmount(_: Option<&Path>, _: bool) -> Result<()> {
+        Err(Error::new(UNSUPPORTED))
+    }
 }
 
 fn stdin_is_terminal() -> bool {

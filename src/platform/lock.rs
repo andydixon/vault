@@ -133,7 +133,7 @@ pub fn acquire(path: &Path, _exclusive: bool, waiting: &mut dyn FnMut()) -> io::
 /// other failure is reported.
 pub fn lock_vault(root: &Path, exclusive: bool) -> Result<Lock, String> {
     let path = root.join(LOCK_NAME);
-    let mut waiting = || eprintln!("waiting for another vault process to finish");
+    let mut waiting = || eprintln!("waiting for another vault process to finish (a mounted vault holds it until vault unmount)");
     match acquire(&path, exclusive, &mut waiting) {
         Ok(l) => Ok(l),
         Err(e) if !exclusive && e.kind() == io::ErrorKind::ReadOnlyFilesystem => Ok(Lock {

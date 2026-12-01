@@ -73,6 +73,14 @@ fn go_getwd() -> std::io::Result<PathBuf> {
 pub fn socket_path(key: &Path) -> Result<PathBuf> {
     use sha2::Digest;
     let abs = go_abs(key).map_err(|e| Error::io("abs", key, &e))?;
+    let dir = runtime_dir()?;
+    let sum = sha2::Sha256::digest(abs.as_os_str().as_encoded_bytes());
+    Ok(dir.join(format!("agent-{}", crate::store::hex(&sum[..8]))))
+}
+
+/// The private per-user directory for agent and mount sockets, created if
+/// needed; one that is not private is refused.
+pub fn runtime_dir() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -84,8 +92,7 @@ pub fn socket_path(key: &Path) -> Result<PathBuf> {
         Err(e) => return Err(Error::io("mkdir", &dir, &e)),
     }
     private_dir(&dir)?;
-    let sum = sha2::Sha256::digest(abs.as_os_str().as_encoded_bytes());
-    Ok(dir.join(format!("agent-{}", crate::store::hex(&sum[..8]))))
+    Ok(dir)
 }
 
 /// Go's `os.TempDir`: `$TMPDIR` or /tmp on Unix.
@@ -226,7 +233,8 @@ mod imp {
         }
     }
 
-    fn read_fd0(buf: &mut [u8]) -> std::io::Result<()> {
+    #[cfg_attr(not(all(feature = "mount", target_os = "linux")), allow(dead_code))]
+    pub(crate) fn read_fd0(buf: &mut [u8]) -> std::io::Result<()> {
         let mut done = 0;
         while done < buf.len() {
             match rustix::io::read(rustix::stdio::stdin(), &mut buf[done..]) {
@@ -371,6 +379,8 @@ mod imp {
     }
 }
 
+#[cfg(all(feature = "mount", target_os = "linux"))]
+pub(crate) use imp::read_fd0;
 #[cfg(unix)]
 pub use imp::{command, identity, run, start, stop};
 
