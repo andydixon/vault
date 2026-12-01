@@ -92,7 +92,10 @@ for the passphrase.
 ## Mounts (`vault mount`, Linux)
 
 A mount is a session: it ends at the first of its countdown, an idle
-timeout, a system sleep or `vault unmount`, and never resumes.
+timeout, a system sleep, a screen lock or session switch (where enabled),
+logout, removal of a required device, failure of a monitor or of the
+watchdog, or `vault unmount`, and never resumes. See `docs/SENTINEL.md`,
+`docs/SESSION_POLICIES.md` and `docs/THREAT_MODEL.md`.
 
 While mounted:
 
@@ -104,33 +107,40 @@ While mounted:
 - **The helper** is started like the agent (key over a pipe, passphrase
   variables removed, nothing secret in argv, its own session). Before the
   key arrives it takes the vault lock without waiting (exclusive when
-  writable, shared when `--read-only`), sets the core
-  limit to zero and, on Linux, `PR_SET_DUMPABLE` 0; any failure ends it.
-  The seed passes through a locked page, but the derived key objects then
-  live in ordinary heap memory, **not** locked against swapping, as in
-  every other command. Decrypted file pieces (up to eight 4 MiB objects)
-  are cached in ordinary memory and zeroed when evicted or on revocation,
-  as are changed pieces not yet saved (up to two per file being written).
+  writable, shared when `--read-only`, none written when `--forensic`),
+  sets the core limit to zero and, on Linux, `PR_SET_DUMPABLE` 0; any
+  failure ends it. The identity's seed and private keys and the
+  re-authentication key are then locked in memory; if they cannot be, the
+  mount is refused. Every plaintext buffer (decrypted pieces cached for
+  reading, changed pieces not yet saved, one working buffer) is a slot of
+  one fixed-size arena with guard pages, excluded from core dumps and
+  forks, zeroed when released, and locked when the limit allows (required
+  by the maximum profile). See `docs/SECURE_MEMORY.md`.
 - **Time** is `CLOCK_BOOTTIME`: it includes sleep and ignores wall-clock
   changes. Every request is checked against it, and a read is checked again
   before its plaintext is returned, so expiry does not depend on a timer
   thread. Sleep is detected on wake (the gap between `CLOCK_BOOTTIME` and
-  `CLOCK_MONOTONIC` grows), before any further request is served; nothing
-  acts *before* the suspend, so RAM, and with hibernation the disk, holds
-  the key while asleep. Use full-disk encryption.
+  `CLOCK_MONOTONIC` grows), before any further request is served. With logind, the helper also
+  holds a sleep *delay* inhibitor and ends the session when the system
+  announces suspend, so the key is gone before it sleeps; logind bounds the
+  delay, and without logind only the on-wake check applies. Use full-disk
+  encryption against hibernation regardless.
 - **Revocation**: files are opened with `FOPEN_DIRECT_IO`, so the kernel
   page cache never serves mount data and every read reaches the session
   check. An emergency lock (or expiry, idle or sleep) revokes first, then
   lazily detaches the mount and exits the helper, which aborts the FUSE
   connection: open files get errors from then on. A normal unmount fails
-  while files are open. The key is released by the helper's exit and is
-  not otherwise zeroed in that case.
+  while files are open. A separate watchdog process with no key detaches
+  the mount if the helper dies or stops answering for 20 seconds.
 - **Not reachable**: copies programs made of what they read (their memory,
   caches, thumbnails, recent-file lists, search indexes). Unmounting does
   not erase them.
 - **Control**: a 0600 socket in the private runtime directory, peer UID
-  checked, one bounded line per request: status, extend, lock, emergency.
-  No key material crosses it, unlike the agent's.
+  checked, one bounded line per request (`docs/IPC.md`). No key material
+  crosses it, unlike the agent's. Under the `passphrase` extension rule
+  an extension needs a challenge-response proof derived from the key, so
+  another process of yours cannot extend the session without the
+  passphrase.
 - **Integrity**: each piece read is authenticated whole and bound to its
   file and position; a range read does not authenticate the rest of the
   file, as `vault get` does.
