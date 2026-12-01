@@ -233,9 +233,11 @@ pub fn create(src: &Path, dest: &Path, only: Option<&HashSet<String>>, dry_run: 
     let mut entries = Vec::new();
     for rel in vault_files(src)? {
         if let Some(only) = only
-            && rel != crate::store::MARKER_NAME && !only.contains(&rel) {
-                continue;
-            }
+            && rel != crate::store::MARKER_NAME
+            && !only.contains(&rel)
+        {
+            continue;
+        }
         let p = src.join(&rel);
         let (sha, size) = hash_file(&p)?;
         rep.files += 1;

@@ -523,14 +523,32 @@ impl Vault {
     /// Opens `dir` (a VAULT 3 vault whose ID is `vault_id`) as `identity`.
     /// An identity that has never written sees an empty vault.
     pub fn open(dir: &Path, vault_id: [u8; 16], identity: &Identity, settings: Option<Settings>) -> Result<Vault> {
-        let objs = Arc::new(Objects::new(dir));
+        Vault::open_with(dir, vault_id, identity, settings, None)
+    }
+
+    /// A read-only view of `root` instead of the newest root slot (a
+    /// snapshot, or a root Lifeboat chose). Nothing is ever written.
+    pub fn open_view(dir: &Path, vault_id: [u8; 16], identity: &Identity, root: Root) -> Result<Vault> {
+        Vault::open_with(dir, vault_id, identity, None, Some(root))
+    }
+
+    fn open_with(dir: &Path, vault_id: [u8; 16], identity: &Identity, settings: Option<Settings>, view: Option<Root>) -> Result<Vault> {
+        let mut o = Objects::new(dir);
+        o.read_only = view.is_some();
+        let objs = Arc::new(o);
         let k_loc = crypto::locator_key(&vault_id, identity.seed());
         let (k_id, key_written) = match read_key_record(&objs, &k_loc, identity)? {
             Some(k) => (k, true),
+            None if view.is_some() => return Err(err(Kind::NotFound, "this key has no data in the vault")),
             None => (SecretArray::from_slice(&crate::rng::os().array::<32>()).expect("32 bytes"), false),
         };
         let keys = Arc::new(Keys::derive(vault_id, &k_id));
-        let root = if key_written { read_root(&objs, &keys, &k_loc)? } else { None };
+        let read_only = view.is_some();
+        let root = match view {
+            Some(r) => Some(r),
+            None if key_written => read_root(&objs, &keys, &k_loc)?,
+            None => None,
+        };
         let fresh = root.is_none();
         let root = match root {
             Some(r) => r,
@@ -567,7 +585,7 @@ impl Vault {
                 key_written,
             }),
             gate: Arc::new(Gate::default()),
-            read_only: false,
+            read_only,
         };
         if fresh {
             let mut st = v.lock()?;
@@ -1706,7 +1724,7 @@ impl Vault {
 }
 
 /// The key record, if this identity has one.
-fn read_key_record(objs: &Objects, k_loc: &SecretArray<32>, identity: &Identity) -> Result<Option<SecretArray<32>>> {
+pub(crate) fn read_key_record(objs: &Objects, k_loc: &SecretArray<32>, identity: &Identity) -> Result<Option<SecretArray<32>>> {
     let mut seen = false;
     for i in 0..2 {
         let id = crypto::locator(k_loc, &key_label(i));

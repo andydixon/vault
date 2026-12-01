@@ -5,6 +5,7 @@
 //! [`Format`] of a directory decides which one serves it.
 
 pub mod crypto;
+pub mod lifeboat;
 pub mod objects;
 pub mod ops;
 pub mod tree;
