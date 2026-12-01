@@ -92,6 +92,16 @@ struct Row {
     left: Option<u64>,
     idle: Option<u64>,
     lock_on_sleep: bool,
+    writable: bool,
+}
+
+/// What the unlock form asks for, besides paths and the passphrase.
+#[derive(Clone, Copy)]
+struct Opts {
+    ttl: u64,
+    idle: u64,
+    sleep: bool,
+    read_only: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -108,23 +118,24 @@ mod backend {
                 left: s.left,
                 idle: s.idle,
                 lock_on_sleep: s.lock_on_sleep,
+                writable: s.writable,
             })
             .collect()
     }
 
-    pub fn mount(dir: &Path, key: &Path, mnt: &Path, pass: Zeroizing<String>, ttl: u64, idle: u64, sleep: bool) -> Result<String, String> {
+    pub fn mount(dir: &Path, key: &Path, mnt: &Path, pass: Zeroizing<String>, o: Opts) -> Result<String, String> {
         let s = |e: vault::error::Error| e.to_string();
         vault::mount::check_mountpoint(mnt, dir, key).map_err(s)?;
         let id = vault::keyfile::unlock(key, pass.as_bytes()).map_err(|e| e.to_string())?;
         drop(pass);
         let d = |n: u64| (n > 0).then(|| Duration::from_secs(n));
         let policy = Policy {
-            ttl: d(ttl),
-            idle: d(idle),
+            ttl: d(o.ttl),
+            idle: d(o.idle),
             max_life: None,
-            lock_on_sleep: sleep,
+            lock_on_sleep: o.sleep,
         };
-        let hidden = vault::mount::start(dir, mnt, &id, &policy).map_err(s)?;
+        let hidden = vault::mount::start(dir, mnt, &id, &policy, !o.read_only).map_err(s)?;
         id.close();
         Ok(match hidden {
             0 => format!("Mounted at {}.", mnt.display()),
@@ -151,7 +162,7 @@ mod backend {
     pub fn mounts() -> Vec<Row> {
         Vec::new()
     }
-    pub fn mount(_: &Path, _: &Path, _: &Path, _: Zeroizing<String>, _: u64, _: u64, _: bool) -> Result<String, String> {
+    pub fn mount(_: &Path, _: &Path, _: &Path, _: Zeroizing<String>, _: Opts) -> Result<String, String> {
         Err(NO.into())
     }
     pub fn control(_: &Path, _: &str) -> Result<String, String> {
@@ -167,6 +178,7 @@ struct App {
     countdown: usize,
     idle: usize,
     lock_on_sleep: bool,
+    read_only: bool,
     mounts: Arc<Mutex<Vec<Row>>>,
     task: Option<mpsc::Receiver<Result<String, String>>>,
     message: Option<Result<String, String>>,
@@ -214,6 +226,7 @@ impl App {
             countdown: 3,
             idle: 0,
             lock_on_sleep: true,
+            read_only: false,
             mounts,
             task: None,
             message: None,
@@ -249,8 +262,13 @@ impl App {
             PathBuf::from(&self.key),
             PathBuf::from(&self.mountpoint),
         );
-        let (ttl, idle, sleep) = (COUNTDOWNS[self.countdown].1, IDLE[self.idle].1, self.lock_on_sleep);
-        self.run(ctx, move || backend::mount(&dir, &key, &mnt, pass, ttl, idle, sleep));
+        let o = Opts {
+            ttl: COUNTDOWNS[self.countdown].1,
+            idle: IDLE[self.idle].1,
+            sleep: self.lock_on_sleep,
+            read_only: self.read_only,
+        };
+        self.run(ctx, move || backend::mount(&dir, &key, &mnt, pass, o));
     }
 
     fn unlock_card(&mut self, ui: &mut egui::Ui) {
@@ -301,6 +319,9 @@ impl App {
                     ui.label("");
                     ui.checkbox(&mut self.lock_on_sleep, "Lock when the computer sleeps");
                     ui.end_row();
+                    ui.label("");
+                    ui.checkbox(&mut self.read_only, "Read-only");
+                    ui.end_row();
                 });
             ui.add_space(theme::SP[1]);
             ui.horizontal(|ui| {
@@ -315,7 +336,7 @@ impl App {
             });
             ui.add_space(theme::SP[0]);
             let note = if SUPPORTED {
-                "The mount is read-only. Closing this window does not end it: each mount locks itself on time."
+                "Files are saved into the vault when they are closed; while a vault is mounted writable, other vault commands wait. Closing this window does not end a mount: each locks itself on time, and unsaved changes are lost then."
             } else {
                 "Mounting is available on Linux only in this version (see docs/PLATFORM_SUPPORT.md). The command-line vault works here."
             };
@@ -330,7 +351,8 @@ impl App {
                 .file_name()
                 .map_or_else(|| row.mountpoint.display().to_string(), |n| n.to_string_lossy().into_owned());
             ui.label(RichText::new(name).heading());
-            ui.label(theme::muted(ui, &format!("Mounted read-only · {}", row.mountpoint.display())));
+            let how = if row.writable { "writable" } else { "read-only" };
+            ui.label(theme::muted(ui, &format!("Mounted {how} · {}", row.mountpoint.display())));
             ui.add_space(theme::SP[2]);
             ui.vertical_centered(|ui| {
                 ui.label(theme::muted(ui, "TIME UNTIL AUTOMATIC LOCK").small());

@@ -85,8 +85,9 @@ fn mount_read_and_revoke() {
     std::fs::write(e.dir.join("src/d/small"), b"hi\n").unwrap();
     assert!(e.vault(&["add", "src"]).status.success());
 
-    let o = e.vault(&["mount", "m", "--for", "10m"]);
+    let o = e.vault(&["mount", "m", "--for", "10m", "--read-only"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("read-only"));
     assert!(mounted(&e.m()));
     assert_eq!(std::fs::read(e.m().join("src/big")).unwrap(), body);
     assert_eq!(std::fs::read(e.m().join("src/d/small")).unwrap(), b"hi\n");
@@ -110,7 +111,10 @@ fn mount_read_and_revoke() {
     assert!(!o.status.success());
 
     let list = String::from_utf8(e.vault(&["mounts"]).stdout).unwrap();
-    assert!(list.contains(e.m().to_str().unwrap()) && list.contains("left"), "{list}");
+    assert!(
+        list.contains(e.m().to_str().unwrap()) && list.contains("left") && list.contains("read-only"),
+        "{list}"
+    );
     assert!(e.vault(&["extend", "m", "--for", "5m"]).status.success());
 
     // Busy: a graceful unmount refuses; an emergency one cuts off the open file.
@@ -120,6 +124,166 @@ fn mount_read_and_revoke() {
     assert!(f.read(&mut buf).is_err(), "no reads after an emergency lock");
     drop(f);
     assert!(wait_unmounted(&e.m(), Duration::from_secs(5)));
+}
+
+/// Runs a vault command that must give up within 2 seconds (the vault busy).
+fn blocked(e: &Env, args: &[&str]) -> bool {
+    let o = Command::new("timeout")
+        .arg("2")
+        .arg(env!("CARGO_BIN_EXE_vault"))
+        .args(args)
+        .current_dir(&e.dir)
+        .env("VAULT_PASSPHRASE", "test")
+        .env("VAULT_KEY", e.dir.join("k"))
+        .env("VAULT_DIR", e.dir.join("s"))
+        .output()
+        .unwrap();
+    !o.status.success()
+}
+
+/// Every byte under `dir`, concatenated.
+fn all_bytes(dir: &Path) -> Vec<u8> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(all_bytes(&p));
+        } else {
+            out.extend(std::fs::read(&p).unwrap());
+        }
+    }
+    out
+}
+
+fn get(e: &Env, name: &str) -> Vec<u8> {
+    let out = e.dir.join("got");
+    let _ = std::fs::remove_file(&out);
+    let o = e.vault(&["get", name, "-o", "got"]);
+    assert!(o.status.success(), "{name}: {}", String::from_utf8_lossy(&o.stderr));
+    std::fs::read(&out).unwrap()
+}
+
+#[test]
+fn writable_mount_commits_files() {
+    use std::io::{Seek, SeekFrom, Write};
+    if !fuse_available() {
+        return common::skip("FUSE is not available");
+    }
+    let e = Env::new("write");
+    std::fs::write(e.dir.join("doc.txt"), b"version one\n").unwrap();
+    std::fs::write(e.dir.join("keep.txt"), b"keep me\n").unwrap();
+    assert!(e.vault(&["add", "doc.txt"]).status.success());
+    assert!(e.vault(&["add", "keep.txt"]).status.success());
+
+    let o = e.vault(&["mount", "m", "--for", "10m"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("writable"));
+    let m = e.m();
+    // The mount holds the vault exclusively: even readers wait.
+    assert!(blocked(&e, &["list"]));
+
+    // New files, folders, appends and overwrites.
+    let marker = b"PLAINTEXT-MARKER-6c1f";
+    std::fs::create_dir(m.join("notes")).unwrap();
+    std::fs::write(m.join("notes/a.txt"), marker).unwrap();
+    let big: Vec<u8> = (0..9_000_000u32).map(|i| (i * 13 % 251) as u8).collect();
+    std::fs::write(m.join("notes/big.bin"), &big).unwrap();
+    {
+        let mut f = std::fs::OpenOptions::new().append(true).open(m.join("notes/a.txt")).unwrap();
+        f.write_all(b"+more").unwrap();
+    }
+    {
+        let mut f = std::fs::OpenOptions::new().write(true).open(m.join("notes/big.bin")).unwrap();
+        f.seek(SeekFrom::Start(4_194_300)).unwrap();
+        f.write_all(b"MIDDLE").unwrap();
+        f.sync_all().unwrap();
+    }
+    let mut big2 = big.clone();
+    big2[4_194_300..4_194_306].copy_from_slice(b"MIDDLE");
+    assert_eq!(std::fs::read(m.join("notes/big.bin")).unwrap(), big2);
+
+    // An editor's save: write a temporary file, then rename it over.
+    std::fs::write(m.join(".doc.txt.swp"), b"version two\n").unwrap();
+    std::fs::rename(m.join(".doc.txt.swp"), m.join("doc.txt")).unwrap();
+    assert_eq!(std::fs::read(m.join("doc.txt")).unwrap(), b"version two\n");
+
+    // Unlink while open: the open file still reads.
+    let mut f = std::fs::File::open(m.join("keep.txt")).unwrap();
+    std::fs::remove_file(m.join("keep.txt")).unwrap();
+    assert!(!m.join("keep.txt").exists());
+    let mut s = String::new();
+    f.read_to_string(&mut s).unwrap();
+    assert_eq!(s, "keep me\n");
+    drop(f);
+
+    // Truncate, chmod, empty folders, refusals.
+    std::fs::write(m.join("t"), b"abcdef").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(m.join("t"))
+        .unwrap()
+        .set_len(2)
+        .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(m.join("t"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(std::fs::metadata(m.join("t")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    std::fs::create_dir(m.join("empty")).unwrap();
+    std::fs::remove_dir(m.join("empty")).unwrap();
+    assert!(std::fs::remove_dir(m.join("notes")).is_err(), "not empty");
+    assert!(std::os::unix::fs::symlink("t", m.join("link")).is_err());
+    assert!(std::fs::hard_link(m.join("t"), m.join("t2")).is_err());
+
+    // Folder rename, file by file.
+    std::fs::rename(m.join("notes"), m.join("journal")).unwrap();
+
+    // Nothing in plaintext reached the vault directory.
+    let raw = all_bytes(&e.dir.join("s"));
+    assert!(!raw.windows(marker.len()).any(|w| w == marker), "plaintext in the vault");
+
+    // A graceful unmount, then everything is there for the CLI.
+    let o = e.vault(&["unmount", "m"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(wait_unmounted(&m, Duration::from_secs(5)));
+    let list = String::from_utf8(e.vault(&["list"]).stdout).unwrap();
+    let mut names: Vec<&str> = list.lines().filter_map(|l| l.split("  ").last()).collect();
+    names.sort();
+    assert_eq!(names, ["doc.txt", "journal/a.txt", "journal/big.bin", "t"], "{list}");
+    assert_eq!(get(&e, "doc.txt"), b"version two\n");
+    assert_eq!(get(&e, "journal/a.txt"), b"PLAINTEXT-MARKER-6c1f+more");
+    assert_eq!(get(&e, "journal/big.bin"), big2);
+    assert_eq!(get(&e, "t"), b"ab");
+
+    // And again through a new mount.
+    assert!(e.vault(&["mount", "m"]).status.success());
+    assert_eq!(std::fs::read(m.join("journal/big.bin")).unwrap(), big2);
+    assert!(e.vault(&["unmount", "m"]).status.success());
+    assert!(wait_unmounted(&m, Duration::from_secs(5)));
+}
+
+#[test]
+fn emergency_loses_only_uncommitted_writes() {
+    use std::io::Write;
+    if !fuse_available() {
+        return common::skip("FUSE is not available");
+    }
+    let e = Env::new("lose");
+    std::fs::write(e.dir.join("f"), b"committed").unwrap();
+    assert!(e.vault(&["add", "f"]).status.success());
+    assert!(e.vault(&["mount", "m"]).status.success());
+    let mut f = std::fs::OpenOptions::new().write(true).open(e.m().join("f")).unwrap();
+    f.write_all(b"half-written").unwrap();
+    // No close, flush or fsync: the write is uncommitted when access ends.
+    // Over the socket directly: a child process would inherit `f` and
+    // close it at exec, and every close() commits (as POSIX close does).
+    let reply = vault::mount::control(&std::fs::canonicalize(e.m()).unwrap(), "emergency").unwrap();
+    assert_eq!(reply, "ok");
+    drop(f);
+    assert!(wait_unmounted(&e.m(), Duration::from_secs(5)));
+    assert_eq!(get(&e, "f"), b"committed");
+    // The vault is not left locked.
+    assert!(e.vault(&["list"]).status.success());
 }
 
 #[test]

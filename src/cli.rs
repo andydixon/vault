@@ -55,11 +55,12 @@ pub const USAGE: &str = "Usage:
     [--idle]                        (default 5m), so commands skip asking;
                                     with --idle, DURATION since last used
     vault lock                      forget it now
-    vault mount DIR                 mount the vault read-only at the empty
-    [--for DURATION | --no-expiry]  directory DIR (Linux); it locks itself
-    [--idle-timeout DURATION]       after DURATION (default 1h), after
-    [--max-life DURATION]           --idle-timeout without use, or when the
-    [--lock-on-sleep=false]         computer sleeps; --max-life caps extensions
+    vault mount DIR                 mount the vault at the empty directory
+    [--for DURATION | --no-expiry]  DIR (Linux), writable unless --read-only;
+    [--idle-timeout DURATION]       it locks itself after DURATION (default
+    [--max-life DURATION]           1h), after --idle-timeout without use,
+    [--lock-on-sleep=false]         or when the computer sleeps; --max-life
+    [--read-only]                   caps extensions
     vault mounts                    list mounted vaults and their time left
     vault extend DIR --for DURATION add time to a mount's countdown
     vault unmount DIR|--all         unmount; fails while files are open
@@ -133,6 +134,7 @@ struct Flags {
     lock_on_sleep: Option<bool>,
     emergency: bool,
     all: bool,
+    read_only: bool,
 }
 
 enum FlagKind {
@@ -144,7 +146,7 @@ enum FlagKind {
 fn flag_kind(name: &str) -> Option<FlagKind> {
     Some(match name {
         "key" | "vault" | "o" | "filler" | "workers" | "max-bytes" | "max-pages" => FlagKind::Str,
-        "yes" | "idle" | "r" | "f" | "rf" | "fr" | "no-expiry" | "lock-on-sleep" | "emergency" | "all" => FlagKind::Bool,
+        "yes" | "idle" | "r" | "f" | "rf" | "fr" | "no-expiry" | "lock-on-sleep" | "emergency" | "all" | "read-only" => FlagKind::Bool,
         "for" | "timeout" | "idle-timeout" | "max-life" => FlagKind::Dur,
         _ => return None,
     })
@@ -171,6 +173,7 @@ impl Flags {
                     "no-expiry" => &mut self.no_expiry,
                     "emergency" => &mut self.emergency,
                     "all" => &mut self.all,
+                    "read-only" => &mut self.read_only,
                     "yes" => &mut self.yes,
                     "idle" => &mut self.idle,
                     "r" => &mut self.r,
@@ -769,11 +772,12 @@ mod mounts {
         let (key, dir) = (ctx.key()?, ctx.vault_dir()?);
         mount::check_mountpoint(mnt, &dir, &key)?;
         let id = key_identity(&key)?;
-        let hidden = mount::start(&dir, mnt, &id, &policy)?;
+        let hidden = mount::start(&dir, mnt, &id, &policy, !f.read_only)?;
         id.close();
+        let how = if f.read_only { "read-only" } else { "writable" };
         match ttl.or(policy.max_life) {
-            Some(d) => say!("mounted read-only at {}; locks in {}", mnt.display(), util::format_duration(d)),
-            None => say!("mounted read-only at {}; no countdown", mnt.display()),
+            Some(d) => say!("mounted {how} at {}; locks in {}", mnt.display(), util::format_duration(d)),
+            None => say!("mounted {how} at {}; no countdown", mnt.display()),
         }
         if hidden > 0 {
             say!("warning: {hidden} files are not shown because a folder has the same name; vault get still reaches them");
@@ -784,9 +788,16 @@ mod mounts {
     pub fn list() -> Result<Vec<String>> {
         Ok(mount::list()?
             .into_iter()
-            .map(|s| match s.left {
-                Some(n) => format!("{}\t{} left", s.mountpoint.display(), util::format_duration(Duration::from_secs(n))),
-                None => format!("{}\tno countdown", s.mountpoint.display()),
+            .map(|s| {
+                let how = if s.writable { "writable" } else { "read-only" };
+                match s.left {
+                    Some(n) => format!(
+                        "{}\t{how}\t{} left",
+                        s.mountpoint.display(),
+                        util::format_duration(Duration::from_secs(n))
+                    ),
+                    None => format!("{}\t{how}\tno countdown", s.mountpoint.display()),
+                }
             })
             .collect())
     }

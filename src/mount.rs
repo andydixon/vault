@@ -33,12 +33,12 @@
 use crate::error::{Error, Result};
 use crate::session::{Policy, Reason, Session};
 use crate::store::{MARKER_CONTENT, MARKER_NAME, Store};
-use crate::vfs::{Node, Reader, Tree};
+use crate::vfs::{Attr, E, R, Vfs};
 use std::ffi::OsStr;
 use std::io::{BufRead, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const MOUNT_CMD: &str = "__mount";
@@ -57,21 +57,31 @@ pub fn socket_path(mnt: &Path) -> Result<PathBuf> {
     Ok(crate::agent::runtime_dir()?.join(format!("mount-{}", crate::store::hex(&sum[..8]))))
 }
 
-fn encode(p: &Policy) -> String {
+fn encode(p: &Policy, writable: bool) -> String {
     let n = |d: Option<Duration>| d.map_or(0, |d| d.as_nanos() as u64);
-    format!("{},{},{},{}", n(p.ttl), n(p.idle), n(p.max_life), p.lock_on_sleep as u8)
+    format!(
+        "{},{},{},{},{}",
+        n(p.ttl),
+        n(p.idle),
+        n(p.max_life),
+        p.lock_on_sleep as u8,
+        writable as u8
+    )
 }
 
-fn decode(s: &str) -> Option<Policy> {
+fn decode(s: &str) -> Option<(Policy, bool)> {
     let v: Vec<u64> = s.split(',').map(|x| x.parse().ok()).collect::<Option<_>>()?;
     let d = |n: u64| (n > 0).then(|| Duration::from_nanos(n));
     match v[..] {
-        [t, i, m, s @ 0..=1] => Some(Policy {
-            ttl: d(t),
-            idle: d(i),
-            max_life: d(m),
-            lock_on_sleep: s == 1,
-        }),
+        [t, i, m, s @ 0..=1, w @ 0..=1] => Some((
+            Policy {
+                ttl: d(t),
+                idle: d(i),
+                max_life: d(m),
+                lock_on_sleep: s == 1,
+            },
+            w == 1,
+        )),
         _ => None,
     }
 }
@@ -97,7 +107,7 @@ pub fn check_mountpoint(mnt: &Path, vault: &Path, key: &Path) -> Result<()> {
 
 /// Starts a worker serving `vault` at `mnt`; returns how many files are
 /// hidden by a folder of the same name.
-pub fn start(vault: &Path, mnt: &Path, id: &crate::crypto::kem::Identity, policy: &Policy) -> Result<usize> {
+pub fn start(vault: &Path, mnt: &Path, id: &crate::crypto::kem::Identity, policy: &Policy, writable: bool) -> Result<usize> {
     let sock = socket_path(mnt)?;
     if UnixStream::connect(&sock).is_ok() {
         crate::bail!("{} is already mounted", mnt.display());
@@ -105,7 +115,11 @@ pub fn start(vault: &Path, mnt: &Path, id: &crate::crypto::kem::Identity, policy
     let exe = std::env::current_exe().map_err(|e| Error::new(format!("cannot find this executable: {}", crate::util::io_reason(&e))))?;
     let abs = |p: &Path| crate::agent::go_abs(p).map_err(|e| Error::io("abs", p, &e));
     let mut c = std::process::Command::new(exe);
-    c.arg(MOUNT_CMD).arg(abs(vault)?).arg(abs(mnt)?).arg(&sock).arg(encode(policy));
+    c.arg(MOUNT_CMD)
+        .arg(abs(vault)?)
+        .arg(abs(mnt)?)
+        .arg(&sock)
+        .arg(encode(policy, writable));
     for v in SECRETS {
         c.env_remove(v);
     }
@@ -162,18 +176,20 @@ pub struct Status {
     pub left: Option<u64>,
     pub idle: Option<u64>,
     pub lock_on_sleep: bool,
+    pub writable: bool,
 }
 
 impl Status {
     fn parse(s: &str) -> Option<Status> {
         let f: Vec<&str> = s.split('\t').collect();
-        let [m, left, idle, sleep] = f[..] else { return None };
+        let [m, left, idle, sleep, rw] = f[..] else { return None };
         let n = |v: &str| if v == "-" { Some(None) } else { v.parse().ok().map(Some) };
         Some(Status {
             mountpoint: PathBuf::from(m),
             left: n(left)?,
             idle: n(idle)?,
             lock_on_sleep: sleep == "1",
+            writable: rw == "1",
         })
     }
 }
@@ -212,79 +228,173 @@ fn unmount(mnt: &Path, lazy: bool) -> bool {
 }
 
 struct Fs {
-    tree: Tree,
-    reader: Arc<Reader>,
+    vfs: Arc<Mutex<Vfs>>,
     session: Arc<Session>,
+    vault: PathBuf,
     uid: u32,
     gid: u32,
 }
 
 const TTL: Duration = Duration::from_secs(1);
 
+fn errno(e: E) -> fuser::Errno {
+    use fuser::Errno as N;
+    match e {
+        E::NotFound => N::ENOENT,
+        E::Exists => N::EEXIST,
+        E::NotDir => N::ENOTDIR,
+        E::IsDir => N::EISDIR,
+        E::NotEmpty => N::ENOTEMPTY,
+        E::Invalid => N::EINVAL,
+        E::NameTooLong => N::ENAMETOOLONG,
+        E::ReadOnly => N::EROFS,
+        E::NoSpace => N::ENOSPC,
+        E::TooBig => N::EFBIG,
+        E::Io => N::EIO,
+    }
+}
+
 impl Fs {
-    fn attr(&self, ino: u64) -> Option<fuser::FileAttr> {
-        let (kind, size, perm, mtime) = match self.tree.node(ino)? {
-            Node::Dir { .. } => (fuser::FileType::Directory, 0, 0o555, std::time::UNIX_EPOCH),
-            Node::File { rec, .. } => (
-                fuser::FileType::RegularFile,
-                rec.size,
-                (rec.mode & 0o555) as u16,
-                rec.modified.to_system(),
-            ),
+    fn file_attr(&self, ino: u64, a: Attr) -> fuser::FileAttr {
+        let kind = if a.dir {
+            fuser::FileType::Directory
+        } else {
+            fuser::FileType::RegularFile
         };
-        Some(fuser::FileAttr {
+        fuser::FileAttr {
             ino: fuser::INodeNo(ino),
-            size,
-            blocks: size.div_ceil(512),
-            atime: mtime,
-            mtime,
-            ctime: mtime,
-            crtime: mtime,
+            size: a.size,
+            blocks: a.size.div_ceil(512),
+            atime: a.mtime,
+            mtime: a.mtime,
+            ctime: a.mtime,
+            crtime: a.mtime,
             kind,
-            perm,
-            nlink: if kind == fuser::FileType::Directory { 2 } else { 1 },
+            perm: a.mode as u16,
+            nlink: if a.dir { 2 } else { 1 },
             uid: self.uid,
             gid: self.gid,
             rdev: 0,
             blksize: 4096,
             flags: 0,
-        })
+        }
     }
 
-    fn admit(&self) -> std::result::Result<(), fuser::Errno> {
-        self.session.admit().map_err(|_| fuser::Errno::EACCES)
+    /// Runs `f` on the filesystem if the session admits the request.
+    fn with<T>(&self, f: impl FnOnce(&mut Vfs) -> R<T>) -> std::result::Result<T, fuser::Errno> {
+        self.session.admit().map_err(|_| fuser::Errno::EACCES)?;
+        let mut v = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
+        let r = f(&mut v).map_err(errno)?;
+        // Checked again: nothing is returned after the session ends.
+        self.session.admit().map_err(|_| fuser::Errno::EACCES)?;
+        Ok(r)
+    }
+
+    fn live(&self) -> impl Fn() -> bool + '_ {
+        || self.session.check().is_none()
+    }
+
+    fn name(n: &OsStr) -> std::result::Result<&str, fuser::Errno> {
+        n.to_str().ok_or(fuser::Errno::EINVAL)
+    }
+
+    fn entry(&self, ino: u64, reply: fuser::ReplyEntry) {
+        match self.with(|v| v.attr(ino)) {
+            Ok(a) => reply.entry(&TTL, &self.file_attr(ino, a), fuser::Generation(0)),
+            Err(e) => reply.error(e),
+        }
     }
 }
 
 impl fuser::Filesystem for Fs {
+    fn destroy(&mut self) {
+        // Unmounted normally: commit what is left, if the session still allows it.
+        let live = || self.session.check().is_none();
+        let _ = self.vfs.lock().unwrap_or_else(|e| e.into_inner()).commit_all(&live);
+    }
+
     fn lookup(&self, _: &fuser::Request, parent: fuser::INodeNo, name: &OsStr, reply: fuser::ReplyEntry) {
-        if let Err(e) = self.admit() {
-            return reply.error(e);
-        }
-        match name.to_str().and_then(|n| self.tree.lookup(parent.0, n)).and_then(|i| self.attr(i)) {
-            Some(a) => reply.entry(&TTL, &a, fuser::Generation(0)),
-            None => reply.error(fuser::Errno::ENOENT),
+        match Self::name(name).and_then(|n| self.with(|v| v.lookup(parent.0, n))) {
+            Ok(ino) => self.entry(ino, reply),
+            Err(e) => reply.error(e),
         }
     }
 
     fn getattr(&self, _: &fuser::Request, ino: fuser::INodeNo, _: Option<fuser::FileHandle>, reply: fuser::ReplyAttr) {
-        if let Err(e) = self.admit() {
-            return reply.error(e);
-        }
-        match self.attr(ino.0) {
-            Some(a) => reply.attr(&TTL, &a),
-            None => reply.error(fuser::Errno::ENOENT),
+        match self.with(|v| v.attr(ino.0)) {
+            Ok(a) => reply.attr(&TTL, &self.file_attr(ino.0, a)),
+            Err(e) => reply.error(e),
         }
     }
 
-    fn open(&self, _: &fuser::Request, ino: fuser::INodeNo, _: fuser::OpenFlags, _: bool, reply: fuser::ReplyOpen) {
-        if let Err(e) = self.admit() {
-            return reply.error(e);
+    fn setattr(
+        &self,
+        _: &fuser::Request,
+        ino: fuser::INodeNo,
+        mode: Option<u32>,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        size: Option<u64>,
+        _: Option<fuser::TimeOrNow>,
+        mtime: Option<fuser::TimeOrNow>,
+        _: Option<std::time::SystemTime>,
+        _: Option<fuser::FileHandle>,
+        _: Option<std::time::SystemTime>,
+        _: Option<std::time::SystemTime>,
+        _: Option<std::time::SystemTime>,
+        _: Option<fuser::BsdFileFlags>,
+        _: bool,
+        reply: fuser::ReplyAttr,
+    ) {
+        if uid.is_some_and(|u| u != self.uid) || gid.is_some_and(|g| g != self.gid) {
+            return reply.error(fuser::Errno::EPERM);
         }
-        match self.tree.node(ino.0) {
-            Some(Node::File { .. }) => reply.opened(fuser::FileHandle(0), fuser::FopenFlags::FOPEN_DIRECT_IO),
-            Some(Node::Dir { .. }) => reply.error(fuser::Errno::EISDIR),
-            None => reply.error(fuser::Errno::ENOENT),
+        let mtime = mtime.map(|t| match t {
+            fuser::TimeOrNow::SpecificTime(t) => t,
+            fuser::TimeOrNow::Now => std::time::SystemTime::now(),
+        });
+        match self.with(|v| v.setattr(ino.0, size, mode, mtime)) {
+            Ok(a) => reply.attr(&TTL, &self.file_attr(ino.0, a)),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn open(&self, _: &fuser::Request, ino: fuser::INodeNo, flags: fuser::OpenFlags, _: bool, reply: fuser::ReplyOpen) {
+        let write = !matches!(flags.acc_mode(), fuser::OpenAccMode::O_RDONLY);
+        let trunc = flags.0 & rustix::fs::OFlags::TRUNC.bits() as i32 != 0;
+        match self.with(|v| v.open(ino.0, write, trunc)) {
+            Ok(fh) => reply.opened(fuser::FileHandle(fh), fuser::FopenFlags::FOPEN_DIRECT_IO),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn create(
+        &self,
+        _: &fuser::Request,
+        parent: fuser::INodeNo,
+        name: &OsStr,
+        mode: u32,
+        umask: u32,
+        _: i32,
+        _: bool,
+        _: fuser::Owner,
+        reply: fuser::ReplyCreate,
+    ) {
+        let r = Self::name(name).and_then(|n| {
+            self.with(|v| {
+                let (ino, fh) = v.create(parent.0, n, mode & !umask)?;
+                Ok((ino, fh, v.attr(ino)?))
+            })
+        });
+        match r {
+            Ok((ino, fh, a)) => reply.created(
+                &TTL,
+                &self.file_attr(ino, a),
+                fuser::Generation(0),
+                fuser::FileHandle(fh),
+                fuser::FopenFlags::FOPEN_DIRECT_IO,
+            ),
+            Err(e) => reply.error(e),
         }
     }
 
@@ -299,45 +409,83 @@ impl fuser::Filesystem for Fs {
         _: Option<fuser::LockOwner>,
         reply: fuser::ReplyData,
     ) {
-        if let Err(e) = self.admit() {
-            return reply.error(e);
+        match self.with(|v| v.read(ino.0, offset, size)) {
+            Ok(data) => reply.data(&data),
+            Err(e) => reply.error(e),
         }
-        let Some(Node::File { rec, .. }) = self.tree.node(ino.0) else {
-            return reply.error(fuser::Errno::ENOENT);
-        };
-        match self.reader.read(rec, offset, size) {
-            // Admitted again: nothing is published after the session ends.
-            Ok(data) => match self.admit() {
-                Ok(()) => reply.data(&data),
-                Err(e) => reply.error(e),
-            },
-            Err(_) => reply.error(fuser::Errno::EIO),
+    }
+
+    fn write(
+        &self,
+        _: &fuser::Request,
+        ino: fuser::INodeNo,
+        _: fuser::FileHandle,
+        offset: u64,
+        data: &[u8],
+        _: fuser::WriteFlags,
+        _: fuser::OpenFlags,
+        _: Option<fuser::LockOwner>,
+        reply: fuser::ReplyWrite,
+    ) {
+        match self.with(|v| v.write(ino.0, offset, data)) {
+            Ok(n) => reply.written(n),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn flush(&self, _: &fuser::Request, ino: fuser::INodeNo, _: fuser::FileHandle, _: fuser::LockOwner, reply: fuser::ReplyEmpty) {
+        let live = self.live();
+        match self.with(|v| v.commit(ino.0, &live)) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn fsync(&self, _: &fuser::Request, ino: fuser::INodeNo, _: fuser::FileHandle, _: bool, reply: fuser::ReplyEmpty) {
+        let live = self.live();
+        match self.with(|v| v.commit(ino.0, &live)) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn release(
+        &self,
+        _: &fuser::Request,
+        _: fuser::INodeNo,
+        fh: fuser::FileHandle,
+        _: fuser::OpenFlags,
+        _: Option<fuser::LockOwner>,
+        _: bool,
+        reply: fuser::ReplyEmpty,
+    ) {
+        // Not admitted: a handle must close even after the session ends,
+        // but nothing commits then (`live` says no).
+        let live = self.live();
+        let r = self.vfs.lock().unwrap_or_else(|e| e.into_inner()).release(fh.0, &live);
+        match r {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(errno(e)),
         }
     }
 
     fn opendir(&self, _: &fuser::Request, ino: fuser::INodeNo, _: fuser::OpenFlags, reply: fuser::ReplyOpen) {
-        if let Err(e) = self.admit() {
-            return reply.error(e);
-        }
-        match self.tree.children(ino.0) {
-            Some(_) => reply.opened(fuser::FileHandle(0), fuser::FopenFlags::empty()),
-            None => reply.error(fuser::Errno::ENOTDIR),
+        match self.with(|v| v.entries(ino.0).map(|_| ())) {
+            Ok(()) => reply.opened(fuser::FileHandle(0), fuser::FopenFlags::empty()),
+            Err(e) => reply.error(e),
         }
     }
 
     fn readdir(&self, _: &fuser::Request, ino: fuser::INodeNo, _: fuser::FileHandle, offset: u64, mut reply: fuser::ReplyDirectory) {
-        if let Err(e) = self.admit() {
-            return reply.error(e);
-        }
-        let (Some(children), Some(Node::Dir { parent, .. })) = (self.tree.children(ino.0), self.tree.node(ino.0)) else {
-            return reply.error(fuser::Errno::ENOTDIR);
+        let entries = match self.with(|v| v.entries(ino.0)) {
+            Ok(e) => e,
+            Err(e) => return reply.error(e),
         };
-        let dots = [(ino.0, "."), (*parent, "..")].into_iter();
-        let entries = dots.chain(children.iter().map(|(n, &i)| (i, n.as_str())));
-        for (k, (i, name)) in entries.enumerate().skip(offset as usize) {
-            let kind = match self.tree.node(i) {
-                Some(Node::File { .. }) => fuser::FileType::RegularFile,
-                _ => fuser::FileType::Directory,
+        for (k, (i, name, dir)) in entries.into_iter().enumerate().skip(offset as usize) {
+            let kind = if dir {
+                fuser::FileType::Directory
+            } else {
+                fuser::FileType::RegularFile
             };
             if reply.add(fuser::INodeNo(i), k as u64 + 1, kind, name) {
                 break;
@@ -346,11 +494,79 @@ impl fuser::Filesystem for Fs {
         reply.ok();
     }
 
-    fn statfs(&self, _: &fuser::Request, _: fuser::INodeNo, reply: fuser::ReplyStatfs) {
-        if let Err(e) = self.admit() {
-            return reply.error(e);
+    fn mkdir(&self, _: &fuser::Request, parent: fuser::INodeNo, name: &OsStr, _: u32, _: u32, _: fuser::Owner, reply: fuser::ReplyEntry) {
+        match Self::name(name).and_then(|n| self.with(|v| v.mkdir(parent.0, n))) {
+            Ok(ino) => self.entry(ino, reply),
+            Err(e) => reply.error(e),
         }
-        reply.statfs(0, 0, 0, self.tree.len() as u64, 0, 4096, 255, 4096);
+    }
+
+    fn unlink(&self, _: &fuser::Request, parent: fuser::INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
+        match Self::name(name).and_then(|n| self.with(|v| v.unlink(parent.0, n))) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn rmdir(&self, _: &fuser::Request, parent: fuser::INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
+        match Self::name(name).and_then(|n| self.with(|v| v.rmdir(parent.0, n))) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn rename(
+        &self,
+        _: &fuser::Request,
+        parent: fuser::INodeNo,
+        name: &OsStr,
+        newparent: fuser::INodeNo,
+        newname: &OsStr,
+        flags: fuser::RenameFlags,
+        _: Option<fuser::Owner>,
+        reply: fuser::ReplyEmpty,
+    ) {
+        // Exchanging two names cannot be done atomically in this format.
+        if flags.intersects(fuser::RenameFlags::RENAME_EXCHANGE | fuser::RenameFlags::RENAME_WHITEOUT) {
+            return reply.error(fuser::Errno::EINVAL);
+        }
+        let noreplace = flags.contains(fuser::RenameFlags::RENAME_NOREPLACE);
+        let r = Self::name(name)
+            .and_then(|a| Self::name(newname).map(|b| (a, b)))
+            .and_then(|(a, b)| self.with(|v| v.rename(parent.0, a, newparent.0, b, noreplace)));
+        match r {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn symlink(&self, _: &fuser::Request, _: fuser::INodeNo, _: &OsStr, _: &Path, _: fuser::Owner, reply: fuser::ReplyEntry) {
+        reply.error(fuser::Errno::EPERM);
+    }
+
+    fn link(&self, _: &fuser::Request, _: fuser::INodeNo, _: fuser::INodeNo, _: &OsStr, reply: fuser::ReplyEntry) {
+        reply.error(fuser::Errno::EPERM);
+    }
+
+    fn statfs(&self, _: &fuser::Request, _: fuser::INodeNo, reply: fuser::ReplyStatfs) {
+        let files = match self.with(|v| Ok(v.file_count())) {
+            Ok(n) => n,
+            Err(e) => return reply.error(e),
+        };
+        // Capacity is that of the storage holding the vault.
+        match rustix::fs::statvfs(&self.vault) {
+            Ok(s) => reply.statfs(
+                s.f_blocks * s.f_frsize / 4096,
+                s.f_bfree * s.f_frsize / 4096,
+                s.f_bavail * s.f_frsize / 4096,
+                files,
+                s.f_ffree,
+                4096,
+                255,
+                4096,
+            ),
+            Err(_) => reply.statfs(0, 0, 0, files, 0, 4096, 255, 4096),
+        }
     }
 }
 
@@ -375,15 +591,16 @@ pub fn run(vault: &Path, mnt: &Path, sock: &Path, policy: &str) -> i32 {
 
 fn serve(vault: &Path, mnt: &Path, sock: &Path, policy: &str, report: &dyn Fn(&str)) -> Result<()> {
     use crate::platform::memory::{LockedBuf, harden_process};
-    let policy = decode(policy).ok_or("bad mount policy")?;
+    let (policy, writable) = decode(policy).ok_or("bad mount policy")?;
     // Out of the caller's session, so closing its terminal does not end us.
     let _ = rustix::process::setsid();
     if std::fs::read(vault.join(MARKER_NAME)).ok().as_deref() != Some(MARKER_CONTENT) {
         crate::bail!("{} is not a vault; run vault init", vault.display());
     }
-    // Before the key: a busy vault is refused, never waited for.
+    // Before the key: a busy vault is refused, never waited for. Writable
+    // mounts hold it exclusively, so no other vault command runs meanwhile.
     let lock_path = vault.join(crate::platform::lock::LOCK_NAME);
-    let _lock = crate::platform::lock::acquire(&lock_path, false, &mut || {
+    let _lock = crate::platform::lock::acquire(&lock_path, writable, &mut || {
         report("the vault is being changed by another vault command; try again when it finishes");
         std::process::exit(1);
     })
@@ -403,9 +620,16 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, policy: &str, report: &dyn Fn(&s
         id,
         Arc::new(crate::pipeline::Pool::new(crate::pipeline::Pool::default_workers())),
     )?;
-    let tree = Tree::build(store.catalogue()?.into_current());
-    let hidden = tree.hidden;
-    let reader = Arc::new(Reader::new(store, CACHE_OBJECTS));
+    let cat = store.catalogue()?;
+    let vfs = Vfs::new(store, cat, CACHE_OBJECTS, writable);
+    let hidden = vfs.hidden;
+    let vfs = Arc::new(Mutex::new(vfs));
+    // Drops decrypted data without waiting for a request in progress.
+    let clear = |v: &Mutex<Vfs>| {
+        if let Ok(mut v) = v.try_lock() {
+            v.clear();
+        }
+    };
 
     if UnixStream::connect(sock).is_ok() {
         crate::bail!("{} is already mounted", mnt.display());
@@ -417,9 +641,9 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, policy: &str, report: &dyn Fn(&s
         std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600)).map_err(|e| Error::io("chmod", sock, &e))?;
     }
     let fs = Fs {
-        tree,
-        reader: Arc::clone(&reader),
+        vfs: Arc::clone(&vfs),
         session: Arc::clone(&session),
+        vault: vault.to_path_buf(),
         uid: rustix::process::getuid().as_raw(),
         gid: rustix::process::getgid().as_raw(),
     };
@@ -427,7 +651,7 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, policy: &str, report: &dyn Fn(&s
     config.mount_options = vec![
         fuser::MountOption::FSName("vault".into()),
         fuser::MountOption::Subtype("vault".into()),
-        fuser::MountOption::RO,
+        if writable { fuser::MountOption::RW } else { fuser::MountOption::RO },
         fuser::MountOption::NoSuid,
         fuser::MountOption::NoDev,
         fuser::MountOption::NoAtime,
@@ -445,7 +669,7 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, policy: &str, report: &dyn Fn(&s
     let end = |reason: Reason| -> Result<()> {
         // Revoke first: from here every request is refused.
         session.revoke(reason);
-        reader.clear();
+        clear(&vfs);
         unmount(mnt, true);
         let _ = std::fs::remove_file(sock);
         // Exiting closes the FUSE connection even if files are still open.
@@ -477,7 +701,12 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, policy: &str, report: &dyn Fn(&s
             ["status"] => {
                 let left = session.remaining().map_or("-".to_string(), |d| d.as_secs().to_string());
                 let idle = policy.idle.map_or("-".to_string(), |d| d.as_secs().to_string());
-                reply(&format!("ok {}\t{left}\t{idle}\t{}", mnt.display(), policy.lock_on_sleep as u8));
+                reply(&format!(
+                    "ok {}\t{left}\t{idle}\t{}\t{}",
+                    mnt.display(),
+                    policy.lock_on_sleep as u8,
+                    writable as u8
+                ));
             }
             ["extend", secs] => match secs.parse::<u64>() {
                 Ok(s) if s > 0 => match session.extend(Duration::from_secs(s)) {
@@ -488,14 +717,14 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, policy: &str, report: &dyn Fn(&s
             },
             ["lock"] => {
                 if unmount(mnt, false) {
+                    // Unmounted: the session thread commits what is left
+                    // (destroy), then ends; the store and key are dropped
+                    // (and cleared) with the filesystem. Then revoke.
+                    let _ = bg.join();
                     session.revoke(Reason::Locked);
-                    reader.clear();
                     let _ = std::fs::remove_file(sock);
                     reply("ok");
                     drop(c);
-                    // Unmounted: the session thread ends; the store and key
-                    // are dropped (and cleared) with the filesystem.
-                    let _ = bg.join();
                     return Ok(());
                 }
                 reply("error files are open in the mount; close them, or use vault unmount --emergency");
@@ -503,7 +732,7 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, policy: &str, report: &dyn Fn(&s
             ["emergency"] => {
                 // Revoked before the reply, so nothing is served after it.
                 session.revoke(Reason::Emergency);
-                reader.clear();
+                clear(&vfs);
                 reply("ok");
                 drop(c);
                 return end(Reason::Emergency);
@@ -539,23 +768,23 @@ mod tests {
             max_life: Some(Duration::from_millis(1500)),
             lock_on_sleep: true,
         };
-        assert_eq!(decode(&encode(&p)), Some(p));
-        assert_eq!(decode(&encode(&Policy::default())), Some(Policy::default()));
-        for bad in ["", "1,2,3", "1,2,3,2", "a,0,0,0", "1,2,3,4,5"] {
+        assert_eq!(decode(&encode(&p, true)), Some((p, true)));
+        assert_eq!(decode(&encode(&Policy::default(), false)), Some((Policy::default(), false)));
+        for bad in ["", "1,2,3", "1,2,3,1", "1,2,3,2,0", "a,0,0,0,0", "1,2,3,1,2", "1,2,3,1,0,6"] {
             assert_eq!(decode(bad), None, "{bad:?}");
         }
     }
 
     #[test]
     fn status_parses() {
-        let s = Status::parse("/home/a/Private\t125\t-\t1").unwrap();
+        let s = Status::parse("/home/a/Private\t125\t-\t1\t1").unwrap();
         assert_eq!(
-            (s.mountpoint, s.left, s.idle, s.lock_on_sleep),
-            (PathBuf::from("/home/a/Private"), Some(125), None, true)
+            (s.mountpoint, s.left, s.idle, s.lock_on_sleep, s.writable),
+            (PathBuf::from("/home/a/Private"), Some(125), None, true, true)
         );
-        let s = Status::parse("/m\t-\t900\t0").unwrap();
-        assert_eq!((s.left, s.idle, s.lock_on_sleep), (None, Some(900), false));
-        for bad in ["/m", "/m\t1\t2", "/m\tx\t-\t1", "/m\t1\t-\t1\textra"] {
+        let s = Status::parse("/m\t-\t900\t0\t0").unwrap();
+        assert_eq!((s.left, s.idle, s.lock_on_sleep, s.writable), (None, Some(900), false, false));
+        for bad in ["/m", "/m\t1\t2\t1", "/m\tx\t-\t1\t1", "/m\t1\t-\t1\t1\textra"] {
             assert!(Status::parse(bad).is_none(), "{bad:?}");
         }
     }
