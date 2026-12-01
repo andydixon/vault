@@ -69,7 +69,7 @@ pub const USAGE: &str = "Usage:
     [--lock-on-screen-lock=false]   sleeps or its screen locks, at logout,
     [--require-device NAME]         or when the registered device is
     [--extend click|passphrase|never]  removed; --max-life caps extensions
-    [--cache N] [--read-only] [--forensic] [--log=true|false]
+    [--cache N|documents|photos|media] [--read-only] [--forensic] [--log=true|false]
     vault mounts [--json]           list mounted vaults and their time left
     vault status [--security] [--json]  mounts, the agent, and with
                                     --security each mount's protections
@@ -891,11 +891,8 @@ mod mounts {
                 parse_extend(s).ok_or_else(|| Error::new(format!("unknown extension rule {s:?}: click, passphrase or never")))?;
         }
         if let Some(c) = &f.cache {
-            o.cache = c
-                .parse()
-                .ok()
-                .filter(|&n: &usize| n <= 64)
-                .ok_or_else(|| Error::new("--cache needs a number of objects from 0 to 64"))?;
+            o.cache = crate::sentinel::parse_cache(c)
+                .ok_or_else(|| Error::new("--cache needs documents, photos, media or a number of objects from 0 to 64"))?;
         }
         if let Some(b) = f.log {
             o.log = b;

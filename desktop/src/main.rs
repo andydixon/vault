@@ -55,6 +55,15 @@ const COUNTDOWNS: [(&str, u64); 10] = [
     ("Custom…", 0),
 ];
 const CUSTOM: usize = COUNTDOWNS.len() - 1;
+/// Read cache by use: the profile's own size, or a preset
+/// (`vault::sentinel::CACHE_PRESETS`).
+const CACHE: [(&str, Option<&str>); 4] = [
+    ("Profile default", None),
+    ("Documents (8 MiB)", Some("documents")),
+    ("Photos (64 MiB)", Some("photos")),
+    ("Media (128 MiB)", Some("media")),
+];
+
 const IDLE: [(&str, u64); 5] = [
     ("Off", 0),
     ("5 minutes", 300),
@@ -137,6 +146,8 @@ struct Opts {
     read_only: bool,
     forensic: bool,
     device: Option<String>,
+    /// A `--cache` preset, or the profile's size.
+    cache: Option<&'static str>,
 }
 
 /// A USB device, attached or registered.
@@ -185,6 +196,9 @@ mod backend {
         }
         opts.forensic = o.forensic;
         opts.writable = !o.read_only && !o.forensic;
+        if let Some(c) = o.cache.and_then(vault::sentinel::parse_cache) {
+            opts.cache = c;
+        }
         #[cfg(not(target_os = "linux"))]
         if o.device.is_some() {
             return Err("Requiring a device is available on Linux only.".into());
@@ -369,6 +383,7 @@ struct App {
     read_only: bool,
     forensic: bool,
     device: Option<String>,
+    cache: usize,
     mounts: Arc<Mutex<Vec<Row>>>,
     task: Option<mpsc::Receiver<Result<String, String>>>,
     message: Option<Result<String, String>>,
@@ -500,6 +515,7 @@ impl App {
             read_only: false,
             forensic: false,
             device: None,
+            cache: 0,
             mounts,
             task: None,
             message: None,
@@ -609,6 +625,7 @@ impl App {
             read_only: self.read_only,
             forensic: self.forensic,
             device: self.device.clone(),
+            cache: CACHE[self.cache].1,
         };
         // Paths and preferences only.
         let _ = self.settings.save();
@@ -675,6 +692,15 @@ impl App {
                         .show_ui(ui, |ui| {
                             for (i, (name, _)) in IDLE.iter().enumerate() {
                                 ui.selectable_value(&mut self.idle, i, *name);
+                            }
+                        });
+                    ui.end_row();
+                    ui.label(theme::muted(ui, "Read cache"));
+                    egui::ComboBox::from_id_salt("cache")
+                        .selected_text(CACHE[self.cache].0)
+                        .show_ui(ui, |ui| {
+                            for (i, (name, _)) in CACHE.iter().enumerate() {
+                                ui.selectable_value(&mut self.cache, i, *name);
                             }
                         });
                     ui.end_row();

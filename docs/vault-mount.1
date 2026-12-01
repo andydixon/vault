@@ -22,7 +22,7 @@ vault-mount, vault-mounts, vault-extend, vault-unmount \- use the vault as a fol
 .RB [ \-\-extend
 .IR RULE ]
 .RB [ \-\-cache
-.IR N ]
+.IR N | PRESET ]
 .RB [ \-\-log=true|false ]
 .br
 .B vault mounts
@@ -171,8 +171,13 @@ Lock at once when the registered USB device NAME is removed (see
 .BI \-\-extend " click|passphrase|never"
 Whether \fBextend\fR needs nothing, the passphrase, or is refused.
 .TP
-.BI \-\-cache " N"
-Decrypted 4 MiB objects kept for reading, 0 to 64.
+.BI \-\-cache " N\fR|\fPPRESET"
+Decrypted 4 MiB objects kept for reading, 0 to 64, or a preset by use:
+\fBdocuments\fR (2, for occasional edits), \fBphotos\fR (16, for
+browsing) or \fBmedia\fR (32, for playing or copying large files). With
+room for two or more, a file read straight through has its next object
+decrypted ahead of the reader. More cache means more plaintext in memory
+for longer.
 .TP
 .B \-\-forensic
 Read-only, and nothing at all is written to the vault directory: no lock

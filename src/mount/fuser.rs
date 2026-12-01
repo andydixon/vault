@@ -184,7 +184,7 @@ impl fuser::Filesystem for Fs {
         _: Option<fuser::LockOwner>,
         reply: fuser::ReplyData,
     ) {
-        match self.with(|v| v.read(ino.0, offset, size)) {
+        match self.0.read(|_| Ok(ino.0), offset, size).map_err(refused) {
             Ok(data) => reply.data(&data),
             Err(e) => reply.error(e),
         }

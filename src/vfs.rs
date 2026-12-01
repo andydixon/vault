@@ -25,6 +25,11 @@
 //! through a small LRU of decrypted objects (zeroed on eviction). That is
 //! object-level integrity: each byte is proven to belong to this file at
 //! this offset, but the rest of the file is not checked, unlike `vault get`.
+//! [`Vfs::plan`] lets the adapter decrypt a committed object without
+//! holding the filesystem lock: the object is marked in flight, so other
+//! requests for it wait for that one decryption instead of repeating it,
+//! and requests for other data go on meanwhile. A file read straight
+//! through also gets its next object decrypted ahead of the reader.
 //!
 //! **Writes are copy-on-write.** The first change to a file starts a
 //! [`Draft`] under a fresh object seed. Changed objects are kept in memory
@@ -100,6 +105,36 @@ struct File {
     orphans: Vec<Record>,
     /// Deleted while open: reads go on (from `orphans`), nothing commits.
     unlinked: bool,
+    /// Where the last read ended: a read starting here is sequential.
+    next_read: u64,
+}
+
+/// A committed object to decrypt without holding the filesystem lock,
+/// into a buffer reserved for it; hand it back with [`Vfs::finish`].
+pub struct Fetch {
+    id: Id,
+    seed: ObjectSeed,
+    i: u64,
+    part: u64,
+    buf: SecretVec,
+    epoch: u64,
+}
+
+impl Fetch {
+    /// Decrypts and authenticates the object.
+    pub fn run(&mut self, store: &Store) -> crate::error::Result<()> {
+        store.object_into(&self.seed, self.i, self.part, &mut self.buf)
+    }
+}
+
+/// What [`Vfs::plan`] needs before a read can be answered.
+pub enum Plan {
+    /// The data, and perhaps the next object to decrypt ahead of the reader.
+    Ready(zeroize::Zeroizing<Vec<u8>>, Option<Fetch>),
+    /// Another request is decrypting what this one needs: plan again later.
+    Wait,
+    /// Run this, [`Vfs::finish`] it, then plan again.
+    Fetch(Fetch),
 }
 
 /// An uncommitted new version of one file. See the module documentation.
@@ -137,7 +172,7 @@ enum Src {
 }
 
 pub struct Vfs {
-    store: Store,
+    store: std::sync::Arc<Store>,
     cat: Catalogue,
     nodes: Vec<Option<Node>>,
     arena: SecureArena,
@@ -145,6 +180,11 @@ pub struct Vfs {
     work: SecretVec,
     cache: VecDeque<(Id, SecretVec)>,
     cache_cap: usize,
+    /// Objects being decrypted outside the lock; with the cache, never
+    /// more than `cache_cap` buffers.
+    inflight: std::collections::HashSet<Id>,
+    /// Bumped by [`Vfs::clear`]: a fetch started before then is dropped.
+    epoch: u64,
     dirty_cap: usize,
     /// Every dirty object, oldest first: (inode, object index).
     dirty_order: VecDeque<(u64, u64)>,
@@ -164,7 +204,7 @@ impl Vfs {
         let arena = SecureArena::new(cache + dirty + 1, crate::store::OBJECT_BUF)?;
         let work = SecretVec::in_slot(arena.alloc().expect("a fresh arena has slots"));
         let mut v = Vfs {
-            store,
+            store: std::sync::Arc::new(store),
             cat: Catalogue::default(),
             nodes: vec![Some(Node {
                 parent: ROOT,
@@ -175,6 +215,8 @@ impl Vfs {
             work,
             cache: VecDeque::new(),
             cache_cap: cache,
+            inflight: Default::default(),
+            epoch: 0,
             dirty_cap: dirty,
             dirty_order: VecDeque::new(),
             handles: HashMap::new(),
@@ -550,6 +592,105 @@ impl Vfs {
         Ok(out)
     }
 
+    /// The store, for running a [`Fetch`] without the lock.
+    pub fn store(&self) -> std::sync::Arc<Store> {
+        std::sync::Arc::clone(&self.store)
+    }
+
+    /// [`Vfs::read`], except that a committed object missing from the
+    /// cache is handed back as a [`Fetch`] rather than decrypted here, and
+    /// a sequential read asks for the file's next object ahead of time.
+    /// Files being changed, mounts without a cache and reads across two
+    /// objects are read here, as by [`Vfs::read`].
+    pub fn plan(&mut self, ino: u64, offset: u64, size: u32) -> R<Plan> {
+        let f = self.file(ino)?;
+        let sequential = f.next_read == offset;
+        let committed = match (&f.draft, self.record(ino)) {
+            (None, Some(r)) if self.cache_cap > 0 => Some((r.seed.duplicate(), r.size)),
+            _ => None,
+        };
+        let mut ahead = None;
+        if let Some((seed, len)) = committed {
+            let end = len.min(offset.saturating_add(size as u64));
+            if offset < end {
+                let (first, last) = (offset / CHUNK_DATA, (end - 1) / CHUNK_DATA);
+                if first != last {
+                    // Read below with every buffer available, so a small
+                    // cache cannot evict one half while getting the other.
+                    if !self.inflight.is_empty() {
+                        return Ok(Plan::Wait);
+                    }
+                } else {
+                    let id = seed.object_id(first);
+                    if self.inflight.contains(&id) {
+                        return Ok(Plan::Wait);
+                    }
+                    if !self.cache.iter().any(|(k, _)| *k == id) {
+                        if self.inflight.len() >= self.cache_cap {
+                            return Ok(Plan::Wait);
+                        }
+                        return Ok(Plan::Fetch(self.start(&seed, len, first)?));
+                    }
+                }
+                // Ahead only with room for two objects, so the one being
+                // read is never evicted to make room for the next.
+                let next = last + 1;
+                if sequential && self.cache_cap >= 2 && next * CHUNK_DATA < len && self.inflight.len() < self.cache_cap {
+                    let id = seed.object_id(next);
+                    if !self.inflight.contains(&id) && !self.cache.iter().any(|(k, _)| *k == id) {
+                        ahead = Some((seed, len, next));
+                    }
+                }
+            }
+        }
+        let data = self.read(ino, offset, size)?;
+        self.file_mut(ino)?.next_read = offset + data.len() as u64;
+        let ahead = match ahead {
+            Some((seed, len, i)) => self.start(&seed, len, i).ok(),
+            None => None,
+        };
+        Ok(Plan::Ready(data, ahead))
+    }
+
+    /// Reserves a buffer for object `i` of the committed version `seed`
+    /// (of `len` bytes) and marks it in flight.
+    fn start(&mut self, seed: &ObjectSeed, len: u64, i: u64) -> R<Fetch> {
+        let reuse = if self.cache.len() + self.inflight.len() >= self.cache_cap {
+            self.cache.pop_back().map(|(_, mut b)| {
+                b.clear();
+                b
+            })
+        } else {
+            None
+        };
+        let buf = match reuse {
+            Some(b) => b,
+            None => self.alloc()?,
+        };
+        let id = seed.object_id(i);
+        self.inflight.insert(id);
+        Ok(Fetch {
+            id,
+            seed: seed.duplicate(),
+            i,
+            part: part(len, i),
+            buf,
+            epoch: self.epoch,
+        })
+    }
+
+    /// Takes back a [`Fetch`]: cached if it `ok` decrypted and nothing was
+    /// cleared meanwhile, otherwise dropped (and so zeroed).
+    pub fn finish(&mut self, f: Fetch, ok: bool) {
+        self.inflight.remove(&f.id);
+        if ok && f.epoch == self.epoch {
+            while self.cache.len() >= self.cache_cap {
+                self.cache.pop_back();
+            }
+            self.cache.push_front((f.id, f.buf));
+        }
+    }
+
     /// Writes `data` at `offset`, extending the file as needed.
     pub fn write(&mut self, ino: u64, offset: u64, data: &[u8]) -> R<u32> {
         if !self.writable {
@@ -595,7 +736,7 @@ impl Vfs {
     fn parts(&mut self, ino: u64) -> (&Store, &mut SecretVec, &mut Draft) {
         let Vfs { store, nodes, work, .. } = self;
         match nodes[(ino - 1) as usize].as_mut().map(|n| &mut n.kind) {
-            Some(Kind::File(File { draft: Some(d), .. })) => (store, work, d),
+            Some(Kind::File(File { draft: Some(d), .. })) => (&**store, work, d),
             _ => unreachable!("no draft"),
         }
     }
@@ -997,6 +1138,7 @@ impl Vfs {
     }
 
     pub fn clear(&mut self) {
+        self.epoch += 1;
         self.cache.clear();
         self.work.clear();
         self.dirty_order.clear();

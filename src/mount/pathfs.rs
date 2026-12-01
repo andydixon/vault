@@ -104,10 +104,7 @@ impl Ops for PathFs {
     }
 
     fn read(&self, fh: u64, offset: u64, size: u32) -> R<zeroize::Zeroizing<Vec<u8>>> {
-        self.with(|v| {
-            let ino = by_handle(v, fh)?;
-            v.read(ino, offset, size)
-        })
+        self.0.read(|v| by_handle(v, fh), offset, size).map_err(fail)
     }
 
     fn write(&self, fh: u64, offset: u64, data: &[u8]) -> R<u32> {

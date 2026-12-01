@@ -20,8 +20,12 @@ kept in memory, with inode numbers valid for the session.
 ## Reads
 
 Only the 4 MiB objects a read touches are decrypted and authenticated,
-through an LRU cache of decrypted objects (`--cache N`; zeroed on
-eviction). Each byte is proven to belong to this file at this offset; the
+through an LRU cache of decrypted objects (`--cache N` or a preset;
+zeroed on eviction). A missing object is decrypted outside the filesystem
+lock and marked in flight meanwhile, so concurrent requests for it share
+one decryption; a sequential reader's next object is decrypted ahead on a
+separate thread. A decryption still in flight when the session is revoked
+is discarded on arrival, never cached. Each byte is proven to belong to this file at this offset; the
 rest of the file is not checked (use `vault verify` or `vault get` for
 that). The kernel page cache is off (direct I/O), so revocation also cuts
 off open files.

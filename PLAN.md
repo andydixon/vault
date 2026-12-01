@@ -83,8 +83,13 @@ collisions counted and reported (never silently hidden, never replaced),
 range reads via a bounded LRU of decrypted objects (zeroed on eviction and
 on revocation); writes (stage 6).
 
-Not started: persistent empty directories (needs format work), read-ahead
-tuning, request coalescing, cache profiles.
+Done: read-ahead of the next object for sequential readers, decryption
+outside the lock with shared in-flight objects (four request threads on
+the default Linux backend), `--cache` presets `documents`, `photos`,
+`media` (also in Vault Desktop). Tested: unit tests and concurrent readers
+on a real mount (both Linux backends); the speed-up is not measured.
+
+Not started: persistent empty directories (needs format work).
 
 ## Stage 5 — native mounts
 

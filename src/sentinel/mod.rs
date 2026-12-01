@@ -92,6 +92,18 @@ pub struct Options {
     pub log: bool,
 }
 
+/// `--cache` presets by use, in decrypted objects of up to 4 MiB.
+pub const CACHE_PRESETS: [(&str, usize); 3] = [("documents", 2), ("photos", 16), ("media", 32)];
+
+/// A `--cache` value: a preset's name or a number of objects up to 64.
+pub fn parse_cache(s: &str) -> Option<usize> {
+    CACHE_PRESETS
+        .iter()
+        .find(|(n, _)| *n == s)
+        .map(|&(_, c)| c)
+        .or_else(|| s.parse().ok().filter(|&n: &usize| n <= 64))
+}
+
 impl Options {
     /// The proposed defaults for `profile`. Standard keeps a one-hour
     /// countdown (the specification proposes eight): a longer default
@@ -304,6 +316,15 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_presets_and_numbers() {
+        assert_eq!(parse_cache("photos"), Some(16));
+        assert_eq!(parse_cache("0"), Some(0));
+        assert_eq!(parse_cache("64"), Some(64));
+        assert_eq!(parse_cache("65"), None);
+        assert_eq!(parse_cache("Media"), None);
+    }
 
     #[test]
     fn options_round_trip() {

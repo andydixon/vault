@@ -103,6 +103,27 @@ fn mount_read_and_revoke() {
     std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(4_194_250)).unwrap();
     f.read_exact(&mut buf).unwrap();
     assert_eq!(buf, body[4_194_250..4_194_350]);
+    // Several readers at once, straight through and backwards in 64 KiB
+    // steps: requests overlap in the worker, sharing decryptions.
+    let big = e.m().join("src/big");
+    std::thread::scope(|t| {
+        for k in 0..4 {
+            let (big, body) = (&big, &body);
+            t.spawn(move || {
+                if k % 2 == 0 {
+                    assert!(std::fs::read(big).unwrap() == *body, "reader {k}");
+                } else {
+                    use std::os::unix::fs::FileExt;
+                    let f = std::fs::File::open(big).unwrap();
+                    let mut buf = vec![0u8; 65536];
+                    for off in (0..body.len()).step_by(65536).rev() {
+                        let n = f.read_at(&mut buf, off as u64).unwrap();
+                        assert!(buf[..n] == body[off..off + n], "reader {k} at {off}");
+                    }
+                }
+            });
+        }
+    });
     assert!(std::fs::write(e.m().join("x"), b"no").is_err(), "read-only");
 
     // A writer cannot take the vault while it is mounted.
@@ -533,24 +554,29 @@ fn killed_worker_leaves_old_or_new_version() {
     let old: Vec<u8> = (0..9u32 << 20).map(|i| (i % 251) as u8).collect();
     let new: Vec<u8> = (0..9u32 << 20).map(|i| (i % 241) as u8 ^ 0x5a).collect();
     std::fs::write(e.dir.join("f.bin"), &old).unwrap();
+    std::fs::write(e.dir.join("new.bin"), &new).unwrap();
     assert!(e.vault(&["add", "f.bin"]).status.success());
     let mut saw = (0, 0);
     for delay_ms in [0u64, 20, 60, 120, 250, 500, 900] {
         assert!(e.vault(&["mount", "m"]).status.success(), "mount at {delay_ms} ms");
         let pid = worker_pid(&e).expect("worker");
-        let target = e.m().join("f.bin");
-        let body = new.clone();
-        let writer = std::thread::spawn(move || {
-            // Errors are expected once the worker is gone.
-            let _ = std::fs::write(&target, &body);
-        });
+        // A separate process: a descriptor opened in this one would be
+        // inherited by any child another test forks meanwhile, whose close
+        // at exec saves the partial file (docs/TRANSACTIONS.md, "Every
+        // close saves"). Its failure is expected once the worker is gone.
+        let mut writer = Command::new("cp")
+            .arg(e.dir.join("new.bin"))
+            .arg(e.m().join("f.bin"))
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
         std::thread::sleep(Duration::from_millis(delay_ms));
         // Signalled directly: a forked `kill` would inherit the writer's
         // descriptor and close it, which saves the partial file (see
         // docs/TRANSACTIONS.md, "Every close saves").
         let pid = rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap();
         rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
-        writer.join().unwrap();
+        let _ = writer.wait();
         assert!(
             wait_unmounted(&e.m(), Duration::from_secs(10)),
             "the watchdog did not detach the dead mount"

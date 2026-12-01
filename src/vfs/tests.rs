@@ -317,3 +317,68 @@ fn metadata_changes_share_objects() {
     assert_eq!(read_all(&mut again, "f"), b"data");
     assert_eq!(v.store().catalogue().unwrap().len(), 1);
 }
+
+/// Runs `plan` to completion on one thread, as the adapter does, counting
+/// the decryptions it had to run itself.
+fn planned(v: &mut Vfs, ino: u64, off: u64, size: u32, fetched: &mut usize) -> (Vec<u8>, Option<Fetch>) {
+    loop {
+        match v.plan(ino, off, size).unwrap() {
+            Plan::Ready(d, ahead) => return (d.to_vec(), ahead),
+            Plan::Wait => panic!("nothing else is in flight"),
+            Plan::Fetch(mut f) => {
+                *fetched += 1;
+                let s = v.store();
+                f.run(&s).unwrap();
+                v.finish(f, true);
+            }
+        }
+    }
+}
+
+#[test]
+fn plan_fetches_once_reads_ahead_and_coalesces() {
+    let t = V::new("vfs-plan");
+    let n = 2 * CHUNK_DATA as usize + 100;
+    let body = pattern(n, 7);
+    t.add("big", &body);
+    let mut v = t.fs(false);
+    let i = ino(&v, "big");
+    let mut fetched = 0;
+    // First read: object 0 fetched outside the lock; sequential from 0, so
+    // object 1 is asked for ahead.
+    let (d, ahead) = planned(&mut v, i, 0, 4096, &mut fetched);
+    assert_eq!((d.as_slice(), fetched), (&body[..4096], 1));
+    let mut ahead = ahead.expect("read-ahead of object 1");
+    // A reader of object 1 meanwhile waits for that decryption, not its own.
+    let one = CHUNK_DATA;
+    assert!(matches!(v.plan(i, one, 10).unwrap(), Plan::Wait));
+    let s = v.store();
+    ahead.run(&s).unwrap();
+    v.finish(ahead, true);
+    let (d, _) = planned(&mut v, i, one, 10, &mut fetched);
+    assert_eq!((d.as_slice(), fetched), (&body[one as usize..one as usize + 10], 1));
+    // A read across the object boundary is served whole.
+    let (d, _) = planned(&mut v, i, one - 5, 10, &mut fetched);
+    assert_eq!(d.as_slice(), &body[one as usize - 5..one as usize + 5]);
+    // Random access does not read ahead.
+    let mut v = t.fs(false);
+    let (_, ahead) = planned(&mut v, i, 100, 10, &mut fetched);
+    assert!(ahead.is_none());
+}
+
+#[test]
+fn fetch_after_clear_is_dropped() {
+    let t = V::new("vfs-plan-clear");
+    t.add("f", &pattern(1000, 3));
+    let mut v = t.fs(false);
+    let i = ino(&v, "f");
+    let Plan::Fetch(mut f) = v.plan(i, 0, 10).unwrap() else {
+        panic!("expected a fetch")
+    };
+    let s = v.store();
+    f.run(&s).unwrap();
+    v.clear();
+    v.finish(f, true);
+    // Still not cached: the next plan fetches again.
+    assert!(matches!(v.plan(i, 0, 10).unwrap(), Plan::Fetch(_)));
+}

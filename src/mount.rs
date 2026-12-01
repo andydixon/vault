@@ -479,6 +479,10 @@ fn unesc_octal(s: &str) -> String {
 /// What both adapters share: the filesystem behind the session.
 struct Core {
     vfs: Arc<Mutex<Vfs>>,
+    /// Signalled whenever a decryption outside the lock finishes.
+    ready: Arc<std::sync::Condvar>,
+    /// Objects to decrypt ahead of a sequential reader.
+    ahead: std::sync::mpsc::SyncSender<crate::vfs::Fetch>,
     session: Arc<Session>,
     vault: PathBuf,
     uid: u32,
@@ -505,6 +509,54 @@ impl Core {
 
     fn live(&self) -> impl Fn() -> bool + '_ {
         || self.session.check().is_none()
+    }
+
+    /// Reads from the file `ino` names, decrypting objects outside the
+    /// lock (`Vfs::plan`): another request waits for an object already
+    /// being decrypted rather than decrypting it again, and requests for
+    /// other data are not held up meanwhile.
+    fn read(&self, ino: impl Fn(&Vfs) -> R<u64>, offset: u64, size: u32) -> std::result::Result<zeroize::Zeroizing<Vec<u8>>, Refused> {
+        use crate::vfs::Plan;
+        let lock = || self.vfs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut v = lock();
+        loop {
+            self.session.admit().map_err(|_| Refused::Revoked)?;
+            let n = ino(&v).map_err(Refused::Vfs)?;
+            match v.plan(n, offset, size).map_err(Refused::Vfs)? {
+                Plan::Ready(data, ahead) => {
+                    if let Some(f) = ahead
+                        && let Err(e) = self.ahead.try_send(f)
+                    {
+                        // The read-ahead thread is busy: not this time.
+                        let (std::sync::mpsc::TrySendError::Full(f) | std::sync::mpsc::TrySendError::Disconnected(f)) = e;
+                        v.finish(f, false);
+                    }
+                    drop(v);
+                    self.session.admit().map_err(|_| Refused::Revoked)?;
+                    return Ok(data);
+                }
+                Plan::Wait => {
+                    // Woken by the decryption it waits for; the timeout
+                    // only bounds the time between session checks.
+                    v = self
+                        .ready
+                        .wait_timeout(v, Duration::from_millis(100))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
+                Plan::Fetch(mut f) => {
+                    let store = v.store();
+                    drop(v);
+                    let ok = f.run(&store).is_ok();
+                    v = lock();
+                    v.finish(f, ok);
+                    self.ready.notify_all();
+                    if !ok {
+                        return Err(Refused::Vfs(E::Io));
+                    }
+                }
+            }
+        }
     }
 
     /// Not admitted: a handle must close even after the session ends, but
@@ -600,6 +652,10 @@ fn mount_core(core: Core, mnt: &Path, writable: bool) -> std::io::Result<std::th
             ::fuser::MountOption::NoAtime,
             ::fuser::MountOption::DefaultPermissions,
         ];
+        // Several requests in progress at once: each still takes the
+        // filesystem lock, but a read decrypting releases it meanwhile.
+        config.n_threads = Some(4);
+        config.clone_fd = true;
         let bg = ::fuser::Session::new(fuser::Fs(core), mnt, &config).and_then(::fuser::Session::spawn)?;
         std::thread::Builder::new().name("fuse".into()).spawn(move || {
             let _ = bg.join();
@@ -731,8 +787,27 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
     let (uid, gid) = (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw());
     #[cfg(windows)]
     let (uid, gid) = (0, 0);
+    let ready = Arc::new(std::sync::Condvar::new());
+    let (ahead, jobs) = std::sync::mpsc::sync_channel::<crate::vfs::Fetch>(1);
+    {
+        let (vfs, ready, session) = (Arc::clone(&vfs), Arc::clone(&ready), Arc::clone(&session));
+        let store = vfs.lock().unwrap_or_else(|e| e.into_inner()).store();
+        std::thread::Builder::new()
+            .name("read-ahead".into())
+            .spawn(move || {
+                for mut f in jobs {
+                    // Nothing is decrypted once the session has ended.
+                    let ok = session.check().is_none() && f.run(&store).is_ok();
+                    vfs.lock().unwrap_or_else(|e| e.into_inner()).finish(f, ok);
+                    ready.notify_all();
+                }
+            })
+            .map_err(|e| Error::new(format!("cannot start the read-ahead thread: {e}")))?;
+    }
     let core = Core {
         vfs: Arc::clone(&vfs),
+        ready,
+        ahead,
         session: Arc::clone(&session),
         vault: vault.to_path_buf(),
         uid,
