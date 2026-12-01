@@ -33,6 +33,8 @@ cargo build --release --locked      # produces target/release/vault
 cargo test --locked                 # unit, CLI and Go-interoperability tests
 ./build.sh                          # every target this host can build, into ./dist
 TARGETS="linux/amd64 windows/amd64" ./build.sh
+./build.sh --all                    # CLI, Vault Desktop, Sentinel, installers
+./build.sh --desktop --test         # one component, then tests and checks
 ```
 
 `build.sh` cross-compiles with `cargo-zigbuild` and `zig` (Linux, statically
@@ -41,10 +43,15 @@ Docker for FreeBSD. The release covers Linux, Windows, macOS and FreeBSD. It nam
 (`vault-linux-arm64`, `vault-windows-amd64.exe`, …), builds 32-bit ARM Linux
 for both armv6 and armv7, and writes `dist/SHA256SUMS`. `docs/PLATFORMS.md`
 lists every target, how it is built and tested, and the Go targets Rust
-cannot build.
+cannot build. With `--cli`, `--desktop`, `--sentinel`, `--adapters`,
+`--installers`, `--all` and `--test` it also builds the other components
+into `dist/cli/`, `dist/desktop/`, `dist/sentinel/` and `dist/installers/`,
+with build manifests, CycloneDX SBOMs, third-party notices, a platform
+matrix and `dist/checksums/SHA256SUMS`; see `docs/BUILDING.md`, and
+`docs/PACKAGING.md` for the packages and installers.
 
-Vault Desktop (`desktop/`, egui) and the command line are built together,
-per platform, by `scripts/build-all.sh` (on Windows,
+For development, Vault Desktop (`desktop/`, egui) and the command line are
+built together, per platform, by `scripts/build-all.sh` (on Windows,
 `scripts\build-all.ps1`, which runs it in Git for Windows' bash):
 
 ```sh
@@ -62,7 +69,8 @@ reason. Icons are rendered from `assets/icons/src/vault.svg` by
 The interoperability tests build the Go oracle when `go` is installed and
 are skipped (and say so) otherwise; set `VAULT_REQUIRE_ORACLE=1` to make a
 missing oracle an error, as CI does. `oracle/gen-vectors.sh` regenerates the
-Go test vectors. Packages are built and inspected locally, unsigned, with
+Go test vectors. Packages (`dixon-vault`, and `dixon-vault-desktop` for
+Vault Desktop) are built and inspected locally, unsigned, with
 `packaging/package.sh`, and published with `packaging/repo.sh [TAG]`.
 
 Further reading: `SECURITY.md` (what is and is not protected, memory and
