@@ -14,7 +14,7 @@ pub mod crypto;
 pub mod doctor;
 pub mod error;
 pub mod keyfile;
-#[cfg(all(feature = "mount", target_os = "linux"))]
+#[cfg(feature = "mount")]
 pub mod mount;
 pub mod net;
 pub mod pipeline;

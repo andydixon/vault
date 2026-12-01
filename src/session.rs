@@ -38,19 +38,13 @@ pub trait Clock: Send + Sync {
     fn now(&self) -> Times;
 }
 
-/// `CLOCK_BOOTTIME` and `CLOCK_MONOTONIC`.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// The operating system's clocks (`platform::clock`).
 pub struct SystemClock;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
 impl Clock for SystemClock {
     fn now(&self) -> Times {
-        use rustix::time::{ClockId, clock_gettime};
-        let d = |t: rustix::time::Timespec| Duration::new(t.tv_sec as u64, t.tv_nsec as u32);
-        Times {
-            boot: d(clock_gettime(ClockId::Boottime)),
-            awake: d(clock_gettime(ClockId::Monotonic)),
-        }
+        let (boot, awake) = crate::platform::clock::boot_awake();
+        Times { boot, awake }
     }
 }
 

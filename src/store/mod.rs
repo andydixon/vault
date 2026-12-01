@@ -536,7 +536,6 @@ impl Store {
     }
 
     /// Locks the key's memory; see [`Identity::lock_memory`].
-    #[cfg(unix)]
     pub fn lock_key_memory(&self) -> std::io::Result<()> {
         self.inner.id.lock_memory()
     }

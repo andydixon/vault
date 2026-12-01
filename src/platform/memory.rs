@@ -11,13 +11,154 @@
 //!
 //! [`harden_process`] sets the core-file size limit to zero and, on Linux,
 //! `PR_SET_DUMPABLE` to 0, which also stops same-user `ptrace` and
-//! `/proc/PID/mem` access. Other Unix systems get the rlimit only. Windows
-//! is not supported by the agent (see SECURITY.md).
+//! `/proc/PID/mem` access; macOS gets `PT_DENY_ATTACH` and FreeBSD
+//! `PROC_TRACE_CTL_DISABLE` (both unverified). On Windows (unverified) the
+//! same types use `VirtualAlloc`/`VirtualLock`, and hardening only turns off
+//! the crash dialogue: a process of the same user can still read memory.
 
-#[cfg(unix)]
 use std::io;
 
+/// The system calls, per platform. Every pointer passed in is a mapping
+/// made by [`os::map`] (or, for `lock`, pages known to be mapped).
 #[cfg(unix)]
+mod os {
+    use std::io;
+
+    pub fn page() -> usize {
+        rustix::param::page_size()
+    }
+
+    pub fn map(len: usize) -> io::Result<*mut u8> {
+        use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous};
+        // SAFETY: a fresh anonymous private mapping at an address of the
+        // kernel's choosing aliases nothing.
+        let p = unsafe { mmap_anonymous(std::ptr::null_mut(), len, ProtFlags::READ | ProtFlags::WRITE, MapFlags::PRIVATE)? };
+        Ok(p.cast())
+    }
+
+    /// SAFETY: `p`/`len` is a whole mapping from [`map`], not used again.
+    pub unsafe fn unmap(p: *mut u8, len: usize) {
+        // SAFETY: per the contract.
+        let _ = unsafe { rustix::mm::munmap(p.cast(), len) };
+    }
+
+    /// SAFETY: `p`/`len` lies within a mapping from [`map`], page-aligned.
+    pub unsafe fn protect_none(p: *mut u8, len: usize) -> io::Result<()> {
+        // SAFETY: per the contract.
+        unsafe { rustix::mm::mprotect(p.cast(), len, rustix::mm::MprotectFlags::empty()) }.map_err(io::Error::from)
+    }
+
+    /// SAFETY: the pages of `p`/`len` are mapped.
+    pub unsafe fn lock(p: *mut u8, len: usize) -> io::Result<()> {
+        // SAFETY: mlock changes no contents; per the contract.
+        unsafe { rustix::mm::mlock(p.cast(), len) }.map_err(io::Error::from)
+    }
+
+    /// SAFETY: as for [`lock`].
+    pub unsafe fn unlock(p: *mut u8, len: usize) {
+        // SAFETY: per the contract.
+        let _ = unsafe { rustix::mm::munlock(p.cast(), len) };
+    }
+
+    /// Excludes the mapping from core dumps and forked children:
+    /// `(no_dump, wipe_on_fork)`. SAFETY: `p`/`len` is a mapping from [`map`].
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub unsafe fn exclude(p: *mut u8, len: usize) -> (bool, bool) {
+        use rustix::mm::{Advice, madvise};
+        // SAFETY: advice on our own mapping; neither changes its contents.
+        unsafe {
+            (
+                madvise(p.cast(), len, Advice::LinuxDontDump).is_ok(),
+                madvise(p.cast(), len, Advice::LinuxWipeOnFork).is_ok(),
+            )
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    pub unsafe fn exclude(_: *mut u8, _: usize) -> (bool, bool) {
+        (false, false)
+    }
+}
+
+/// Windows: `VirtualAlloc`, `VirtualProtect(PAGE_NOACCESS)` guards and
+/// `VirtualLock`, growing the working-set quota as needed. Unverified.
+#[cfg(windows)]
+mod os {
+    use std::io;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualLock, VirtualProtect,
+        VirtualUnlock,
+    };
+
+    pub fn page() -> usize {
+        use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+        // SAFETY: GetSystemInfo fills the struct we pass; all-zero is valid.
+        let mut si: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        unsafe { GetSystemInfo(&mut si) };
+        si.dwPageSize as usize
+    }
+
+    pub fn map(len: usize) -> io::Result<*mut u8> {
+        // SAFETY: a fresh private allocation at an address of the system's choosing.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        if p.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(p.cast())
+        }
+    }
+
+    /// SAFETY: `p` is an allocation from [`map`], not used again.
+    pub unsafe fn unmap(p: *mut u8, _: usize) {
+        // SAFETY: per the contract; MEM_RELEASE takes size 0.
+        unsafe { VirtualFree(p.cast(), 0, MEM_RELEASE) };
+    }
+
+    /// SAFETY: `p`/`len` lies within an allocation from [`map`].
+    pub unsafe fn protect_none(p: *mut u8, len: usize) -> io::Result<()> {
+        let mut old = 0;
+        // SAFETY: per the contract; `old` is a local.
+        if unsafe { VirtualProtect(p.cast(), len, PAGE_NOACCESS, &mut old) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// SAFETY: the pages of `p`/`len` are committed.
+    pub unsafe fn lock(p: *mut u8, len: usize) -> io::Result<()> {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessWorkingSetSize, SetProcessWorkingSetSize};
+        // SAFETY: per the contract; locking changes no contents.
+        if unsafe { VirtualLock(p.cast(), len) } != 0 {
+            return Ok(());
+        }
+        // The working set's minimum bounds what may be locked: raise it.
+        let (mut min, mut max) = (0usize, 0usize);
+        // SAFETY: the pseudo-handle of this process and two locals.
+        let grown = unsafe {
+            let h = GetCurrentProcess();
+            GetProcessWorkingSetSize(h, &mut min, &mut max) != 0
+                && SetProcessWorkingSetSize(h, min + len + page(), max.max(min + len) + len + page()) != 0
+        };
+        // SAFETY: as above.
+        if grown && unsafe { VirtualLock(p.cast(), len) } != 0 {
+            return Ok(());
+        }
+        Err(io::Error::last_os_error())
+    }
+
+    /// SAFETY: as for [`lock`].
+    pub unsafe fn unlock(p: *mut u8, len: usize) {
+        // SAFETY: per the contract.
+        unsafe { VirtualUnlock(p.cast(), len) };
+    }
+
+    /// Windows has no per-region dump exclusion and no fork.
+    pub unsafe fn exclude(_: *mut u8, _: usize) -> (bool, bool) {
+        (false, false)
+    }
+}
+
 pub struct LockedBuf {
     ptr: std::ptr::NonNull<u8>,
     len: usize,
@@ -26,42 +167,30 @@ pub struct LockedBuf {
 
 // SAFETY: the buffer is uniquely owned; no aliasing pointers escape except
 // through borrows of self.
-#[cfg(unix)]
 unsafe impl Send for LockedBuf {}
 
-#[cfg(unix)]
 impl LockedBuf {
     pub fn new(len: usize) -> io::Result<LockedBuf> {
-        use rustix::mm::{MapFlags, ProtFlags, mlock, mmap_anonymous, munmap};
-        let page = rustix::param::page_size();
+        let page = os::page();
         let map_len = len.div_ceil(page).max(1) * page;
-        // SAFETY: a fresh anonymous private mapping at an address of the
-        // kernel's choosing aliases nothing.
-        let p = unsafe { mmap_anonymous(std::ptr::null_mut(), map_len, ProtFlags::READ | ProtFlags::WRITE, MapFlags::PRIVATE)? };
-        let unmap = |p| {
-            // SAFETY: p/map_len is exactly the mapping created above.
-            let _ = unsafe { munmap(p, map_len) };
-        };
-        // SAFETY: the range is the mapping just created.
-        if let Err(e) = unsafe { mlock(p, map_len) } {
-            unmap(p);
-            return Err(io::Error::new(e.kind(), format!("cannot lock agent memory (mlock): {e}")));
+        let p = os::map(map_len)?;
+        // SAFETY: the mapping just created.
+        if let Err(e) = unsafe { os::lock(p, map_len) } {
+            // SAFETY: as above, not used again.
+            unsafe { os::unmap(p, map_len) };
+            return Err(io::Error::new(e.kind(), format!("cannot lock agent memory: {e}")));
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
-            use rustix::mm::{Advice, madvise};
-            // SAFETY: the range is the mapping just created.
-            if let Err(e) = unsafe { madvise(p, map_len, Advice::LinuxDontDump) } {
-                // SAFETY: as above.
-                let _ = unsafe { rustix::mm::munlock(p, map_len) };
-                unmap(p);
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!("cannot exclude agent memory from core dumps: {e}"),
-                ));
+        // SAFETY: the mapping just created.
+        if !unsafe { os::exclude(p, map_len) }.0 {
+            // SAFETY: as above, not used again.
+            unsafe {
+                os::unlock(p, map_len);
+                os::unmap(p, map_len);
             }
+            return Err(io::Error::other("cannot exclude agent memory from core dumps"));
         }
-        let ptr = std::ptr::NonNull::new(p.cast::<u8>()).expect("mmap returned null");
+        let ptr = std::ptr::NonNull::new(p).expect("mapping is never null");
         Ok(LockedBuf { ptr, len, map_len })
     }
 
@@ -82,24 +211,21 @@ impl LockedBuf {
     }
 }
 
-#[cfg(unix)]
 impl Drop for LockedBuf {
     fn drop(&mut self) {
         self.clear();
-        let p = self.ptr.as_ptr().cast();
-        // SAFETY: p/map_len is the mapping owned by self, not used again.
+        // SAFETY: the mapping owned by self, not used again.
         unsafe {
-            let _ = rustix::mm::munlock(p, self.map_len);
-            let _ = rustix::mm::munmap(p, self.map_len);
+            os::unlock(self.ptr.as_ptr(), self.map_len);
+            os::unmap(self.ptr.as_ptr(), self.map_len);
         }
     }
 }
 
 /// What a [`SecureArena`] actually got from the system.
-#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArenaStatus {
-    /// `mlock` succeeded: the slots cannot be swapped out.
+    /// Locked (`mlock`, `VirtualLock`): the slots cannot be swapped out.
     pub locked: bool,
     /// Excluded from core dumps (`MADV_DONTDUMP`, Linux).
     pub no_dump: bool,
@@ -119,13 +245,11 @@ pub struct ArenaStatus {
 /// construction: when every slot is in use, [`SecureArena::alloc`] says
 /// so and the caller evicts or spills.
 ///
-/// Locking is attempted for the whole mapping; when `RLIMIT_MEMLOCK` is too
-/// small it fails and [`ArenaStatus::locked`] is false, which the caller
-/// reports, or refuses when its policy requires locked buffers.
-#[cfg(unix)]
+/// Locking is attempted for the whole mapping; when the locked-memory limit
+/// is too small it fails and [`ArenaStatus::locked`] is false, which the
+/// caller reports, or refuses when its policy requires locked buffers.
 pub struct SecureArena(std::sync::Arc<Arena>);
 
-#[cfg(unix)]
 struct Arena {
     base: std::ptr::NonNull<u8>,
     map_len: usize,
@@ -138,19 +262,15 @@ struct Arena {
 // SAFETY: the mapping is owned by the Arena; each slot's bytes are reached
 // only through the one Slot holding its index (the free list hands an
 // index out once), so sharing the Arena between threads shares no bytes.
-#[cfg(unix)]
 unsafe impl Send for Arena {}
-#[cfg(unix)]
 unsafe impl Sync for Arena {}
 
 /// One slot of a [`SecureArena`], exclusively owned.
-#[cfg(unix)]
 pub struct Slot {
     arena: std::sync::Arc<Arena>,
     index: usize,
 }
 
-#[cfg(unix)]
 impl Arena {
     fn slot_ptr(&self, i: usize) -> *mut u8 {
         // SAFETY (of the arithmetic): within the mapping by construction:
@@ -159,43 +279,28 @@ impl Arena {
     }
 }
 
-#[cfg(unix)]
 impl SecureArena {
     /// `slots` slots of at least `len` bytes each.
     pub fn new(slots: usize, len: usize) -> io::Result<SecureArena> {
-        use rustix::mm::{MapFlags, MprotectFlags, ProtFlags, mmap_anonymous, mprotect};
         assert!(slots > 0 && len > 0);
-        let page = rustix::param::page_size();
+        let page = os::page();
         let slot_len = len.div_ceil(page) * page;
         let map_len = page + slots * (slot_len + page);
-        // SAFETY: a fresh anonymous private mapping aliases nothing.
-        let p = unsafe { mmap_anonymous(std::ptr::null_mut(), map_len, ProtFlags::READ | ProtFlags::WRITE, MapFlags::PRIVATE)? };
-        let base = std::ptr::NonNull::new(p.cast::<u8>()).expect("mmap never returns null");
-        let unmap = |e: rustix::io::Errno| {
-            // SAFETY: the mapping just created, not yet shared.
-            let _ = unsafe { rustix::mm::munmap(p, map_len) };
-            io::Error::from(e)
-        };
+        let p = os::map(map_len)?;
+        let base = std::ptr::NonNull::new(p).expect("mapping is never null");
         for g in 0..=slots {
             let at = base.as_ptr().wrapping_add(g * (slot_len + page));
             // SAFETY: a page-aligned page inside our own mapping.
-            unsafe { mprotect(at.cast(), page, MprotectFlags::empty()) }.map_err(unmap)?;
+            if let Err(e) = unsafe { os::protect_none(at, page) } {
+                // SAFETY: the mapping just created, not yet shared.
+                unsafe { os::unmap(p, map_len) };
+                return Err(e);
+            }
         }
         // SAFETY: our own mapping.
-        let locked = unsafe { rustix::mm::mlock(p, map_len) }.is_ok();
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let (no_dump, wipe_on_fork) = {
-            use rustix::mm::{Advice, madvise};
-            // SAFETY: advice on our own mapping; neither changes its contents.
-            unsafe {
-                (
-                    madvise(p, map_len, Advice::LinuxDontDump).is_ok(),
-                    madvise(p, map_len, Advice::LinuxWipeOnFork).is_ok(),
-                )
-            }
-        };
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
-        let (no_dump, wipe_on_fork) = (false, false);
+        let locked = unsafe { os::lock(p, map_len) }.is_ok();
+        // SAFETY: our own mapping.
+        let (no_dump, wipe_on_fork) = unsafe { os::exclude(p, map_len) };
         Ok(SecureArena(std::sync::Arc::new(Arena {
             base,
             map_len,
@@ -231,7 +336,6 @@ impl SecureArena {
     }
 }
 
-#[cfg(unix)]
 impl Slot {
     pub fn as_slice(&self) -> &[u8] {
         // SAFETY: this slot's bytes, readable and writable, owned by self.
@@ -244,7 +348,6 @@ impl Slot {
     }
 }
 
-#[cfg(unix)]
 impl Drop for Slot {
     fn drop(&mut self) {
         zero(self.as_mut_slice());
@@ -252,118 +355,41 @@ impl Drop for Slot {
     }
 }
 
-#[cfg(unix)]
 impl Drop for Arena {
     fn drop(&mut self) {
         for i in 0..(self.map_len - self.page) / (self.slot_len + self.page) {
             // SAFETY: every slot is back (no Slot outlives its Arc).
             zero(unsafe { std::slice::from_raw_parts_mut(self.slot_ptr(i), self.slot_len) });
         }
-        let p = self.base.as_ptr().cast();
         // SAFETY: the whole mapping, owned by self and no longer used.
         unsafe {
-            let _ = rustix::mm::munlock(p, self.map_len);
-            let _ = rustix::mm::munmap(p, self.map_len);
+            os::unlock(self.base.as_ptr(), self.map_len);
+            os::unmap(self.base.as_ptr(), self.map_len);
         }
     }
 }
 
-#[cfg(unix)]
 fn zero(b: &mut [u8]) {
     use zeroize::Zeroize;
     b.zeroize();
-}
-
-/// Elsewhere (Windows so far): ordinary heap slots, bounded and zeroed
-/// the same way, but with no guard pages, locking or dump exclusion, and
-/// a status that says so.
-#[cfg(not(unix))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ArenaStatus {
-    pub locked: bool,
-    pub no_dump: bool,
-    pub wipe_on_fork: bool,
-}
-
-#[cfg(not(unix))]
-pub struct SecureArena {
-    slot_len: usize,
-    free: std::sync::Arc<std::sync::Mutex<usize>>,
-}
-
-#[cfg(not(unix))]
-pub struct Slot {
-    buf: Box<[u8]>,
-    free: std::sync::Arc<std::sync::Mutex<usize>>,
-}
-
-#[cfg(not(unix))]
-impl SecureArena {
-    pub fn new(slots: usize, len: usize) -> std::io::Result<SecureArena> {
-        Ok(SecureArena {
-            slot_len: len,
-            free: std::sync::Arc::new(std::sync::Mutex::new(slots)),
-        })
-    }
-    pub fn alloc(&self) -> Option<Slot> {
-        let mut f = self.free.lock().unwrap_or_else(|e| e.into_inner());
-        *f = f.checked_sub(1)?;
-        Some(Slot {
-            buf: vec![0u8; self.slot_len].into_boxed_slice(),
-            free: std::sync::Arc::clone(&self.free),
-        })
-    }
-    pub fn status(&self) -> ArenaStatus {
-        ArenaStatus {
-            locked: false,
-            no_dump: false,
-            wipe_on_fork: false,
-        }
-    }
-    pub fn slot_len(&self) -> usize {
-        self.slot_len
-    }
-    pub fn free(&self) -> usize {
-        *self.free.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-#[cfg(not(unix))]
-impl Slot {
-    pub fn as_slice(&self) -> &[u8] {
-        &self.buf
-    }
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.buf
-    }
-}
-
-#[cfg(not(unix))]
-impl Drop for Slot {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        self.buf.zeroize();
-        *self.free.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-    }
 }
 
 /// Locks the pages holding `b` in memory (best effort for heap data that
 /// cannot be placed in a dedicated mapping, such as derived key schedules
 /// owned by a library type). Pages shared with other data are locked too;
 /// they stay locked until the process exits.
-#[cfg(unix)]
 pub fn lock_region<T: ?Sized>(b: &T) -> io::Result<()> {
     let len = std::mem::size_of_val(b);
     if len == 0 {
         return Ok(());
     }
     let at = (b as *const T).cast::<u8>() as usize;
-    let page = rustix::param::page_size();
+    let page = os::page();
     let start = at & !(page - 1);
     let end = (at + len).div_ceil(page) * page;
-    // SAFETY: mlock reads nothing and changes no contents; the range covers
-    // pages that are mapped because `b` lies in them.
-    unsafe { rustix::mm::mlock(start as *mut _, end - start) }.map_err(io::Error::from)
+    // SAFETY: locking changes no contents; the range covers pages that are
+    // mapped because `b` lies in them.
+    unsafe { os::lock(start as *mut u8, end - start) }
 }
 
 /// Kilobytes of this process's memory currently locked (`VmLck`), Linux.
@@ -379,7 +405,26 @@ pub fn memlock_limit() -> Option<u64> {
     rustix::process::getrlimit(rustix::process::Resource::Memlock).current
 }
 
-/// No core dumps; on Linux, not dumpable (and so not ptrace-able).
+/// Windows: no fixed limit; locking grows the working set as it goes.
+#[cfg(windows)]
+pub fn memlock_limit() -> Option<u64> {
+    None
+}
+
+/// Whether [`harden_process`] stops other processes of this user from
+/// attaching a debugger or reading this one's memory.
+pub const DEBUG_BLOCKED: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd"
+));
+/// Whether [`harden_process`] stops core dumps of this process.
+pub const DUMPS_BLOCKED: bool = cfg!(unix);
+
+/// No core dumps; not traceable where the system allows it: Linux
+/// `PR_SET_DUMPABLE` 0, macOS `PT_DENY_ATTACH`, FreeBSD
+/// `PROC_TRACE_CTL_DISABLE`.
 #[cfg(unix)]
 pub fn harden_process() -> io::Result<()> {
     use rustix::process::{Resource, Rlimit, setrlimit};
@@ -400,6 +445,38 @@ pub fn harden_process() -> io::Result<()> {
             return Err(io::Error::other("the agent is still dumpable"));
         }
     }
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: PT_DENY_ATTACH takes no address or data; it only marks this
+    // process as refusing debuggers. Unverified.
+    if unsafe { libc::ptrace(libc::PT_DENY_ATTACH, 0, std::ptr::null_mut(), 0) } != 0 {
+        return Err(io::Error::new(
+            io::Error::last_os_error().kind(),
+            "cannot refuse debuggers (PT_DENY_ATTACH)",
+        ));
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        let mut arg: libc::c_int = libc::PROC_TRACE_CTL_DISABLE;
+        // SAFETY: procctl on our own process with a pointer to a local int.
+        // Unverified.
+        if unsafe { libc::procctl(libc::P_PID, 0, libc::PROC_TRACE_CTL, (&raw mut arg).cast()) } != 0 {
+            return Err(io::Error::new(
+                io::Error::last_os_error().kind(),
+                "cannot refuse debuggers (PROC_TRACE_CTL)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Windows: no crash dialogue (and so no interactive dump from it). A
+/// process of the same user can still read this one's memory; see
+/// [`DEBUG_BLOCKED`]. Unverified.
+#[cfg(windows)]
+pub fn harden_process() -> io::Result<()> {
+    use windows_sys::Win32::System::Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode};
+    // SAFETY: sets a process flag; no memory is passed.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
     Ok(())
 }
 

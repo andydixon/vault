@@ -93,6 +93,28 @@ pub fn acquire_read_only(path: &Path) -> io::Result<Option<Lock>> {
     }))
 }
 
+/// Windows: the lock file opened for reading only, never created, and a
+/// shared `LockFileEx` that fails at once if a writer holds it. Unverified.
+#[cfg(windows)]
+pub fn acquire_read_only(path: &Path) -> io::Result<Option<Lock>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    let f = match std::fs::OpenOptions::new().read(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // SAFETY: as in `acquire`: a valid handle and a zeroed OVERLAPPED that
+    // outlives this synchronous call.
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    if unsafe { LockFileEx(f.as_raw_handle() as _, LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &mut ov) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Some(Lock { _file: Some(f) }))
+}
+
 #[cfg(windows)]
 pub fn acquire(path: &Path, exclusive: bool, waiting: &mut dyn FnMut()) -> io::Result<Lock> {
     use std::os::windows::io::AsRawHandle;

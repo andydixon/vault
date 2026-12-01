@@ -3584,6 +3584,8 @@ dependencies = [
  "hkdf",
  "hmac",
  "jiff",
+ "libc",
+ "libloading",
  "ml-kem",
  "rustix 1.1.5",
  "serde",

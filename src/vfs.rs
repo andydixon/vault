@@ -799,6 +799,11 @@ impl Vfs {
         first
     }
 
+    /// The file an open handle refers to.
+    pub fn handle(&self, fh: u64) -> Option<u64> {
+        self.handles.get(&fh).copied()
+    }
+
     /// Closes a handle; the last close of a file commits it.
     pub fn release(&mut self, fh: u64, live: &dyn Fn() -> bool) -> R<()> {
         let Some(ino) = self.handles.remove(&fh) else { return Ok(()) };

@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! `vault mount`: the vault as a Linux FUSE filesystem, guarded by a
-//! [`Session`] and the monitors of `crate::sentinel`.
+//! `vault mount`: the vault as a FUSE filesystem, guarded by a [`Session`]
+//! and the monitors of `crate::sentinel`.
+//!
+//! Backends: on Linux the kernel protocol through `fuser` (default) or
+//! libfuse 3 (`VAULT_MOUNT_BACKEND=libfuse3`); elsewhere the FUSE 3
+//! high-level API loaded at run time (`platform::fuse3`): libfuse 3 on
+//! FreeBSD, macFUSE or FUSE-T on macOS, WinFsp on Windows. Only Linux has
+//! been tested; the others are written to their documentation and are
+//! unverified.
 //!
 //! `vault mount DIR` asks for the passphrase, then starts a copy of this
 //! binary as a hidden `__mount` worker, exactly as `unlock` starts the
 //! agent: passphrase variables removed from its environment, nothing secret
 //! in argv (only the [`Options`], which hold none), the 34-byte suite ID and
 //! seed over a pipe. The worker, in its own session (no controlling
-//! terminal):
+//! terminal; detached from the console on Windows):
 //!
 //! 1. takes the vault lock without waiting (exclusive when writable, shared
 //!    when read-only, read-only and never created when forensic), and gives
@@ -19,30 +26,34 @@
 //!    the store and locks the key's memory (failure ends it);
 //! 4. sets up the plaintext arena, reads the catalogue, starts the monitors
 //!    the policy asks for (refusing if a required one cannot start);
-//! 5. listens on `mount-<hash>` in the agent's private directory, mounts,
-//!    starts its watchdog, says "ok" and serves until the session ends.
+//! 5. listens on its control endpoint (`mount-<hash>` in the agent's
+//!    private directory, or a named pipe on Windows), mounts, starts its
+//!    watchdog, says "ok" and serves until the session ends.
 //!
 //! Every request is admitted by the session, and a reply is admitted again
-//! before plaintext is handed to the kernel. Files are opened with
-//! `FOPEN_DIRECT_IO`, so reads always reach the worker: no page cache can
-//! keep serving an open file after the session ends.
+//! before plaintext is handed to the kernel. Files are opened with direct
+//! I/O, so reads always reach the worker: no page cache can keep serving an
+//! open file after the session ends.
 //!
 //! Control protocol (docs/IPC.md): one request line, one reply line, at
-//! most [`LINE`] bytes, peer UID checked, deadlines both ways, every
-//! request prefixed with the protocol version `v1`. No key material is ever
-//! sent; re-authentication is a challenge and an HMAC over it.
+//! most [`LINE`] bytes, peer checked, deadlines both ways, every request
+//! prefixed with the protocol version `v1`. No key material is ever sent;
+//! re-authentication is a challenge and an HMAC over it.
 
 use crate::error::{Error, Result};
+use crate::platform::ipc;
 use crate::sentinel::{Options, Status as Prot};
 use crate::session::{Phase, Reason, Session};
 use crate::store::{MARKER_CONTENT, MARKER_NAME, Store};
-use crate::vfs::{Attr, E, R, Vfs};
-use std::ffi::OsStr;
+use crate::vfs::{E, R, Vfs};
 use std::io::{BufRead, Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[cfg(target_os = "linux")]
+mod fuser;
+mod pathfs;
 
 pub const MOUNT_CMD: &str = "__mount";
 pub const PROTOCOL: &str = "v1";
@@ -54,17 +65,40 @@ const GRACE: Duration = Duration::from_secs(20);
 const SECRETS: [&str; 2] = ["VAULT_PASSPHRASE", "VAULT_DECOY_PASSPHRASE"];
 const REAUTH_INFO: &[u8] = b"vault mount re-authentication v1";
 
-/// The control socket for the mount at `mnt` (taken lexically, so asking
-/// about a mount never touches the mounted filesystem).
-pub fn socket_path(mnt: &Path) -> Result<PathBuf> {
+fn mount_hash(mnt: &Path) -> Result<String> {
     use sha2::Digest;
     let abs = crate::agent::go_abs(mnt).map_err(|e| Error::io("abs", mnt, &e))?;
     let sum = sha2::Sha256::digest(abs.as_os_str().as_encoded_bytes());
-    Ok(crate::agent::runtime_dir()?.join(format!("mount-{}", crate::store::hex(&sum[..8]))))
+    Ok(crate::store::hex(&sum[..8]))
+}
+
+/// The control endpoint for the mount at `mnt` (taken lexically, so asking
+/// about a mount never touches the mounted filesystem).
+#[cfg(unix)]
+pub fn socket_path(mnt: &Path) -> Result<PathBuf> {
+    Ok(crate::agent::runtime_dir()?.join(format!("mount-{}", mount_hash(mnt)?)))
+}
+
+/// Windows: `\\.\pipe\vault-<user>-mount-<hash>`, the user being a hash of
+/// this user's SID.
+#[cfg(windows)]
+pub fn socket_path(mnt: &Path) -> Result<PathBuf> {
+    Ok(PathBuf::from(format!(r"\\.\pipe\{}{}", pipe_prefix()?, mount_hash(mnt)?)))
+}
+
+#[cfg(windows)]
+fn pipe_prefix() -> Result<String> {
+    use sha2::Digest;
+    let sid = ipc::user_sid().map_err(|e| Error::new(format!("cannot find this user's SID: {e}")))?;
+    Ok(format!(
+        "vault-{}-mount-",
+        crate::store::hex(&sha2::Sha256::digest(sid.as_bytes())[..8])
+    ))
 }
 
 /// Refuses a mount point that is not an empty directory of this user, or
 /// that overlaps the vault or holds the key file.
+#[cfg(unix)]
 pub fn check_mountpoint(mnt: &Path, vault: &Path, key: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::metadata(mnt).map_err(|e| Error::io("stat", mnt, &e))?;
@@ -76,6 +110,35 @@ pub fn check_mountpoint(mnt: &Path, vault: &Path, key: &Path) -> Result<()> {
     }
     let canon = |p: &Path| std::fs::canonicalize(p).map_err(|e| Error::io("resolve", p, &e));
     let (m, v, k) = (canon(mnt)?, canon(vault)?, canon(key)?);
+    if m.starts_with(&v) || v.starts_with(&m) || k.starts_with(&m) {
+        crate::bail!("{} overlaps the vault or its key file", mnt.display());
+    }
+    Ok(())
+}
+
+/// Windows: WinFsp makes the mount point itself, so it is a free drive
+/// letter (`V:`) or a folder that does not exist yet in one that does.
+#[cfg(windows)]
+pub fn check_mountpoint(mnt: &Path, vault: &Path, key: &Path) -> Result<()> {
+    let s = mnt.to_string_lossy();
+    let b = s.as_bytes();
+    if b.len() == 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        if Path::new(&format!("{s}\\")).exists() {
+            crate::bail!("drive {s} is already in use");
+        }
+        return Ok(());
+    }
+    if mnt.exists() {
+        crate::bail!(
+            "{} already exists; give a folder that does not exist yet, or a free drive letter such as V:",
+            mnt.display()
+        );
+    }
+    let (Some(parent), Some(name)) = (mnt.parent(), mnt.file_name()) else {
+        crate::bail!("{} cannot be a mount point", mnt.display());
+    };
+    let canon = |p: &Path| std::fs::canonicalize(p).map_err(|e| Error::io("resolve", p, &e));
+    let (m, v, k) = (canon(parent)?.join(name), canon(vault)?, canon(key)?);
     if m.starts_with(&v) || v.starts_with(&m) || k.starts_with(&m) {
         crate::bail!("{} overlaps the vault or its key file", mnt.display());
     }
@@ -109,7 +172,7 @@ pub fn reauth_proof(key: &[u8; 32], nonce: &str, secs: u64) -> String {
 pub fn start(vault: &Path, mnt: &Path, id: &crate::crypto::kem::Identity, o: &Options) -> Result<usize> {
     o.check().map_err(Error::new)?;
     let sock = socket_path(mnt)?;
-    if UnixStream::connect(&sock).is_ok() {
+    if ping(&sock) {
         crate::bail!("{} is already mounted", mnt.display());
     }
     let exe = std::env::current_exe().map_err(|e| Error::new(format!("cannot find this executable: {}", crate::util::io_reason(&e))))?;
@@ -119,8 +182,15 @@ pub fn start(vault: &Path, mnt: &Path, id: &crate::crypto::kem::Identity, o: &Op
     for v in SECRETS {
         c.env_remove(v);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP: closing the console
+        // that started it does not end the mount.
+        c.creation_flags(0x0000_0008 | 0x0000_0200);
+    }
     let mut child = c
-        .current_dir("/")
+        .current_dir(std::env::temp_dir())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -135,11 +205,10 @@ pub fn start(vault: &Path, mnt: &Path, id: &crate::crypto::kem::Identity, o: &Op
     drop(secret);
     drop(stdin);
     // Loading a large catalogue takes as long as it takes; the worker
-    // closes its standard output on every outcome, or dies.
-    let mut msg = Vec::new();
-    let _ = child.stdout.take().expect("piped").take(4096).read_to_end(&mut msg);
-    let msg = String::from_utf8_lossy(&msg);
-    match msg.strip_prefix("ok ").and_then(|n| n.trim().parse().ok()) {
+    // writes one line on every outcome, or dies.
+    let mut msg = String::new();
+    let _ = std::io::BufReader::new(child.stdout.take().expect("piped").take(4096)).read_line(&mut msg);
+    match msg.trim().strip_prefix("ok ").and_then(|n| n.trim().parse().ok()) {
         Some(n) => Ok(n),
         None => {
             let _ = child.kill();
@@ -157,27 +226,12 @@ pub fn control(mnt: &Path, req: &str) -> Result<String> {
 }
 
 fn control_socket(sock: &Path, req: &str) -> std::io::Result<String> {
-    let mut c = UnixStream::connect(sock)?;
-    c.set_read_timeout(Some(Duration::from_secs(10)))?;
-    c.set_write_timeout(Some(TIMEOUT))?;
-    c.write_all(format!("{PROTOCOL} {req}\n").as_bytes())?;
-    let mut r = String::new();
-    std::io::BufReader::new(c.take(LINE as u64)).read_line(&mut r)?;
-    Ok(r.trim_end().to_string())
+    ipc::request(sock, &format!("{PROTOCOL} {req}"), Duration::from_secs(10), LINE)
 }
 
 /// Whether a worker answers on `sock` within a few seconds.
 pub fn ping(sock: &Path) -> bool {
-    let Ok(mut c) = UnixStream::connect(sock) else { return false };
-    let t = Some(Duration::from_secs(3));
-    if c.set_read_timeout(t).is_err() || c.set_write_timeout(t).is_err() {
-        return false;
-    }
-    if c.write_all(format!("{PROTOCOL} ping\n").as_bytes()).is_err() {
-        return false;
-    }
-    let mut r = String::new();
-    std::io::BufReader::new(c.take(LINE as u64)).read_line(&mut r).is_ok() && r.trim_end() == "ok pong"
+    ipc::request(sock, &format!("{PROTOCOL} ping"), Duration::from_secs(3), LINE).is_ok_and(|r| r == "ok pong")
 }
 
 /// Extends the mount at `mnt` by `secs`, proving the key when `key` is
@@ -277,11 +331,9 @@ impl Status {
 
 /// Every live mount of this user, sorted by mount point.
 pub fn list() -> Result<Vec<Status>> {
-    let dir = crate::agent::runtime_dir()?;
     let mut out = Vec::new();
-    for e in std::fs::read_dir(&dir).map_err(|e| Error::io("open", &dir, &e))?.flatten() {
-        if e.file_name().to_string_lossy().starts_with("mount-")
-            && let Ok(r) = control_socket(&e.path(), "status")
+    for sock in endpoints()? {
+        if let Ok(r) = control_socket(&sock, "status")
             && let Some(s) = r.strip_prefix("ok ").and_then(Status::parse)
         {
             out.push(s);
@@ -291,7 +343,32 @@ pub fn list() -> Result<Vec<Status>> {
     Ok(out)
 }
 
-/// Runs `fusermount3 -u` (or `fusermount`), lazily with `lazy`.
+#[cfg(unix)]
+fn endpoints() -> Result<Vec<PathBuf>> {
+    let dir = crate::agent::runtime_dir()?;
+    let entries = std::fs::read_dir(&dir).map_err(|e| Error::io("open", &dir, &e))?;
+    Ok(entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("mount-"))
+        .map(|e| e.path())
+        .collect())
+}
+
+#[cfg(windows)]
+fn endpoints() -> Result<Vec<PathBuf>> {
+    let prefix = pipe_prefix()?;
+    let dir = Path::new(r"\\.\pipe\");
+    let entries = std::fs::read_dir(dir).map_err(|e| Error::io("open", dir, &e))?;
+    Ok(entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| dir.join(e.file_name()))
+        .collect())
+}
+
+/// Unmounts `mnt` (forcibly or lazily with `lazy`); false if it is busy or
+/// the system refuses. Linux: `fusermount3 -u` (or `fusermount`).
+#[cfg(target_os = "linux")]
 fn unmount(mnt: &Path, lazy: bool) -> bool {
     ["fusermount3", "fusermount"].iter().any(|bin| {
         let mut c = std::process::Command::new(bin);
@@ -299,13 +376,50 @@ fn unmount(mnt: &Path, lazy: bool) -> bool {
         if lazy {
             c.arg("-z");
         }
-        c.arg("--")
-            .arg(mnt)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+        c.arg("--").arg(mnt);
+        quiet(c)
     })
+}
+
+/// macOS and the BSDs: `umount` (`-f` to force); on macOS `diskutil` as a
+/// fallback. Unverified.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn unmount(mnt: &Path, lazy: bool) -> bool {
+    let mut c = std::process::Command::new("umount");
+    if lazy {
+        c.arg("-f");
+    }
+    c.arg(mnt);
+    if quiet(c) {
+        return true;
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut c = std::process::Command::new("/usr/sbin/diskutil");
+        c.arg("unmount");
+        if lazy {
+            c.arg("force");
+        }
+        c.arg(mnt);
+        return quiet(c);
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+/// Windows: WinFsp has no outside unmount; in the worker, stopping the
+/// loop removes the mount, and a dead worker's mount goes with it.
+#[cfg(windows)]
+fn unmount(_: &Path, _: bool) -> bool {
+    crate::platform::fuse3::exit()
+}
+
+#[cfg(unix)]
+fn quiet(mut c: std::process::Command) -> bool {
+    c.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 /// Lazily detaches the mount at `mnt` (for the watchdog).
@@ -314,6 +428,7 @@ pub fn detach(mnt: &Path) -> bool {
 }
 
 /// Whether a vault FUSE filesystem is mounted at exactly `mnt`.
+#[cfg(target_os = "linux")]
 pub fn is_vault_mount(mnt: &Path) -> bool {
     let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
         return false;
@@ -326,6 +441,24 @@ pub fn is_vault_mount(mnt: &Path) -> bool {
     })
 }
 
+/// macOS and the BSDs: `statfs` says what is mounted there and from
+/// where (`fsname=vault`). Unverified.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn is_vault_mount(mnt: &Path) -> bool {
+    let Ok(s) = rustix::fs::statfs(mnt) else { return false };
+    let text = |a: &[std::ffi::c_char]| {
+        String::from_utf8_lossy(&a.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect::<Vec<u8>>()).into_owned()
+    };
+    text(&s.f_mntonname) == mnt.to_string_lossy() && text(&s.f_mntfromname).contains("vault")
+}
+
+/// Windows: a mount never outlives its worker.
+#[cfg(windows)]
+pub fn is_vault_mount(_: &Path) -> bool {
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
 /// Undoes mountinfo's octal escapes (`\040` for a space and so on).
 fn unesc_octal(s: &str) -> String {
     let b = s.as_bytes();
@@ -343,7 +476,8 @@ fn unesc_octal(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-struct Fs {
+/// What both adapters share: the filesystem behind the session.
+struct Core {
     vfs: Arc<Mutex<Vfs>>,
     session: Arc<Session>,
     vault: PathBuf,
@@ -351,58 +485,21 @@ struct Fs {
     gid: u32,
 }
 
-const TTL: Duration = Duration::from_secs(1);
-
-fn errno(e: E) -> fuser::Errno {
-    use fuser::Errno as N;
-    match e {
-        E::NotFound => N::ENOENT,
-        E::Exists => N::EEXIST,
-        E::NotDir => N::ENOTDIR,
-        E::IsDir => N::EISDIR,
-        E::NotEmpty => N::ENOTEMPTY,
-        E::Invalid => N::EINVAL,
-        E::NameTooLong => N::ENAMETOOLONG,
-        E::ReadOnly => N::EROFS,
-        E::NoSpace => N::ENOSPC,
-        E::TooBig => N::EFBIG,
-        E::Io => N::EIO,
-    }
+/// Why a request was not served.
+enum Refused {
+    /// The session has ended (or never admitted it).
+    Revoked,
+    Vfs(E),
 }
 
-impl Fs {
-    fn file_attr(&self, ino: u64, a: Attr) -> fuser::FileAttr {
-        let kind = if a.dir {
-            fuser::FileType::Directory
-        } else {
-            fuser::FileType::RegularFile
-        };
-        fuser::FileAttr {
-            ino: fuser::INodeNo(ino),
-            size: a.size,
-            blocks: a.size.div_ceil(512),
-            atime: a.mtime,
-            mtime: a.mtime,
-            ctime: a.mtime,
-            crtime: a.mtime,
-            kind,
-            perm: a.mode as u16,
-            nlink: if a.dir { 2 } else { 1 },
-            uid: self.uid,
-            gid: self.gid,
-            rdev: 0,
-            blksize: 4096,
-            flags: 0,
-        }
-    }
-
+impl Core {
     /// Runs `f` on the filesystem if the session admits the request.
-    fn with<T>(&self, f: impl FnOnce(&mut Vfs) -> R<T>) -> std::result::Result<T, fuser::Errno> {
-        self.session.admit().map_err(|_| fuser::Errno::EACCES)?;
+    fn with<T>(&self, f: impl FnOnce(&mut Vfs) -> R<T>) -> std::result::Result<T, Refused> {
+        self.session.admit().map_err(|_| Refused::Revoked)?;
         let mut v = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
-        let r = f(&mut v).map_err(errno)?;
+        let r = f(&mut v).map_err(Refused::Vfs)?;
         // Checked again: nothing is returned after the session ends.
-        self.session.admit().map_err(|_| fuser::Errno::EACCES)?;
+        self.session.admit().map_err(|_| Refused::Revoked)?;
         Ok(r)
     }
 
@@ -410,295 +507,45 @@ impl Fs {
         || self.session.check().is_none()
     }
 
-    fn name(n: &OsStr) -> std::result::Result<&str, fuser::Errno> {
-        n.to_str().ok_or(fuser::Errno::EINVAL)
+    /// Not admitted: a handle must close even after the session ends, but
+    /// nothing commits then (`live` says no).
+    fn release(&self, fh: u64) -> std::result::Result<(), Refused> {
+        let live = self.live();
+        let r = self.vfs.lock().unwrap_or_else(|e| e.into_inner()).release(fh, &live);
+        r.map_err(Refused::Vfs)
     }
 
-    fn entry(&self, ino: u64, reply: fuser::ReplyEntry) {
-        match self.with(|v| v.attr(ino)) {
-            Ok(a) => reply.entry(&TTL, &self.file_attr(ino, a), fuser::Generation(0)),
-            Err(e) => reply.error(e),
-        }
-    }
-}
-
-impl fuser::Filesystem for Fs {
-    fn destroy(&mut self) {
-        // Unmounted normally: commit what is left, if the session still allows it.
-        let live = || self.session.check().is_none();
+    /// Unmounted normally: commit what is left, if the session still
+    /// allows it. Whatever still failed (a full disk) can never be named
+    /// by a record once this process ends: remove its own objects.
+    fn destroy(&self) {
+        let live = self.live();
         let mut v = self.vfs.lock().unwrap_or_else(|e| e.into_inner());
         let _ = v.commit_all(&live);
-        // Whatever still failed (a full disk) can never be named by a record
-        // once this process ends: remove its own uncommitted objects.
         v.discard_all();
     }
 
-    fn lookup(&self, _: &fuser::Request, parent: fuser::INodeNo, name: &OsStr, reply: fuser::ReplyEntry) {
-        match Self::name(name).and_then(|n| self.with(|v| v.lookup(parent.0, n))) {
-            Ok(ino) => self.entry(ino, reply),
-            Err(e) => reply.error(e),
-        }
-    }
-
-    fn getattr(&self, _: &fuser::Request, ino: fuser::INodeNo, _: Option<fuser::FileHandle>, reply: fuser::ReplyAttr) {
-        match self.with(|v| v.attr(ino.0)) {
-            Ok(a) => reply.attr(&TTL, &self.file_attr(ino.0, a)),
-            Err(e) => reply.error(e),
-        }
-    }
-
-    fn setattr(
-        &self,
-        _: &fuser::Request,
-        ino: fuser::INodeNo,
-        mode: Option<u32>,
-        uid: Option<u32>,
-        gid: Option<u32>,
-        size: Option<u64>,
-        _: Option<fuser::TimeOrNow>,
-        mtime: Option<fuser::TimeOrNow>,
-        _: Option<std::time::SystemTime>,
-        _: Option<fuser::FileHandle>,
-        _: Option<std::time::SystemTime>,
-        _: Option<std::time::SystemTime>,
-        _: Option<std::time::SystemTime>,
-        _: Option<fuser::BsdFileFlags>,
-        _: bool,
-        reply: fuser::ReplyAttr,
-    ) {
-        if uid.is_some_and(|u| u != self.uid) || gid.is_some_and(|g| g != self.gid) {
-            return reply.error(fuser::Errno::EPERM);
-        }
-        let mtime = mtime.map(|t| match t {
-            fuser::TimeOrNow::SpecificTime(t) => t,
-            fuser::TimeOrNow::Now => std::time::SystemTime::now(),
-        });
-        match self.with(|v| v.setattr(ino.0, size, mode, mtime)) {
-            Ok(a) => reply.attr(&TTL, &self.file_attr(ino.0, a)),
-            Err(e) => reply.error(e),
-        }
-    }
-
-    fn open(&self, _: &fuser::Request, ino: fuser::INodeNo, flags: fuser::OpenFlags, _: bool, reply: fuser::ReplyOpen) {
-        let write = !matches!(flags.acc_mode(), fuser::OpenAccMode::O_RDONLY);
-        let trunc = flags.0 & rustix::fs::OFlags::TRUNC.bits() as i32 != 0;
-        match self.with(|v| v.open(ino.0, write, trunc)) {
-            Ok(fh) => reply.opened(fuser::FileHandle(fh), fuser::FopenFlags::FOPEN_DIRECT_IO),
-            Err(e) => reply.error(e),
-        }
-    }
-
-    fn create(
-        &self,
-        _: &fuser::Request,
-        parent: fuser::INodeNo,
-        name: &OsStr,
-        mode: u32,
-        umask: u32,
-        _: i32,
-        _: bool,
-        _: fuser::Owner,
-        reply: fuser::ReplyCreate,
-    ) {
-        let r = Self::name(name).and_then(|n| {
-            self.with(|v| {
-                let (ino, fh) = v.create(parent.0, n, mode & !umask)?;
-                Ok((ino, fh, v.attr(ino)?))
-            })
-        });
-        match r {
-            Ok((ino, fh, a)) => reply.created(
-                &TTL,
-                &self.file_attr(ino, a),
-                fuser::Generation(0),
-                fuser::FileHandle(fh),
-                fuser::FopenFlags::FOPEN_DIRECT_IO,
-            ),
-            Err(e) => reply.error(e),
-        }
-    }
-
-    fn read(
-        &self,
-        _: &fuser::Request,
-        ino: fuser::INodeNo,
-        _: fuser::FileHandle,
-        offset: u64,
-        size: u32,
-        _: fuser::OpenFlags,
-        _: Option<fuser::LockOwner>,
-        reply: fuser::ReplyData,
-    ) {
-        match self.with(|v| v.read(ino.0, offset, size)) {
-            Ok(data) => reply.data(&data),
-            Err(e) => reply.error(e),
-        }
-    }
-
-    fn write(
-        &self,
-        _: &fuser::Request,
-        ino: fuser::INodeNo,
-        _: fuser::FileHandle,
-        offset: u64,
-        data: &[u8],
-        _: fuser::WriteFlags,
-        _: fuser::OpenFlags,
-        _: Option<fuser::LockOwner>,
-        reply: fuser::ReplyWrite,
-    ) {
-        match self.with(|v| v.write(ino.0, offset, data)) {
-            Ok(n) => reply.written(n),
-            Err(e) => reply.error(e),
-        }
-    }
-
-    fn flush(&self, _: &fuser::Request, ino: fuser::INodeNo, _: fuser::FileHandle, _: fuser::LockOwner, reply: fuser::ReplyEmpty) {
-        let live = self.live();
-        match self.with(|v| v.commit(ino.0, &live)) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(e),
-        }
-    }
-
-    fn fsync(&self, _: &fuser::Request, ino: fuser::INodeNo, _: fuser::FileHandle, _: bool, reply: fuser::ReplyEmpty) {
-        let live = self.live();
-        match self.with(|v| v.commit(ino.0, &live)) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(e),
-        }
-    }
-
-    fn release(
-        &self,
-        _: &fuser::Request,
-        _: fuser::INodeNo,
-        fh: fuser::FileHandle,
-        _: fuser::OpenFlags,
-        _: Option<fuser::LockOwner>,
-        _: bool,
-        reply: fuser::ReplyEmpty,
-    ) {
-        // Not admitted: a handle must close even after the session ends,
-        // but nothing commits then (`live` says no).
-        let live = self.live();
-        let r = self.vfs.lock().unwrap_or_else(|e| e.into_inner()).release(fh.0, &live);
-        match r {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(errno(e)),
-        }
-    }
-
-    fn opendir(&self, _: &fuser::Request, ino: fuser::INodeNo, _: fuser::OpenFlags, reply: fuser::ReplyOpen) {
-        match self.with(|v| v.entries(ino.0).map(|_| ())) {
-            Ok(()) => reply.opened(fuser::FileHandle(0), fuser::FopenFlags::empty()),
-            Err(e) => reply.error(e),
-        }
-    }
-
-    fn readdir(&self, _: &fuser::Request, ino: fuser::INodeNo, _: fuser::FileHandle, offset: u64, mut reply: fuser::ReplyDirectory) {
-        let entries = match self.with(|v| v.entries(ino.0)) {
-            Ok(e) => e,
-            Err(e) => return reply.error(e),
-        };
-        for (k, (i, name, dir)) in entries.into_iter().enumerate().skip(offset as usize) {
-            let kind = if dir {
-                fuser::FileType::Directory
-            } else {
-                fuser::FileType::RegularFile
-            };
-            if reply.add(fuser::INodeNo(i), k as u64 + 1, kind, name) {
-                break;
-            }
-        }
-        reply.ok();
-    }
-
-    fn mkdir(&self, _: &fuser::Request, parent: fuser::INodeNo, name: &OsStr, _: u32, _: u32, _: fuser::Owner, reply: fuser::ReplyEntry) {
-        match Self::name(name).and_then(|n| self.with(|v| v.mkdir(parent.0, n))) {
-            Ok(ino) => self.entry(ino, reply),
-            Err(e) => reply.error(e),
-        }
-    }
-
-    fn unlink(&self, _: &fuser::Request, parent: fuser::INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
-        match Self::name(name).and_then(|n| self.with(|v| v.unlink(parent.0, n))) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(e),
-        }
-    }
-
-    fn rmdir(&self, _: &fuser::Request, parent: fuser::INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
-        match Self::name(name).and_then(|n| self.with(|v| v.rmdir(parent.0, n))) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(e),
-        }
-    }
-
-    fn rename(
-        &self,
-        _: &fuser::Request,
-        parent: fuser::INodeNo,
-        name: &OsStr,
-        newparent: fuser::INodeNo,
-        newname: &OsStr,
-        flags: fuser::RenameFlags,
-        _: Option<fuser::Owner>,
-        reply: fuser::ReplyEmpty,
-    ) {
-        // Exchanging two names cannot be done atomically in this format.
-        if flags.intersects(fuser::RenameFlags::RENAME_EXCHANGE | fuser::RenameFlags::RENAME_WHITEOUT) {
-            return reply.error(fuser::Errno::EINVAL);
-        }
-        let noreplace = flags.contains(fuser::RenameFlags::RENAME_NOREPLACE);
-        let r = Self::name(name)
-            .and_then(|a| Self::name(newname).map(|b| (a, b)))
-            .and_then(|(a, b)| self.with(|v| v.rename(parent.0, a, newparent.0, b, noreplace)));
-        match r {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(e),
-        }
-    }
-
-    fn symlink(&self, _: &fuser::Request, _: fuser::INodeNo, _: &OsStr, _: &Path, _: fuser::Owner, reply: fuser::ReplyEntry) {
-        reply.error(fuser::Errno::EPERM);
-    }
-
-    fn link(&self, _: &fuser::Request, _: fuser::INodeNo, _: fuser::INodeNo, _: &OsStr, reply: fuser::ReplyEntry) {
-        reply.error(fuser::Errno::EPERM);
-    }
-
-    fn statfs(&self, _: &fuser::Request, _: fuser::INodeNo, reply: fuser::ReplyStatfs) {
-        let files = match self.with(|v| Ok(v.file_count())) {
-            Ok(n) => n,
-            Err(e) => return reply.error(e),
-        };
-        // Capacity is that of the storage holding the vault.
-        match rustix::fs::statvfs(&self.vault) {
-            Ok(s) => reply.statfs(
-                s.f_blocks * s.f_frsize / 4096,
-                s.f_bfree * s.f_frsize / 4096,
-                s.f_bavail * s.f_frsize / 4096,
-                files,
-                s.f_ffree,
-                4096,
-                255,
-                4096,
-            ),
-            Err(_) => reply.statfs(0, 0, 0, files, 0, 4096, 255, 4096),
-        }
+    /// Capacity is that of the storage holding the vault, in 4 KiB blocks.
+    fn space(&self) -> std::result::Result<crate::platform::fuse3::Space, Refused> {
+        let files = self.with(|v| Ok(v.file_count()))?;
+        let (total, free, avail, ffree) = crate::platform::fs::space(&self.vault).unwrap_or_default();
+        Ok(crate::platform::fuse3::Space {
+            blocks: total / 4096,
+            bfree: free / 4096,
+            bavail: avail / 4096,
+            files,
+            ffree,
+        })
     }
 }
 
-/// The worker. Its standard output says "ok N" or why not, then closes.
+/// The worker. Its standard output gets one line, "ok N" or why not.
 pub fn run(vault: &Path, mnt: &Path, sock: &Path, policy: &str) -> i32 {
     let report = |msg: &str| {
         let mut out = std::io::stdout();
-        let _ = out.write_all(msg.as_bytes());
+        let _ = out.write_all(format!("{msg}\n").as_bytes());
         let _ = out.flush();
-        if let Ok(null) = rustix::fs::open("/dev/null", rustix::fs::OFlags::WRONLY, rustix::fs::Mode::empty()) {
-            let _ = rustix::stdio::dup2_stdout(&null);
-        }
+        ipc::close_stdout();
     };
     match serve(vault, mnt, sock, policy, &report) {
         Ok(()) => 0,
@@ -709,12 +556,77 @@ pub fn run(vault: &Path, mnt: &Path, sock: &Path, policy: &str) -> i32 {
     }
 }
 
+/// Which FUSE implementation serves the mount.
+fn use_libfuse() -> bool {
+    !cfg!(target_os = "linux") || std::env::var_os("VAULT_MOUNT_BACKEND").is_some_and(|v| v == "libfuse3")
+}
+
+/// Mount options for the FUSE 3 library, per platform.
+fn library_options(writable: bool) -> String {
+    let rw = if writable { "rw" } else { "ro" };
+    // Timeouts, hard_remove and direct I/O are set in `init` (fuse3.rs).
+    if cfg!(windows) {
+        // WinFsp: this user owns everything; no access for others.
+        "uid=-1,gid=-1,umask=077,volname=Vault,FileSystemName=Vault".into()
+    } else if cfg!(target_vendor = "apple") {
+        // No ._ files or extended attributes written by Finder.
+        format!("fsname=vault,volname=Vault,{rw},nosuid,nodev,noexec,noappledouble,noapplexattr,default_permissions")
+    } else {
+        format!("fsname=vault,subtype=vault,{rw},nosuid,nodev,noexec,noatime,default_permissions")
+    }
+}
+
+/// Mounts `core` at `mnt`; the returned thread ends when it is unmounted
+/// (after saving, through `Core::destroy`).
+fn mount_core(core: Core, mnt: &Path, writable: bool) -> std::io::Result<std::thread::JoinHandle<()>> {
+    if use_libfuse() {
+        let m = crate::platform::fuse3::mount(mnt, &library_options(writable), Box::new(pathfs::PathFs(core)))?;
+        return std::thread::Builder::new().name("fuse".into()).spawn(move || m.run());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut config = ::fuser::Config::default();
+        config.mount_options = vec![
+            ::fuser::MountOption::FSName("vault".into()),
+            ::fuser::MountOption::Subtype("vault".into()),
+            if writable {
+                ::fuser::MountOption::RW
+            } else {
+                ::fuser::MountOption::RO
+            },
+            ::fuser::MountOption::NoSuid,
+            ::fuser::MountOption::NoDev,
+            ::fuser::MountOption::NoExec,
+            ::fuser::MountOption::NoAtime,
+            ::fuser::MountOption::DefaultPermissions,
+        ];
+        let bg = ::fuser::Session::new(fuser::Fs(core), mnt, &config).and_then(::fuser::Session::spawn)?;
+        std::thread::Builder::new().name("fuse".into()).spawn(move || {
+            let _ = bg.join();
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    unreachable!("the library backend is the only one here")
+}
+
+/// What reaches the control loop.
+enum Msg {
+    /// A monitor revoked the session.
+    Wake,
+    Request(String, ipc::Conn),
+}
+
 fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str)) -> Result<()> {
-    use crate::platform::memory::{LockedBuf, harden_process};
-    use crate::sentinel::{logind, usb, watchdog};
+    use crate::platform::memory::{DEBUG_BLOCKED, DUMPS_BLOCKED, LockedBuf, harden_process};
+    #[cfg(target_os = "linux")]
+    use crate::sentinel::logind as desktop;
+    #[cfg(not(target_os = "linux"))]
+    use crate::sentinel::screen as desktop;
+    use crate::sentinel::watchdog;
     let o = Options::decode(opts).ok_or("bad mount options")?;
     o.check().map_err(Error::new)?;
     // Out of the caller's session, so closing its terminal does not end us.
+    #[cfg(unix)]
     let _ = rustix::process::setsid();
     if std::fs::read(vault.join(MARKER_NAME)).ok().as_deref() != Some(MARKER_CONTENT) {
         crate::bail!("{} is not a vault; run vault init", vault.display());
@@ -737,7 +649,7 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
     };
     harden_process()?;
     let mut secret = LockedBuf::new(2 + crate::crypto::kem::SEED_SIZE)?;
-    crate::agent::read_fd0(secret.as_mut_slice()).map_err(|_| Error::new("no key received"))?;
+    ipc::read_stdin_exact(secret.as_mut_slice()).map_err(|_| Error::new("no key received"))?;
     // The countdown runs from here, including the time spent mounting.
     let session = Arc::new(Session::new(o.policy, Box::new(crate::session::SystemClock)));
     let (id, reauth) = {
@@ -782,20 +694,21 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
         }
     };
 
-    // Monitors revoke and wake the loop below.
-    let (wake_r, wake_w) = UnixStream::pair()?;
-    wake_r.set_nonblocking(true)?;
+    // Monitors revoke and wake the loop below; requests arrive the same way.
+    let (tx, rx) = std::sync::mpsc::channel::<Msg>();
     let revoke: Arc<dyn Fn(Reason) + Send + Sync> = {
         let session = Arc::clone(&session);
-        let wake_w = Arc::new(wake_w);
+        let tx = tx.clone();
         Arc::new(move |r| {
             session.revoke(r);
-            let _ = (&*wake_w).write(&[1]);
+            let _ = tx.send(Msg::Wake);
         })
     };
-    let os = logind::start(&o, Arc::clone(&session), Arc::clone(&revoke))?;
+    let os = desktop::start(&o, Arc::clone(&session), Arc::clone(&revoke))?;
     let device = match &o.device {
+        #[cfg(target_os = "linux")]
         Some(dev) => {
+            use crate::sentinel::usb;
             let revoke = Arc::clone(&revoke);
             usb::watch(
                 PathBuf::from(usb::SYSFS),
@@ -805,47 +718,39 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
             .map_err(|e| Error::new(format!("the required device: {e}")))?;
             Prot::Active
         }
+        #[cfg(not(target_os = "linux"))]
+        Some(_) => crate::bail!("requiring a device is available on Linux only"),
         None => Prot::DisabledByUser,
     };
 
-    if UnixStream::connect(sock).is_ok() {
+    if ping(sock) {
         crate::bail!("{} is already mounted", mnt.display());
     }
-    let _ = std::fs::remove_file(sock);
-    let listener = UnixListener::bind(sock).map_err(|e| Error::io("listen unix", sock, &e))?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600)).map_err(|e| Error::io("chmod", sock, &e))?;
-    }
-    let fs = Fs {
+    let listener = ipc::Listener::bind(sock).map_err(|e| Error::io("listen", sock, &e))?;
+    #[cfg(unix)]
+    let (uid, gid) = (rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw());
+    #[cfg(windows)]
+    let (uid, gid) = (0, 0);
+    let core = Core {
         vfs: Arc::clone(&vfs),
         session: Arc::clone(&session),
         vault: vault.to_path_buf(),
-        uid: rustix::process::getuid().as_raw(),
-        gid: rustix::process::getgid().as_raw(),
+        uid,
+        gid,
     };
-    let mut config = fuser::Config::default();
-    config.mount_options = vec![
-        fuser::MountOption::FSName("vault".into()),
-        fuser::MountOption::Subtype("vault".into()),
-        if o.writable {
-            fuser::MountOption::RW
-        } else {
-            fuser::MountOption::RO
-        },
-        fuser::MountOption::NoSuid,
-        fuser::MountOption::NoDev,
-        fuser::MountOption::NoExec,
-        fuser::MountOption::NoAtime,
-        fuser::MountOption::DefaultPermissions,
-    ];
-    let bg = match fuser::Session::new(fs, mnt, &config).and_then(fuser::Session::spawn) {
+    let bg = match mount_core(core, mnt, o.writable) {
         Ok(bg) => bg,
         Err(e) => {
             let _ = std::fs::remove_file(sock);
             return Err(Error::io("mount", mnt, &e));
         }
     };
+    {
+        let tx = tx.clone();
+        ipc::serve(listener, LINE, TIMEOUT, move |line, c| {
+            let _ = tx.send(Msg::Request(line, c));
+        })?;
+    }
     let (mut dog, _dog_pipe) = match watchdog::spawn(sock, mnt, o.log) {
         Ok(d) => d,
         Err(e) => {
@@ -876,8 +781,15 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
     let protections = [
         ("key-memory", Prot::Active),
         ("buffers-locked", if mem.locked { Prot::Active } else { Prot::Failed }),
-        ("no-core-dumps", if mem.no_dump { Prot::Active } else { Prot::Failed }),
-        ("not-debuggable", Prot::Active),
+        (
+            "no-core-dumps",
+            if mem.no_dump || DUMPS_BLOCKED {
+                Prot::Active
+            } else {
+                Prot::Unsupported
+            },
+        ),
+        ("not-debuggable", if DEBUG_BLOCKED { Prot::Active } else { Prot::Unsupported }),
         ("guard-pages", Prot::Active),
         ("sleep-on-resume", on(o.policy.lock_on_sleep)),
         ("sleep-before-suspend", os.suspend),
@@ -902,7 +814,6 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
     };
     let mut bg = Some(bg);
     let mut challenge: Option<(String, std::time::Instant)> = None;
-    listener.set_nonblocking(true)?;
     loop {
         if let Some(r) = session.check() {
             return end(r);
@@ -912,25 +823,11 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
             continue;
         }
         let wait = session.remaining().unwrap_or(Duration::MAX).min(Duration::from_secs(1));
-        let t = rustix::time::Timespec {
-            tv_sec: wait.as_secs() as i64,
-            tv_nsec: wait.subsec_nanos() as _,
+        let Ok(Msg::Request(line, mut c)) = rx.recv_timeout(wait) else {
+            continue;
         };
-        let mut fds = [
-            rustix::event::PollFd::new(&listener, rustix::event::PollFlags::IN),
-            rustix::event::PollFd::new(&wake_r, rustix::event::PollFlags::IN),
-        ];
-        match rustix::event::poll(&mut fds, Some(&t)) {
-            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
-            Ok(_) => {}
-            Err(e) => return Err(std::io::Error::from(e).into()),
-        }
-        let mut sink = [0u8; 64];
-        while matches!((&wake_r).read(&mut sink), Ok(n) if n > 0) {}
-        let Ok((c, _)) = listener.accept() else { continue };
-        let Some(line) = request(&c) else { continue };
-        let reply = |s: &str| {
-            let _ = (&c).write_all(format!("{s}\n").as_bytes());
+        let mut reply = |s: &str| {
+            let _ = c.write_all(format!("{s}\n").as_bytes());
         };
         let Some(cmd) = line.strip_prefix(PROTOCOL).and_then(|l| l.strip_prefix(' ')) else {
             reply("error unsupported protocol version");
@@ -1042,22 +939,9 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
 fn limit_text() -> String {
     match crate::platform::memory::memlock_limit() {
         Some(b) => format!("{} KiB", b / 1024),
+        None if cfg!(windows) => "the working-set quota".into(),
         None => "unlimited".into(),
     }
-}
-
-/// One control line from a client of this user, or None.
-fn request(c: &UnixStream) -> Option<String> {
-    let cred = rustix::net::sockopt::socket_peercred(c).ok()?;
-    if cred.uid != rustix::process::getuid() {
-        return None;
-    }
-    c.set_nonblocking(false).ok()?;
-    c.set_read_timeout(Some(TIMEOUT)).ok()?;
-    c.set_write_timeout(Some(TIMEOUT)).ok()?;
-    let mut line = String::new();
-    std::io::BufReader::new(c.take(LINE as u64)).read_line(&mut line).ok()?;
-    line.ends_with('\n').then(|| line.trim_end().to_string())
 }
 
 #[cfg(test)]

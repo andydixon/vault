@@ -498,7 +498,7 @@ pub fn main() -> i32 {
         say!("{USAGE}");
         return 2;
     }
-    #[cfg(all(feature = "mount", target_os = "linux"))]
+    #[cfg(feature = "mount")]
     if args[1] == crate::sentinel::watchdog::CMD && args.len() == 6 {
         return crate::sentinel::watchdog::run(
             &args[2].to_string_lossy(),
@@ -507,7 +507,7 @@ pub fn main() -> i32 {
             args[5] == "log",
         );
     }
-    #[cfg(all(feature = "mount", target_os = "linux"))]
+    #[cfg(feature = "mount")]
     if args[1] == crate::mount::MOUNT_CMD && args.len() == 6 {
         return crate::mount::run(
             Path::new(&args[2]),
@@ -837,8 +837,9 @@ fn run(cmd: &str, args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-/// `mount` and its companions; elsewhere each says it is unsupported.
-#[cfg(all(feature = "mount", target_os = "linux"))]
+/// `mount` and its companions; without the feature each says it is
+/// unsupported.
+#[cfg(feature = "mount")]
 mod mounts {
     use super::*;
     use crate::mount;
@@ -852,7 +853,7 @@ mod mounts {
     }
 
     pub fn mount(ctx: &Ctx, mnt: &Path) -> Result<()> {
-        use crate::sentinel::{Options, Profile, Want, parse_extend, parse_idle, usb};
+        use crate::sentinel::{Options, Profile, Want, parse_extend, parse_idle};
         let f = &ctx.flags;
         let profile = match &f.profile {
             None => Profile::Standard,
@@ -901,7 +902,13 @@ mod mounts {
         }
         o.writable = !f.read_only && !f.forensic;
         o.forensic = f.forensic;
+        #[cfg(not(target_os = "linux"))]
+        if f.require_device.is_some() {
+            crate::bail!("--require-device is available on Linux only; see docs/HARDWARE_TETHERING.md");
+        }
+        #[cfg(target_os = "linux")]
         if let Some(d) = &f.require_device {
+            use crate::sentinel::usb;
             let list = usb::load(&usb::registry_path()?)?;
             o.device = Some(usb::resolve(&list, d).ok_or_else(|| {
                 Error::new(format!(
@@ -1097,10 +1104,10 @@ mod mounts {
     }
 }
 
-#[cfg(not(all(feature = "mount", target_os = "linux")))]
+#[cfg(not(feature = "mount"))]
 mod mounts {
     use super::*;
-    const UNSUPPORTED: &str = "mounting is not supported on this platform or build; see docs/PLATFORM_SUPPORT.md";
+    const UNSUPPORTED: &str = "this build has no mount support (the mount feature); see docs/PLATFORM_SUPPORT.md";
     pub fn mount(_: &Ctx, _: &Path) -> Result<()> {
         Err(Error::new(UNSUPPORTED))
     }

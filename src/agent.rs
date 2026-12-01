@@ -233,20 +233,6 @@ mod imp {
         }
     }
 
-    #[cfg_attr(not(all(feature = "mount", target_os = "linux")), allow(dead_code))]
-    pub(crate) fn read_fd0(buf: &mut [u8]) -> std::io::Result<()> {
-        let mut done = 0;
-        while done < buf.len() {
-            match rustix::io::read(rustix::stdio::stdin(), &mut buf[done..]) {
-                Ok(0) => return Err(std::io::ErrorKind::UnexpectedEof.into()),
-                Ok(n) => done += n,
-                Err(rustix::io::Errno::INTR) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
-    }
-
     /// The agent process. Returns when it expires or is told to quit.
     pub fn run(sock: &Path, ttl: &str, mode: &str) {
         let mut out = std::io::stdout();
@@ -272,7 +258,7 @@ mod imp {
         };
         // Read straight from fd 0 into the locked page: std's buffered
         // stdin would leave a copy in ordinary heap memory.
-        if read_fd0(secret.as_mut_slice()).is_err() {
+        if crate::platform::ipc::read_stdin_exact(secret.as_mut_slice()).is_err() {
             return report(&mut out, "no key received");
         }
         {
@@ -379,8 +365,6 @@ mod imp {
     }
 }
 
-#[cfg(all(feature = "mount", target_os = "linux"))]
-pub(crate) use imp::read_fd0;
 #[cfg(unix)]
 pub use imp::{command, identity, run, start, stop};
 

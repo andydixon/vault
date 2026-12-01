@@ -11,7 +11,9 @@
 //!   a bounded sleep-delay inhibitor so the lock happens before suspend.
 //! - `usb` (Linux): presence of an enrolled USB device, from kernel uevents
 //!   with a sysfs re-check every second.
-//! - `watchdog` (Unix): a separate process, holding no secrets, that kills
+//! - `screen` (macOS and Windows, unverified): screen lock, session
+//!   switching and input idle time, polled every second.
+//! - `watchdog`: a separate process, holding no secrets, that kills
 //!   a stalled worker and detaches mounts left behind by a dead one.
 //!
 //! A monitor the policy requires that cannot start refuses the mount; one
@@ -24,9 +26,11 @@ use std::time::Duration;
 
 #[cfg(all(feature = "mount", target_os = "linux"))]
 pub mod logind;
+#[cfg(all(feature = "mount", not(target_os = "linux")))]
+pub mod screen;
 #[cfg(target_os = "linux")]
 pub mod usb;
-#[cfg(all(feature = "mount", target_os = "linux"))]
+#[cfg(feature = "mount")]
 pub mod watchdog;
 
 /// Named policy templates; every setting can still be overridden.

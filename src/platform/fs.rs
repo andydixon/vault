@@ -436,6 +436,26 @@ fn check_component(name: &OsStr) -> io::Result<()> {
     }
 }
 
+/// Capacity of the filesystem holding `p`: `(total, free, available)`
+/// bytes and free file slots, or `None` if the system will not say.
+#[cfg(unix)]
+pub fn space(p: &Path) -> Option<(u64, u64, u64, u64)> {
+    let s = rustix::fs::statvfs(p).ok()?;
+    let f = s.f_frsize;
+    Some((s.f_blocks * f, s.f_bfree * f, s.f_bavail * f, s.f_ffree))
+}
+
+/// Windows: `GetDiskFreeSpaceExW`; free file slots are not limited.
+#[cfg(windows)]
+pub fn space(p: &Path) -> Option<(u64, u64, u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    let w: Vec<u16> = p.as_os_str().encode_wide().chain(Some(0)).collect();
+    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+    // SAFETY: a NUL-terminated path and three locals to write.
+    (unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) } != 0).then_some((total, free, avail, u32::MAX as u64))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

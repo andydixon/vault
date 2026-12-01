@@ -162,7 +162,6 @@ impl Identity {
     /// Locks the pages holding this identity's secrets (the seed, both
     /// private keys and the structure itself) against swapping. Pages are
     /// shared with neighbouring heap data and stay locked until exit.
-    #[cfg(unix)]
     pub fn lock_memory(&self) -> std::io::Result<()> {
         use crate::platform::memory::lock_region;
         lock_region(self)?;

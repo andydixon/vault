@@ -10,9 +10,10 @@
 //! - Every [`PING`] it asks the worker's control loop, which is what
 //!   enforces the session, for a reply. After [`FAILURES`] missed replies
 //!   in a row the enforcement is presumed stalled: the watchdog kills the
-//!   worker (through a pidfd, so never another process that reused the
-//!   number) and detaches the mount. Killing the worker aborts the FUSE
-//!   connection, so open files fail from then on.
+//!   worker (through a pidfd on Linux, a process handle on Windows, and
+//!   elsewhere only while it is still our parent, so never another process
+//!   that reused the number) and detaches the mount. Killing the worker
+//!   aborts the FUSE connection, so open files fail from then on.
 //! - The worker in turn treats the watchdog's exit as a failure and
 //!   revokes the session.
 //!
@@ -40,13 +41,13 @@ pub fn spawn(sock: &Path, mnt: &Path, log: bool) -> std::io::Result<(std::proces
         .arg(if log { "log" } else { "nolog" })
         .env_clear();
     // Only what the activity log needs to find its file.
-    for v in ["HOME", "XDG_STATE_HOME", "PATH"] {
+    for v in ["HOME", "XDG_STATE_HOME", "PATH", "LOCALAPPDATA", "SystemRoot"] {
         if let Some(x) = std::env::var_os(v) {
             c.env(v, x);
         }
     }
     let child = c
-        .current_dir("/")
+        .current_dir(std::env::temp_dir())
         .stdin(r)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -56,46 +57,38 @@ pub fn spawn(sock: &Path, mnt: &Path, log: bool) -> std::io::Result<(std::proces
 
 /// The watchdog's main loop; returns its exit status.
 pub fn run(pid: &str, sock: &Path, mnt: &Path, log: bool) -> i32 {
-    use rustix::event::{PollFd, PollFlags, poll};
-    let Some(pid) = pid.parse::<i32>().ok().and_then(rustix::process::Pid::from_raw) else {
-        return 2;
-    };
+    use std::sync::mpsc::RecvTimeoutError;
     // Only ever the worker that started us.
-    if rustix::process::getppid() != Some(pid) {
-        return 2;
-    }
-    let Ok(pidfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) else {
+    let Some(parent) = pid.parse::<u32>().ok().and_then(|p| crate::platform::ipc::Parent::open(p).ok()) else {
         return 2;
     };
-    let stdin = std::io::stdin();
+    // The worker never writes: end of file (or an error) means it has gone.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut b = [0u8; 1];
+        let _ = std::io::Read::read(&mut std::io::stdin(), &mut b);
+        let _ = tx.send(());
+    });
     let mut misses = 0;
-    let t = rustix::time::Timespec {
-        tv_sec: PING.as_secs() as i64,
-        tv_nsec: 0,
-    };
     loop {
-        let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
-        match poll(&mut fds, Some(&t)) {
-            Ok(0) | Err(rustix::io::Errno::INTR) => {}
-            // Readable or hung up: the worker has gone (it never writes).
-            Ok(_) => {
+        match rx.recv_timeout(PING) {
+            Err(RecvTimeoutError::Timeout) => {}
+            _ => {
                 cleanup(sock, mnt);
                 return 0;
             }
-            Err(_) => return 1,
         }
         match crate::mount::ping(sock) {
             true => misses = 0,
             false => misses += 1,
         }
         if misses >= FAILURES {
-            let _ = rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
+            parent.kill();
             if log {
                 crate::activity::record("watchdog: the mount stopped answering; its worker was ended");
             }
             // Wait for the death to close the pipe, briefly.
-            let mut fds = [PollFd::new(&stdin, PollFlags::IN)];
-            let _ = poll(&mut fds, Some(&rustix::time::Timespec { tv_sec: 5, tv_nsec: 0 }));
+            let _ = rx.recv_timeout(Duration::from_secs(5));
             cleanup(sock, mnt);
             return 0;
         }
@@ -112,7 +105,7 @@ fn cleanup(sock: &Path, mnt: &Path) {
     if crate::mount::is_vault_mount(mnt) {
         crate::mount::detach(mnt);
     }
-    if std::os::unix::net::UnixStream::connect(sock).is_err() {
-        let _ = std::fs::remove_file(sock);
-    }
+    // A named pipe goes with its process; a socket file stays behind.
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(sock);
 }
