@@ -50,6 +50,7 @@ cargo test --locked                 # unit, CLI and Go-interoperability tests
 ./build.sh                          # every target this host can build, into ./dist
 TARGETS="linux/amd64 windows/amd64" ./build.sh
 ./build.sh --all                    # CLI, Vault Desktop, Sentinel, installers
+TARGETS=darwin/arm64 ./build.sh --all # Apple silicon only (darwin/amd64 for Intel)
 ./build.sh --desktop --test         # one component, then tests and checks
 ```
 
@@ -65,6 +66,11 @@ into `dist/cli/`, `dist/desktop/`, `dist/sentinel/` and `dist/installers/`,
 with build manifests, CycloneDX SBOMs, third-party notices, a platform
 matrix and `dist/checksums/SHA256SUMS`; see `docs/BUILDING.md`, and
 `docs/PACKAGING.md` for the packages and installers.
+
+On Apple silicon, `./build.sh --all` puts the macOS app in
+`dist/desktop/darwin-arm64/Vault.app` and the CLI in
+`dist/cli/darwin-arm64/vault` and `dist/vault-darwin-arm64`. On Intel Macs,
+the paths use `darwin-amd64`.
 
 For development, Vault Desktop (`desktop/`, egui) and the command line are
 built together, per platform, by `scripts/build-all.sh` (on Windows,

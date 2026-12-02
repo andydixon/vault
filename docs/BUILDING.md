@@ -95,7 +95,7 @@ tools). Each SBOM lists the crates the component links on its target
 SHA-256 from `Cargo.lock`, licence expression and repository). Features are
 resolved for the whole workspace, so the CLI's list can include a crate
 only the desktop's feature choices pull in: it errs towards listing more.
-The notices list every crate for every platform.
+The notices list the crates for the targets built for each component.
 
 ## What "built" means
 
@@ -117,16 +117,17 @@ test (`scripts/smoke.sh`) of the CLI binary built for the host itself.
 | Desktop for the other Linux architecture | zig and `cargo-zigbuild` (glibc 2.31) |
 | Desktop for Windows | Windows with MSVC, or MinGW-w64 on Linux (x86-64 only) |
 | Desktop for macOS | a Mac with the Xcode command line tools |
-| Manifests, SBOMs, notices | `python3` (3.11 or later) |
+| Manifests, SBOMs, notices | `python3` (3.8 or later, including Apple's system Python) |
 | Installers | see `docs/PACKAGING.md` |
 
-Every CLI target also needs its Rust standard library
-(`rustup target add <triple>`; CI's release job adds them all); one that
-is missing is reported, not added behind your back.
+CLI and Desktop targets built with `cargo` or `cargo-zigbuild` need their
+Rust standard libraries (`rustup target add <triple>`).
 
 A target the host cannot build is reported as `SKIPPED` with what is
-missing, recorded in the matrix, and makes the script exit non-zero; the
-other targets are still built. Logs are in `target/build-sh-logs/`.
+missing and recorded in the matrix. `./build.sh --all` without `TARGETS`
+succeeds when it produces artefacts and all attempted builds succeed.
+With `TARGETS` set, skipped targets cause a non-zero exit. Logs are in
+`target/build-sh-logs/`.
 
 A desktop binary built natively on a Linux host links that host's glibc,
 so it may not run on older distributions; the packages

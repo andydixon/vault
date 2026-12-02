@@ -29,7 +29,7 @@ printf 'small\n' >small
 v add big 2>/dev/null
 v add small dir 2>/dev/null
 v add empty dir 2>/dev/null
-[[ $(v list | wc -l) == 3 ]] || { echo "FAIL list"; exit 1; }
+[[ $(v list | wc -l) -eq 3 ]] || { echo "FAIL list"; exit 1; }
 v get big -o big.out 2>/dev/null && cmp big big.out
 v get dir/small -o small.out 2>/dev/null && cmp small small.out
 if [[ -n $ref ]]; then
@@ -39,5 +39,5 @@ if [[ -n $ref ]]; then
 	v get r.txt -o r.out 2>/dev/null && cmp r.txt r.out
 fi
 v rm -rf dir 2>/dev/null
-[[ $(v list | wc -l) == $([[ -n $ref ]] && echo 2 || echo 1) ]] || { echo "FAIL rm"; exit 1; }
+[[ $(v list | wc -l) -eq $([[ -n $ref ]] && echo 2 || echo 1) ]] || { echo "FAIL rm"; exit 1; }
 echo "ok $(basename "$bin")${emu:+ (under $emu)}"

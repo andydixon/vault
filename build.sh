@@ -26,7 +26,7 @@
 #   --installers  Linux .deb/.rpm/Arch packages (packaging/package.sh), the
 #                 macOS .dmg and .pkg (on a Mac), the Windows installer (with
 #                 Inno Setup's iscc)
-#   --all         all of the above
+#   --all         all of the above; without TARGETS, skip unavailable targets
 #   --test        run `cargo test`, then check whatever is in OUT: checksums,
 #                 manifests and SBOMs, and a smoke test of the CLI binary the
 #                 host can run. On its own it builds nothing.
@@ -64,7 +64,8 @@
 # host's own Linux architecture, zig for the other, MinGW-w64 for Windows on
 # Linux, a Mac for macOS).
 # A requested target the host cannot build is reported (SKIPPED, with what is
-# missing), the others are still built, and the script exits non-zero. See
+# missing), and the others are still built. Skips cause a non-zero exit
+# except with --all and no explicit TARGETS. See
 # docs/PLATFORMS.md for the Go targets with no Rust equivalent; asking for one
 # is an error. docs/BUILDING.md and docs/PACKAGING.md say more.
 #
@@ -117,7 +118,7 @@ openbsd/arm64 openbsd/ppc64 openbsd/riscv64 plan9/386 plan9/amd64 plan9/arm sola
 
 usage() { sed -n '2,/^set -euo/p' "$0" | sed -e '/^set -euo/d' -e 's/^# \{0,1\}//'; }
 
-want_cli=0 want_desktop=0 want_sentinel=0 want_lifeboat=0 want_installers=0 want_test=0 any=0
+want_cli=0 want_desktop=0 want_sentinel=0 want_lifeboat=0 want_installers=0 want_test=0 want_all=0 any=0
 for a in "$@"; do
 	case $a in
 	--cli) want_cli=1 any=1 ;;
@@ -125,7 +126,7 @@ for a in "$@"; do
 	--sentinel | --adapters) want_sentinel=1 any=1 ;;
 	--lifeboat) want_lifeboat=1 any=1 ;;
 	--installers) want_installers=1 any=1 ;;
-	--all) want_cli=1 want_desktop=1 want_sentinel=1 want_lifeboat=1 want_installers=1 any=1 ;;
+	--all) want_cli=1 want_desktop=1 want_sentinel=1 want_lifeboat=1 want_installers=1 want_all=1 any=1 ;;
 	--test) want_test=1 ;;
 	-h | --help) usage; exit 0 ;;
 	*) echo "unknown option: $a (see --help)" >&2; exit 2 ;;
@@ -138,6 +139,9 @@ out=${OUT:-dist}
 jobs=${JOBS:-1}
 explicit_targets=${TARGETS:+1}
 targets=${TARGETS:-$(table | awk '{print $1}')}
+skip_status=1
+[[ $want_all == 1 && -z $explicit_targets ]] && skip_status=0
+export skip_status
 
 # Never clean anything but our own output, and never in a directory that
 # matters: OUT must be a dedicated directory, not /, $HOME or the tree.
@@ -157,6 +161,16 @@ export logs
 
 # record COMPONENT OS/ARCH RESULT [REASON]: one line of the platform matrix.
 record() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "${4:-}" >>"$OUT_DIR/manifests/status-$1.tsv"; }
+
+skip() {
+	echo "SKIPPED $1 $2: $3" >&2
+	record "$1" "$2" skipped "$3"
+	return "$skip_status"
+}
+
+rust_target_missing() {
+	command -v rustup >/dev/null && ! rustup target list --installed | grep -qx -- "$1"
+}
 
 # build_one COMPONENT OS/ARCH: the vault binary. COMPONENT cli also writes the
 # flat vault-OS-ARCH name; sentinel builds with the mount feature named.
@@ -181,7 +195,7 @@ build_one() {
 	case $method in
 	zig)
 		command -v cargo-zigbuild >/dev/null && command -v zig >/dev/null ||
-			{ why="needs cargo-zigbuild and zig"; echo "SKIPPED $comp $want: $why" >&2; record "$comp" "$want" skipped "$why"; return 1; }
+			{ skip "$comp" "$want" "needs cargo-zigbuild and zig"; return $?; }
 		cmd=(cargo zigbuild) ;;
 	mac)
 		if [[ $HOST_OS == Darwin ]]; then
@@ -192,18 +206,17 @@ build_one() {
 			# than the macOS keychain.
 			cmd=(cargo zigbuild --no-default-features --features mount)
 		else
-			why="needs a Mac, or cargo-zigbuild and zig"
-			echo "SKIPPED $comp $want: $why" >&2; record "$comp" "$want" skipped "$why"; return 1
+			skip "$comp" "$want" "needs a Mac, or cargo-zigbuild and zig"; return $?
 		fi ;;
 	cross)
 		command -v cross >/dev/null && command -v docker >/dev/null ||
-			{ why="needs cross and docker"; echo "SKIPPED $comp $want: $why" >&2; record "$comp" "$want" skipped "$why"; return 1; }
+			{ skip "$comp" "$want" "needs cross and docker"; return $?; }
 		cmd=(cross build) ;;
 	esac
 	# cross brings its own standard library; the others need rustup's.
-	if [[ $method != cross ]] && command -v rustup >/dev/null && ! rustup target list --installed | grep -qx -- "$triple"; then
+	if [[ $method != cross ]] && rust_target_missing "$triple"; then
 		why="needs the Rust standard library for $triple (rustup target add $triple)"
-		echo "SKIPPED $comp $want: $why" >&2; record "$comp" "$want" skipped "$why"; return 1
+		skip "$comp" "$want" "$why"; return $?
 	fi
 	# The default features (system-roots, mount); the zig-built macOS binary
 	# has mount without system-roots; sentinel names mount explicitly (the
@@ -232,11 +245,11 @@ build_one() {
 	[[ $comp == cli ]] && cp -- "$bin" "$OUT_DIR/$name"
 	# Cargo features as built.
 	[[ " ${cmd[*]} " == *" --no-default-features "* ]] && feats=mount || feats=system-roots,mount
-	printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$comp" "$want" "$triple" "${cmd[*]}" "$feats" "$comp/${want/\//-}/$prog$ext" >>"$logs/built.tsv"
+	printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$comp" "$want" "$triple" "${cmd[*]}" "$comp/${want/\//-}/$prog$ext" "$feats" >>"$logs/built.tsv"
 	record "$comp" "$want" built
 	echo "built  $comp $want ($triple)"
 }
-export -f build_one table record
+export -f build_one table record skip rust_target_missing
 export unsupported
 
 # Release metadata needs python3 (standard library only).
@@ -289,11 +302,13 @@ desktop_one() {
 	p=$(desktop_table | awk -v t="$want" '$1 == t {print $2}')
 	why=$(missing "$p" | paste -s -d ';' - | sed 's/;/; /g')
 	if [[ -n $why ]]; then
-		echo "SKIPPED desktop $want: $why" >&2; record desktop "$want" skipped "$why"; return 1
+		skip desktop "$want" "$why"; return $?
 	fi
 	t=$(triple "$p")
+	if rust_target_missing "$t"; then
+		skip desktop "$want" "needs the Rust standard library for $t (rustup target add $t)"; return $?
+	fi
 	log=$logs/desktop-${want/\//-}.log
-	rustup target add "$t" >/dev/null 2>&1 || true
 	local cmd=(cargo build) tt=$t
 	if [[ $p == linux-* && $p != "linux-$host_arch" ]]; then cmd=(cargo zigbuild) tt=$t.$GLIBC; fi
 	if ! MACOSX_DEPLOYMENT_TARGET=11.0 "${cmd[@]}" --release --locked -p vault-desktop --target "$tt" >"$log" 2>&1; then
@@ -302,31 +317,27 @@ desktop_one() {
 	fi
 	bin=${CARGO_TARGET_DIR:-$root/target}/$t/release
 	dir=$out/desktop/${want/\//-}
-	rm -rf -- "$dir" && mkdir -p -- "$dir"
-	cp -- "$root/LICENSE" "$out/manifests/THIRD_PARTY_NOTICES-desktop.txt" "$dir/"
-	mv -- "$dir/THIRD_PARTY_NOTICES-desktop.txt" "$dir/THIRD_PARTY_NOTICES.txt"
+	mkdir -p -- "$dir" || return 1
 	case $p in
 	linux-*)
-		cp -- "$bin/vault-desktop" "$dir/"
-		cp -- "$root/packaging/vault.desktop" "$dir/cx.dixon.vault.desktop"
-		cp -- "$root/assets/icons/vault_256.png" "$dir/vault.png"
+		cp -- "$bin/vault-desktop" "$dir/" &&
+			cp -- "$root/packaging/vault.desktop" "$dir/cx.dixon.vault.desktop" &&
+			cp -- "$root/assets/icons/vault_256.png" "$dir/vault.png" || return 1
 		rel=vault-desktop ;;
 	windows-*)
-		cp -- "$bin/vault-desktop.exe" "$dir/"
+		cp -- "$bin/vault-desktop.exe" "$dir/" || return 1
 		rel=vault-desktop.exe ;;
 	macos-*)
-		bundle_app "$bin/vault-desktop" "$dir"
-		sign_mac "$dir/Vault.app"
+		bundle_app "$bin/vault-desktop" "$dir" && sign_mac "$dir/Vault.app" || return 1
 		rel=Vault.app ;;
 	esac
-	printf '%s\t%s\t%s\t%s\t%s\t%s\n' desktop "$want" "$t" "${cmd[*]}" "" "desktop/${want/\//-}/$rel" >>"$logs/built.tsv"
+	printf '%s\t%s\t%s\t%s\t%s\n' desktop "$want" "$t" "${cmd[*]}" "desktop/${want/\//-}/$rel" >>"$logs/built.tsv"
 	record desktop "$want" built
-	echo "built  desktop $want ($t)"
+	echo "built  desktop $want ($t): $dir/$rel"
 }
 
 if [[ $want_desktop == 1 ]]; then
 	rm -rf -- "$out/desktop" "$out"/manifests/desktop-* "$out"/manifests/sbom/desktop-* "$out"/manifests/status-desktop.tsv
-	meta notices vault-desktop "$out/manifests/THIRD_PARTY_NOTICES-desktop.txt"
 	. "$root/scripts/build-all.sh"
 	set -euo pipefail # build-all.sh sets only -u
 	dts=$targets
@@ -343,15 +354,20 @@ fi
 # ---- metadata for everything built in this run -----------------------------
 if [[ -s $logs/built.tsv ]]; then
 	meta version "$out/manifests/version.json"
-	[[ $want_cli == 1 || $want_sentinel == 1 || $want_lifeboat == 1 ]] && meta notices vault "$out/manifests/THIRD_PARTY_NOTICES-cli.txt"
-	while IFS=$'\t' read -r comp want triple method feats path; do
+	cli_triples=$(awk -F '\t' '$1 != "desktop" {print $3}' "$logs/built.tsv" | sort -u)
+	desktop_triples=$(awk -F '\t' '$1 == "desktop" {print $3}' "$logs/built.tsv" | sort -u)
+	[[ -z $cli_triples ]] || meta notices vault "$out/manifests/THIRD_PARTY_NOTICES-cli.txt" $cli_triples
+	[[ -z $desktop_triples ]] || meta notices vault-desktop "$out/manifests/THIRD_PARTY_NOTICES-desktop.txt" $desktop_triples
+	while IFS=$'\t' read -r comp want triple method path feats; do
 		plat=${want/\//-}
 		pkg=vault
-		[[ $comp == desktop ]] && pkg=vault-desktop
-		if [[ $comp != desktop ]]; then
-			cp -- "$root/LICENSE" "$out/$comp/$plat/"
-			cp -- "$out/manifests/THIRD_PARTY_NOTICES-cli.txt" "$out/$comp/$plat/THIRD_PARTY_NOTICES.txt"
+		notice=cli
+		if [[ $comp == desktop ]]; then
+			pkg=vault-desktop
+			notice=desktop
 		fi
+		cp -- "$root/LICENSE" "$out/$comp/$plat/"
+		cp -- "$out/manifests/THIRD_PARTY_NOTICES-$notice.txt" "$out/$comp/$plat/THIRD_PARTY_NOTICES.txt"
 		meta sbom "$pkg" "$triple" "$out/manifests/sbom/$comp-$plat.cdx.json"
 		extra=()
 		[[ $comp == cli ]] && extra=("compat_name=$(basename "$(ls "$out"/vault-"$plat"* | head -1)")")
@@ -360,6 +376,8 @@ if [[ -s $logs/built.tsv ]]; then
 			target="$triple" platform="$want" features="$feats" method="$method" sbom="manifests/sbom/$comp-$plat.cdx.json" \
 			${extra[@]+"${extra[@]}"})
 	done <"$logs/built.tsv"
+elif [[ $want_all == 1 ]]; then
+	status=1
 fi
 
 # ---- installers --------------------------------------------------------------
@@ -380,11 +398,12 @@ if [[ $want_installers == 1 ]]; then
 		why=""
 		[[ $HOST_OS == Linux ]] || why="build Linux packages on Linux"
 		for tool in go cargo-zigbuild zig python3; do command -v $tool >/dev/null || why+="${why:+; }needs $tool"; done
-		if command -v rustup >/dev/null && ! rustup target list --installed | grep -qx -- "$mt"; then
+		if rust_target_missing "$mt"; then
 			why+="${why:+; }needs the Rust standard library for $mt (rustup target add $mt)"
 		fi
 		if [[ -n $why ]]; then
-			echo "SKIPPED installers $t: $why" >&2; record installers "$t" skipped "$why"; status=1; continue
+			skip installers "$t" "$why" || status=1
+			continue
 		fi
 		rm -rf -- "$logs/pkg-$a"
 		if OUT=$logs/pkg-$a ARCHS=$a DESKTOP_ARCHS=$da "$root/packaging/package.sh" >"$logs/installers-linux-$a.log" 2>&1; then
@@ -411,7 +430,7 @@ if [[ $want_installers == 1 ]]; then
 				why=""
 			fi
 			if [[ -n $why ]]; then
-				echo "SKIPPED installers $t: $why" >&2; record installers "$t" skipped "$why"; status=1
+				skip installers "$t" "$why" || status=1
 			elif "$root/packaging/macos/package.sh" "$out" "$plat" >"$logs/installers-$plat.log" 2>&1; then
 				record installers "$t" built "dmg, pkg"; echo "built  installers $t"
 			else
@@ -428,7 +447,7 @@ if [[ $want_installers == 1 ]]; then
 				why=""
 			fi
 			if [[ -n $why ]]; then
-				echo "SKIPPED installers $t: $why" >&2; record installers "$t" skipped "$why"; status=1
+				skip installers "$t" "$why" || status=1
 			elif "$iscc" /Qp "/DAppVersion=$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)" \
 				"/DArch=${t#*/}" "/DSrcCli=$(winpath "$out/cli/$plat")" "/DSrcDesktop=$(winpath "$out/desktop/$plat")" \
 				"/O$(winpath "$out/installers")" "$(winpath "$root/packaging/windows/vault.iss")" >"$logs/installers-$plat.log" 2>&1; then

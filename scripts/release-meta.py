@@ -4,7 +4,7 @@
 library only (no extra tools):
 
   release-meta.py sbom PACKAGE TRIPLE OUT       CycloneDX 1.5 JSON for one artefact
-  release-meta.py notices PACKAGE OUT           THIRD_PARTY_NOTICES (every platform)
+  release-meta.py notices PACKAGE OUT [TRIPLE ...]   THIRD_PARTY_NOTICES
   release-meta.py manifest OUT key=value ...    build manifest JSON for one artefact
   release-meta.py version OUT                   version information JSON
   release-meta.py matrix DIST                   DIST/manifests/platform-matrix.md
@@ -16,10 +16,10 @@ Dates come from SOURCE_DATE_EPOCH when set, so output is reproducible.
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
-import tomllib
 import uuid
 from pathlib import Path
 
@@ -31,11 +31,13 @@ def build_time():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 
 
-def metadata(triple=None):
+def metadata(triple=None, *, no_deps=False):
     cmd = ["cargo", "metadata", "--locked", "--format-version", "1"]
     if triple:
         cmd += ["--filter-platform", triple]
-    return json.loads(subprocess.run(cmd, cwd=ROOT, check=True, capture_output=True).stdout)
+    if no_deps:
+        cmd.append("--no-deps")
+    return json.loads(subprocess.check_output(cmd, cwd=ROOT))
 
 
 def closure(meta, package):
@@ -65,8 +67,13 @@ def spdx(lic):
 
 
 def lock_checksums():
-    lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
-    return {(p["name"], p["version"]): p.get("checksum") for p in lock["package"]}
+    # Cargo writes these fields as single-line strings in generated package blocks.
+    checksums = {}
+    for block in (ROOT / "Cargo.lock").read_text().split("\n[[package]]\n")[1:]:
+        fields = dict(re.findall(r'^(name|version|source|checksum) = "([^"\n]+)"$', block, re.M))
+        if "checksum" in fields:
+            checksums[fields["name"], fields["version"], fields["source"]] = fields["checksum"]
+    return checksums
 
 
 def purl(p):
@@ -81,7 +88,7 @@ def cdx_component(p, sums, kind="library"):
         c["licenses"] = [{"license": {"name": f"see {Path(p['license_file']).name} in the crate"}}]
     if p.get("description"):
         c["description"] = p["description"].strip()
-    if s := sums.get((p["name"], p["version"])):
+    if s := sums.get((p["name"], p["version"], p["source"])):
         c["hashes"] = [{"alg": "SHA-256", "content": s}]
     refs = [{"type": "vcs", "url": p["repository"]}] if p.get("repository") else []
     if p["source"] and p["source"].startswith("registry+"):
@@ -119,15 +126,19 @@ def sbom(package, triple, out):
     write_json(out, bom)
 
 
-def notices(package, out):
-    root, pkgs, ids, _ = closure(metadata(), package)
-    rows = sorted((pkgs[i] for i in ids if i != root), key=lambda p: (p["name"], p["version"]))
+def notices(package, out, triples=()):
+    deps = {}
+    for triple in triples or (None,):
+        root, pkgs, ids, _ = closure(metadata(triple), package)
+        deps.update((i, pkgs[i]) for i in ids if i != root)
+    rows = sorted(deps.values(), key=lambda p: (p["name"], p["version"]))
     me = pkgs[root]
+    platforms = "the built targets" if triples else "every supported platform"
     lines = [
         f"Third-party software in {me['name']} {me['version']}",
         "",
         f"{me['name']} is licensed under {me['license']} (see LICENSE). It includes the",
-        "following Rust crates, listed for every supported platform (a given",
+        f"following Rust crates, listed for {platforms} (a given",
         "build links a subset). Each crate's licence text is in its source",
         "distribution on crates.io, at the version shown.",
         "",
@@ -151,7 +162,7 @@ def rustc():
 
 
 def version_info():
-    pkg = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]
+    pkg = next(p for p in metadata(no_deps=True)["packages"] if p["name"] == "vault")
     commit = git("rev-parse", "HEAD")
     return {
         "name": pkg["name"],
@@ -261,8 +272,8 @@ def verify(dist):
 def main(a):
     if len(a) >= 4 and a[1] == "sbom":
         sbom(a[2], a[3], a[4])
-    elif len(a) == 4 and a[1] == "notices":
-        notices(a[2], a[3])
+    elif len(a) >= 4 and a[1] == "notices":
+        notices(a[2], a[3], a[4:])
     elif len(a) >= 3 and a[1] == "manifest":
         manifest(a[2], a[3:])
     elif len(a) == 3 and a[1] == "version":
