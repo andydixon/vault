@@ -53,6 +53,8 @@ use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 mod fuser;
+#[cfg(target_os = "macos")]
+mod macos;
 mod pathfs;
 
 pub const MOUNT_CMD: &str = "__mount";
@@ -222,11 +224,23 @@ pub fn start(vault: &Path, mnt: &Path, id: &crate::crypto::kem::Identity, o: &Op
 /// Sends one control request (without the version) to the mount at `mnt`;
 /// returns its reply.
 pub fn control(mnt: &Path, req: &str) -> Result<String> {
-    control_socket(&socket_path(mnt)?, req).map_err(|_| Error::new(format!("{} is not mounted", mnt.display())))
+    control_socket(&socket_path(mnt)?, req).map_err(|e| {
+        if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
+            Error::new(format!("the mount at {} did not answer in time", mnt.display()))
+        } else {
+            Error::new(format!("{} is not mounted", mnt.display()))
+        }
+    })
 }
 
 fn control_socket(sock: &Path, req: &str) -> std::io::Result<String> {
-    ipc::request(sock, &format!("{PROTOCOL} {req}"), Duration::from_secs(10), LINE)
+    // A graceful lock includes the worker's full save and unmount budget.
+    let deadline = if req == "lock" {
+        GRACE + Duration::from_secs(5)
+    } else {
+        Duration::from_secs(10)
+    };
+    ipc::request(sock, &format!("{PROTOCOL} {req}"), deadline, LINE)
 }
 
 /// Whether a worker answers on `sock` within a few seconds.
@@ -381,30 +395,20 @@ fn unmount(mnt: &Path, lazy: bool) -> bool {
     })
 }
 
-/// macOS and the BSDs: `umount` (`-f` to force); on macOS `diskutil` as a
-/// fallback. Unverified.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn unmount(mnt: &Path, lazy: bool) -> bool {
+    macos::unmount(mnt, lazy).is_ok()
+}
+
+/// The BSDs use `umount` (`-f` to force).
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn unmount(mnt: &Path, lazy: bool) -> bool {
     let mut c = std::process::Command::new("umount");
     if lazy {
         c.arg("-f");
     }
     c.arg(mnt);
-    if quiet(c) {
-        return true;
-    }
-    #[cfg(target_vendor = "apple")]
-    {
-        let mut c = std::process::Command::new("/usr/sbin/diskutil");
-        c.arg("unmount");
-        if lazy {
-            c.arg("force");
-        }
-        c.arg(mnt);
-        return quiet(c);
-    }
-    #[allow(unreachable_code)]
-    false
+    quiet(c)
 }
 
 /// Windows: WinFsp has no outside unmount; in the worker, stopping the
@@ -414,7 +418,7 @@ fn unmount(_: &Path, _: bool) -> bool {
     crate::platform::fuse3::exit()
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn quiet(mut c: std::process::Command) -> bool {
     c.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -441,9 +445,13 @@ pub fn is_vault_mount(mnt: &Path) -> bool {
     })
 }
 
-/// macOS and the BSDs: `statfs` says what is mounted there and from
-/// where (`fsname=vault`). Unverified.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(target_os = "macos")]
+pub fn is_vault_mount(mnt: &Path) -> bool {
+    macos::is_vault_mount(mnt)
+}
+
+/// The BSDs use `statfs` to identify the mount and its source.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 pub fn is_vault_mount(mnt: &Path) -> bool {
     let Ok(s) = rustix::fs::statfs(mnt) else { return false };
     let text = |a: &[std::ffi::c_char]| {
@@ -591,6 +599,19 @@ impl Core {
     }
 }
 
+#[cfg(target_os = "macos")]
+enum LockOutcome {
+    Refused(std::thread::JoinHandle<()>, std::io::Error),
+    Finished(std::thread::Result<()>),
+}
+
+#[cfg(target_os = "macos")]
+struct PendingLock {
+    conn: ipc::Conn,
+    result: std::sync::mpsc::Receiver<LockOutcome>,
+    deadline: std::time::Instant,
+}
+
 /// The worker. Its standard output gets one line, "ok N" or why not.
 pub fn run(vault: &Path, mnt: &Path, sock: &Path, policy: &str) -> i32 {
     let report = |msg: &str| {
@@ -692,7 +713,7 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
     // a forensic mount neither creates nor writes the lock file.
     let lock_path = vault.join(crate::platform::lock::LOCK_NAME);
     let busy = "the vault is being changed by another vault command; try again when it finishes";
-    let _lock = if o.forensic {
+    let vault_lock = if o.forensic {
         crate::platform::lock::acquire_read_only(&lock_path).map_err(|_| Error::new(busy))?
     } else {
         Some(
@@ -843,7 +864,13 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
         uid,
         gid,
     };
-    let bg = match mount_core(core, mnt, o.writable) {
+    #[cfg(target_os = "macos")]
+    let canonical = std::fs::canonicalize(mnt).map_err(|e| Error::io("resolve", mnt, &e))?;
+    #[cfg(target_os = "macos")]
+    let mount_target = canonical.as_path();
+    #[cfg(not(target_os = "macos"))]
+    let mount_target = mnt;
+    let bg = match mount_core(core, mount_target, o.writable) {
         Ok(bg) => bg,
         Err(e) => {
             let _ = std::fs::remove_file(sock);
@@ -856,14 +883,19 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
             let _ = tx.send(Msg::Request(line, c));
         })?;
     }
-    let (mut dog, _dog_pipe) = match watchdog::spawn(sock, mnt, o.log) {
+    let (mut dog, mut dog_pipe) = match watchdog::spawn(sock, mount_target, o.log) {
         Ok(d) => d,
         Err(e) => {
-            unmount(mnt, true);
+            unmount(mount_target, true);
             let _ = std::fs::remove_file(sock);
             return Err(Error::new(format!("cannot start the watchdog: {e}")));
         }
     };
+    #[cfg(target_os = "macos")]
+    if let Err(e) = macos::wait_for_mount(mount_target, Duration::from_secs(5)) {
+        let _ = std::fs::remove_file(sock);
+        return Err(Error::io("mount", mnt, &e));
+    }
     report(&format!("ok {hidden}"));
     let log = |e: &str| {
         if o.log {
@@ -918,23 +950,81 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
         let first = session.revoke(reason);
         clear(&vfs);
         log(&format!("mount ended: {first}"));
-        unmount(mnt, true);
+        unmount(mount_target, true);
         let _ = std::fs::remove_file(sock);
         // Exiting closes the FUSE connection even if files are still open,
         // and the watchdog's pipe, which it takes as the end.
         std::process::exit(0);
     };
     let mut bg = Some(bg);
+    #[cfg(target_os = "macos")]
+    let mut pending_lock: Option<PendingLock> = None;
     let mut challenge: Option<(String, std::time::Instant)> = None;
     loop {
         if let Some(r) = session.check() {
+            #[cfg(target_os = "macos")]
+            if let Some(mut pending) = pending_lock.take() {
+                let _ = writeln!(pending.conn, "error the session ended before the volume finished locking");
+            }
             return end(r);
         }
         if !matches!(dog.try_wait(), Ok(None)) {
             revoke(Reason::WatchdogFailed);
             continue;
         }
+        #[cfg(target_os = "macos")]
+        if let Some(pending) = &pending_lock {
+            use std::sync::mpsc::TryRecvError;
+            match pending.result.try_recv() {
+                Ok(outcome) => {
+                    let mut conn = pending_lock.take().expect("pending lock").conn;
+                    match outcome {
+                        LockOutcome::Refused(worker, e) => {
+                            bg = Some(worker);
+                            let message = if e.raw_os_error() == Some(libc::EBUSY) {
+                                "files are open in the mount; close them, or use Emergency lock".to_string()
+                            } else {
+                                format!("macOS could not detach the volume: {e}")
+                            };
+                            let _ = writeln!(conn, "error {message}");
+                        }
+                        LockOutcome::Finished(Ok(())) => {
+                            session.revoke(Reason::Locked);
+                            clear(&vfs);
+                            let _ = std::fs::remove_file(sock);
+                            watchdog::disarm(&mut dog_pipe);
+                            drop(vault_lock);
+                            log("mount ended: locked");
+                            let _ = writeln!(conn, "ok");
+                            return Ok(());
+                        }
+                        LockOutcome::Finished(Err(_)) => {
+                            revoke(Reason::Emergency);
+                            let _ = writeln!(conn, "error the filesystem worker stopped before completing the lock");
+                            drop(conn);
+                            return end(Reason::Emergency);
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) if std::time::Instant::now() < pending.deadline => {}
+                Err(_) => {
+                    let mut conn = pending_lock.take().expect("pending lock").conn;
+                    let _ = writeln!(
+                        conn,
+                        "error macOS did not finish locking in time; access was revoked and unsaved changes may be lost"
+                    );
+                    drop(conn);
+                    return end(Reason::Emergency);
+                }
+            }
+        }
         let wait = session.remaining().unwrap_or(Duration::MAX).min(Duration::from_secs(1));
+        #[cfg(target_os = "macos")]
+        let wait = if pending_lock.is_some() {
+            wait.min(Duration::from_millis(50))
+        } else {
+            wait
+        };
         let Ok(Msg::Request(line, mut c)) = rx.recv_timeout(wait) else {
             continue;
         };
@@ -956,6 +1046,8 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
                     Phase::GracefulLocking => "locking".to_string(),
                     Phase::Revoked(_) => "revoked".to_string(),
                 };
+                #[cfg(target_os = "macos")]
+                let phase = if pending_lock.is_some() { "locking".to_string() } else { phase };
                 let mut line = format!(
                     "ok mnt={}\tleft={left}\tidle={idle}\tsleep={}\trw={}\tforensic={}\tprofile={}\tphase={phase}\textend={}",
                     esc(&mnt.to_string_lossy()),
@@ -1008,6 +1100,33 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
                     Err(e) => reply(&format!("error {e}")),
                 }
             }
+            #[cfg(target_os = "macos")]
+            ["lock"] => {
+                if pending_lock.is_some() {
+                    reply("error the volume is already locking");
+                    continue;
+                }
+                let path = mount_target.to_path_buf();
+                let session = Arc::clone(&session);
+                let (tx, result) = std::sync::mpsc::channel();
+                let worker = bg.take().expect("mounted");
+                std::thread::spawn(move || {
+                    let outcome = match macos::unmount(&path, false) {
+                        Ok(()) => {
+                            session.begin_graceful();
+                            LockOutcome::Finished(worker.join())
+                        }
+                        Err(e) => LockOutcome::Refused(worker, e),
+                    };
+                    let _ = tx.send(outcome);
+                });
+                pending_lock = Some(PendingLock {
+                    conn: c,
+                    result,
+                    deadline: std::time::Instant::now() + GRACE,
+                });
+            }
+            #[cfg(not(target_os = "macos"))]
             ["lock"] => {
                 if !unmount(mnt, false) {
                     reply("error files are open in the mount; close them, or use vault unmount --emergency");
@@ -1031,6 +1150,8 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
                 }
                 session.revoke(Reason::Locked);
                 let _ = std::fs::remove_file(sock);
+                watchdog::disarm(&mut dog_pipe);
+                drop(vault_lock);
                 log("mount ended: locked");
                 reply("ok");
                 return Ok(());

@@ -3,8 +3,9 @@
 //! The watchdog: one small process per mount, started by the worker,
 //! holding no secrets (it is a fresh `exec` that never receives the key).
 //!
-//! - It watches a pipe from the worker: when the worker dies, for any
-//!   reason, the pipe closes and the watchdog detaches the dead mount
+//! - It watches a pipe from the worker. A clean lock disarms it after
+//!   detaching the volume. If the worker dies, the pipe closes and the
+//!   watchdog detaches the dead mount
 //!   (otherwise left as "transport endpoint is not connected") and removes
 //!   the stale control socket.
 //! - Every [`PING`] it asks the worker's control loop, which is what
@@ -28,8 +29,8 @@ pub const CMD: &str = "__watchdog";
 pub const PING: Duration = Duration::from_secs(5);
 pub const FAILURES: u32 = 4;
 
-/// Starts the watchdog for this worker. The returned writer must be kept
-/// open (and never written) for as long as the worker runs.
+/// Starts the watchdog for this worker. Keep the writer open while
+/// the worker serves the mount.
 pub fn spawn(sock: &Path, mnt: &Path, log: bool) -> std::io::Result<(std::process::Child, std::io::PipeWriter)> {
     let (r, w) = std::io::pipe()?;
     let exe = std::env::current_exe()?;
@@ -55,6 +56,13 @@ pub fn spawn(sock: &Path, mnt: &Path, log: bool) -> std::io::Result<(std::proces
     Ok((child, w))
 }
 
+/// After a clean unmount, stop the watchdog without looking up the path,
+/// which can be used by a new mount as soon as the worker replies.
+pub(crate) fn disarm(pipe: &mut std::io::PipeWriter) {
+    use std::io::Write;
+    let _ = pipe.write_all(&[1]);
+}
+
 /// The watchdog's main loop; returns its exit status.
 pub fn run(pid: &str, sock: &Path, mnt: &Path, log: bool) -> i32 {
     use std::sync::mpsc::RecvTimeoutError;
@@ -62,17 +70,18 @@ pub fn run(pid: &str, sock: &Path, mnt: &Path, log: bool) -> i32 {
     let Some(parent) = pid.parse::<u32>().ok().and_then(|p| crate::platform::ipc::Parent::open(p).ok()) else {
         return 2;
     };
-    // The worker never writes: end of file (or an error) means it has gone.
+    // A byte signals a clean unmount. EOF or an error means the worker died.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut b = [0u8; 1];
-        let _ = std::io::Read::read(&mut std::io::stdin(), &mut b);
-        let _ = tx.send(());
+        let clean = std::io::Read::read(&mut std::io::stdin(), &mut b).is_ok_and(|n| n == 1 && b[0] == 1);
+        let _ = tx.send(clean);
     });
     let mut misses = 0;
     loop {
         match rx.recv_timeout(PING) {
             Err(RecvTimeoutError::Timeout) => {}
+            Ok(true) => return 0,
             _ => {
                 cleanup(sock, mnt);
                 return 0;
@@ -88,8 +97,9 @@ pub fn run(pid: &str, sock: &Path, mnt: &Path, log: bool) -> i32 {
                 crate::activity::record("watchdog: the mount stopped answering; its worker was ended");
             }
             // Wait for the death to close the pipe, briefly.
-            let _ = rx.recv_timeout(Duration::from_secs(5));
-            cleanup(sock, mnt);
+            if rx.recv_timeout(Duration::from_secs(5)) != Ok(true) {
+                cleanup(sock, mnt);
+            }
             return 0;
         }
     }

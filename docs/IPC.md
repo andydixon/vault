@@ -69,3 +69,9 @@ constant time, and accepts each nonce once. A proof binds the identity
 `vault mounts`, `status`, `extend`, `unmount`, `lock --all`, the watchdog
 and Vault Desktop. `src/mount.rs` (`control`, `extend`, `Status::parse`)
 is the reference client.
+
+On macOS, the worker continues to answer `ping` and `status` while a
+normal lock detaches and saves. During that interval, `status` reports
+`phase=locking`. The lock reply has a longer deadline so it can cover
+the worker's 20-second grace period. A successful reply means macOS
+detached the volume and the vault's storage lock was released.

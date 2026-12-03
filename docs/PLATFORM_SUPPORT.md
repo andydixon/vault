@@ -8,7 +8,7 @@ and what has actually been run:
 | Linux | kernel FUSE through `fuser` 0.19 (pure Rust), the default | `fusermount3` | yes: `tests/mount.rs` on Linux 7.0 x86-64 |
 | Linux | libfuse 3 high-level API (`VAULT_MOUNT_BACKEND=libfuse3`) | `libfuse3.so.4` or `.so.3` | yes: the same `tests/mount.rs` with libfuse 3.18 |
 | FreeBSD | libfuse 3 on `fusefs` | `fusefs-libs3`, `kldload fusefs`, `vfs.usermount=1` | no: type-checked only |
-| macOS | macFUSE 5 (libfuse 3) or FUSE-T | macFUSE or FUSE-T installed | FUSE-T 1.2.9 on Apple silicon macOS 27.2.1: Desktop mount and file persistence confirmed; see below for a Lock timeout. macFUSE is unverified. |
+| macOS | macFUSE 5 (libfuse 3) or FUSE-T | macFUSE or FUSE-T installed | FUSE-T 1.2.9 on Apple silicon macOS 27.2.1: Desktop mount, Lock, immediate remount and file persistence verified. macFUSE is unverified. |
 | Windows | WinFsp's FUSE 3 layer | WinFsp installed | no: type-checked only |
 
 All library backends load the FUSE library when a mount starts
@@ -50,8 +50,8 @@ run there. Treat it as unverified until it has.
 5. Enter the vault passphrase and select **Unlock and mount**. Open
    **Sessions → Open folder** to view the mounted filesystem. To check
    persistence, save and close a small test file there, select **Lock**
-   in **Sessions**, wait for macOS to detach the volume, then mount
-   again and reopen the file.
+   in **Sessions**, then mount again at the same path as soon as Vault
+   reports **Locked**. Reopen the test file to confirm it was saved.
 
 If **filesystem** reports that no FUSE library was found, check the
 FUSE-T installation first. A missing **Vault folder** or **Key file**
@@ -59,13 +59,21 @@ points to the corresponding location under **Edit locations**. A
 **Mount at** error refers to the folder where the unlocked filesystem
 will appear.
 
-The FUSE-T 1.2.9 test created a fresh Vault 3 vault in Vault Desktop,
-mounted it using the default local NFS backend, and read back a test file
-after remounting. The ordinary **Lock** request timed out during that
-test, and macOS retained the mount point briefly after the session
-disappeared. If this happens, use `mount` to check whether the old volume
-is still attached and wait for it to disappear before retrying the same
-**Mount at** path. The test covered file persistence across the remount.
+On macOS, **Lock** reports success after the operating system has
+detached the volume and the filesystem worker has finished saving.
+**Unlock and mount** reports success once the new volume is attached.
+If macOS reports that the volume is busy, close files and apps using it
+and retry **Lock**.
+
+Verified with FUSE-T 1.2.9 and its default local NFS backend on Apple
+silicon macOS 27.2.1. The desktop test created a fresh Vault 3 vault,
+wrote a file, locked the vault, remounted at the same path and read the
+file back. The command-line regression test exercises the same worker,
+including refusal while a file is open:
+
+```sh
+cargo test --test mount_macos -- --ignored
+```
 
 ## Backend capabilities
 
@@ -79,8 +87,8 @@ is still attached and wait for it to disappear before retrying the same
 | Empty folders | for the session only (the format stores files, not folders) | the same | the same |
 | Unlink or replace while open | yes | yes (`hard_remove`: no `.fuse_hidden` files) | yes |
 | Kernel page cache | off (`FOPEN_DIRECT_IO`) | off (`direct_io`) | `direct_io` requested; unverified |
-| Forced revocation | requests refused, mount lazily detached, helper exits | the same (`fusermount3 -u -z`, `umount -f`, `diskutil unmount force`) | requests refused, WinFsp loop stopped, helper exits |
-| Unmount while busy | refused normally; `--emergency` detaches | the same (macOS and FreeBSD: unverified) | never refused: open files fail |
+| Forced revocation | requests refused, mount lazily detached, helper exits | the same (`fusermount3 -u -z`, Darwin `unmount` with `MNT_FORCE`, `umount -f` on FreeBSD) | requests refused, WinFsp loop stopped, helper exits |
+| Unmount while busy | refused normally; `--emergency` detaches | the same; ordinary busy refusal verified on FUSE-T | never refused: open files fail |
 | Mount point | an empty directory of yours | the same | a free drive letter (`V:`) or a folder that does not exist yet |
 | Access | owner only, `nosuid`, `nodev`, `noexec` | requests the same; macOS adds `noappledouble`, `noapplexattr`. The FUSE-T NFS mount reported `nosuid` and `nodev`; `noexec` remains unverified. | `uid=-1,gid=-1,umask=077` |
 | Control channel | Unix socket, 0600, peer UID checked | the same (`getpeereid` on macOS and FreeBSD) | named pipe, DACL for this user's SID only, remote clients rejected |
@@ -109,7 +117,7 @@ only where tethering exists (tested on Linux only).
 
 | Feature | Linux | macOS | Windows |
 |---|---|---|---|
-| Window, mounting, status | tested under Xvfb | Vault 3 creation, FUSE-T mount and remount tested; ordinary Lock timed out | unverified |
+| Window, mounting, status | tested under Xvfb | Vault 3 creation, FUSE-T mount, ordinary Lock and immediate remount verified | unverified |
 | Tray icon and menu | StatusNotifierItem and `com.canonical.dbusmenu`, tested against a stand-in watcher | `NSStatusItem`, unverified | `Shell_NotifyIconW`, unverified |
 | Emergency-lock shortcut | XDG GlobalShortcuts portal, tested against a stand-in portal | Carbon hot key Ctrl+Option+Shift+L, unverified | `RegisterHotKey` Ctrl+Alt+Shift+L, unverified |
 | Notifications | `org.freedesktop.Notifications` | `osascript`, unverified | tray balloon, unverified |
