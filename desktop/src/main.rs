@@ -205,9 +205,10 @@ mod backend {
             opts.device = Some(usb::resolve(&list, name).ok_or_else(|| format!("No registered device {name:?}."))?);
         }
         opts.check()?;
-        vault::mount::check_mountpoint(mnt, dir, key).map_err(s)?;
+        check_mount_inputs(dir, key)?;
         let id = vault::keyfile::unlock(key, pass.as_bytes()).map_err(|e| e.to_string())?;
         drop(pass);
+        prepare_mountpoint(mnt, dir, key)?;
         let hidden = vault::mount::start(dir, mnt, &id, &opts).map_err(s)?;
         id.close();
         Ok(match hidden {
@@ -217,6 +218,60 @@ mod backend {
                 mnt.display()
             ),
         })
+    }
+
+    pub(super) fn check_mount_inputs(dir: &Path, key: &Path) -> Result<(), String> {
+        let check = |path: &Path, label: &str, directory: bool| {
+            let meta = std::fs::metadata(path).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    let remedy = if directory {
+                        "Choose an existing vault under Edit locations, or use Create vault."
+                    } else {
+                        "Choose the vault’s key file under Edit locations."
+                    };
+                    format!("{label} {} does not exist. {remedy}", path.display())
+                } else {
+                    format!("Cannot access {label} {} ({e}).", path.display())
+                }
+            })?;
+            if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+                return Err(format!(
+                    "{} is not a {}.",
+                    path.display(),
+                    if directory { "folder" } else { "regular file" }
+                ));
+            }
+            Ok(())
+        };
+        check(dir, "Vault folder", true)?;
+        vault::v3::detect(dir).map_err(|e| format!("Check the Vault folder under Edit locations. {e}"))?;
+        check(key, "Key file", false)
+    }
+
+    pub(super) fn prepare_mountpoint(mnt: &Path, dir: &Path, key: &Path) -> Result<(), String> {
+        // On Windows the filesystem driver creates the mount point.
+        #[cfg(unix)]
+        if let Err(e) = std::fs::symlink_metadata(mnt)
+            && e.kind() == std::io::ErrorKind::NotFound
+        {
+            let name = mnt.file_name().ok_or("Choose a folder under Mount at.")?;
+            let parent = mnt.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let parent = std::fs::canonicalize(parent)
+                .map_err(|e| format!("Cannot access the parent folder for Mount at ({e}). Choose a folder with an existing parent."))?;
+            let dest = parent.join(name);
+            let source = std::fs::canonicalize(dir).map_err(|e| format!("Cannot access the vault folder ({e})."))?;
+            let key_file = std::fs::canonicalize(key).map_err(|e| format!("Cannot access the key file ({e})."))?;
+            if dest.starts_with(&source) || source.starts_with(&dest) || key_file.starts_with(&dest) {
+                return Err(format!("Mount at {} overlaps the vault folder or key file.", dest.display()));
+            }
+            if let Err(e) = vault::platform::fs::create_private_dir(&dest)
+                && e.kind() != std::io::ErrorKind::AlreadyExists
+            {
+                return Err(format!("Cannot create mount folder {} ({e}).", dest.display()));
+            }
+        }
+
+        vault::mount::check_mountpoint(mnt, dir, key).map_err(|e| format!("Check Mount at under Edit locations. {e}"))
     }
 
     pub fn control(mnt: &Path, req: &str) -> Result<String, String> {
@@ -323,7 +378,7 @@ mod backend {
 }
 
 /// Writes a new key file and creates an empty vault, like `vault genkey`
-/// and `vault init`. An empty decoy leaves the second slot random.
+/// and `vault init --format 3`. An empty decoy leaves the second slot random.
 fn create_vault(dir: &Path, key: &Path, pass: Zeroizing<String>, decoy: Zeroizing<String>) -> Result<String, String> {
     if pass.is_empty() {
         return Err("Choose a passphrase.".into());
@@ -331,21 +386,26 @@ fn create_vault(dir: &Path, key: &Path, pass: Zeroizing<String>, decoy: Zeroizin
     if *pass == *decoy {
         return Err("The decoy passphrase must differ from the passphrase.".into());
     }
-    if key.exists() {
+    if dir.as_os_str().is_empty() || key.as_os_str().is_empty() {
+        return Err("Choose a vault folder and a key file.".into());
+    }
+    if key.symlink_metadata().is_ok() {
         return Err(format!("{} already exists; choose another key file.", key.display()));
     }
-    if dir.join(vault::store::MARKER_NAME).exists() {
+    if dir.join(vault::store::MARKER_NAME).symlink_metadata().is_ok() {
         return Err(format!("{} is already a vault.", dir.display()));
     }
-    if let Some(parent) = key.parent() {
-        vault::platform::fs::create_private_dir_all(parent).map_err(|e| e.to_string())?;
-    }
+    vault::platform::fs::create_private_dir_all(dir).map_err(|e| format!("Cannot create vault folder {} ({e}).", dir.display()))?;
     vault::keyfile::write(key, pass.as_bytes(), decoy.as_bytes()).map_err(|e| e.to_string())?;
     drop((pass, decoy));
-    let pool = Arc::new(vault::pipeline::Pool::new(vault::pipeline::Pool::default_workers()));
-    vault::store::Store::init(dir, 0, pool).map_err(|e| e.to_string())?;
+    vault::v3::init(dir, 0).map_err(|e| {
+        format!(
+            "Could not initialise the Vault 3 folder. The key file was created at {}. {e}",
+            key.display()
+        )
+    })?;
     Ok(format!(
-        "Created a vault at {} with its key at {}. Keep the key file off the storage that holds the vault.",
+        "Created a Vault 3 vault at {} with its key at {}. Keep the key file off the storage that holds the vault.",
         dir.display(),
         key.display()
     ))
@@ -878,7 +938,12 @@ impl App {
             self.data.clear();
         }
         if mountpoint {
-            theme::field(ui, "Mount at", &mut self.settings.mountpoint, false, "");
+            let hint = if cfg!(windows) {
+                "A free drive letter or a new folder"
+            } else {
+                "An empty folder or a new folder"
+            };
+            theme::field(ui, "Mount at", &mut self.settings.mountpoint, false, hint);
         }
     }
 
@@ -939,7 +1004,7 @@ impl App {
     }
 
     fn create_form(&mut self, ui: &mut egui::Ui) {
-        ui.label(theme::muted(ui, "Creates a new vault and key file at the locations above."));
+        ui.label(theme::muted(ui, "Creates a Vault 3 vault and key file at the locations above."));
         ui.add_space(theme::SP[0]);
         for (label, pass) in [
             "Passphrase",
@@ -1532,7 +1597,24 @@ mod tests {
         let z = |s: &str| Zeroizing::new(s.to_string());
         assert!(create_vault(&dir, &key, z("pw"), z("pw")).is_err(), "decoy must differ");
         create_vault(&dir, &key, z("pw"), z("decoy")).unwrap();
-        assert!(dir.join(vault::store::MARKER_NAME).exists());
+        assert!(matches!(vault::v3::detect(&dir).unwrap(), vault::v3::Format::V3 { .. }));
+        let missing = d.join("missing");
+        assert!(backend::check_mount_inputs(&missing, &key).unwrap_err().starts_with("Vault folder"));
+        assert!(backend::check_mount_inputs(&dir, &missing).unwrap_err().starts_with("Key file"));
+        backend::check_mount_inputs(&dir, &key).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mountpoint = d.join("mount");
+            backend::prepare_mountpoint(&mountpoint, &dir, &key).unwrap();
+            assert_eq!(std::fs::metadata(&mountpoint).unwrap().permissions().mode() & 0o077, 0);
+            backend::prepare_mountpoint(&mountpoint, &dir, &key).unwrap();
+            std::fs::write(mountpoint.join("existing"), b"").unwrap();
+            assert!(backend::prepare_mountpoint(&mountpoint, &dir, &key).is_err());
+            let overlap = dir.join("mount");
+            assert!(backend::prepare_mountpoint(&overlap, &dir, &key).is_err());
+            assert!(!overlap.exists());
+        }
         assert!(vault::keyfile::unlock(&key, b"pw").is_ok());
         assert!(vault::keyfile::unlock(&key, b"decoy").is_ok());
         assert!(vault::keyfile::unlock(&key, b"wrong").is_err());

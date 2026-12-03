@@ -261,7 +261,7 @@ fn platform(v: &mut Vec<Check>) {
             Ok(lib) => check(
                 "filesystem",
                 Status::Unverified,
-                format!("{name} found ({lib}); mounting on this platform is written to its documentation but not yet tested"),
+                format!("{name} found ({lib}); mount a test vault to verify filesystem access"),
             ),
             Err(e) => check("filesystem", Status::Unsupported, e.to_string()),
         });
