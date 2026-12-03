@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The Data page: VAULT 3 history, recycle bin, snapshots, storage,
+//! Vault data views: VAULT 3 history, recycle bin, snapshots, storage,
 //! integrity, backups, recovery and the upgrade wizard, with an operation
 //! centre listing what runs and what finished. Every operation asks for
 //! the passphrase, unlocks the key, works off the UI thread and drops the
@@ -8,7 +8,7 @@
 //! name files, so `clear` wipes them; the app calls it whenever a session
 //! ends or is locked.
 
-use crate::theme;
+use crate::{PASS_CAPACITY, Page, theme};
 use eframe::egui::{self, RichText};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,26 +16,67 @@ use std::sync::{Arc, Mutex};
 use vault::crypto::kem::Identity;
 use vault::util::human_size;
 use vault::v3::{self, Format, Vault, ops, upgrade};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 type R = Result<String, String>;
-/// An operation queued by a button: its name, whether it needs the key, the work.
-type Queued = (String, bool, Box<dyn FnOnce(&mut Job) -> R + Send>);
+type Work = Box<dyn FnOnce(&mut Job) -> R + Send>;
+
+struct Action {
+    name: &'static str,
+    keyed: bool,
+    stoppable: bool,
+    work: Work,
+}
+
+impl Action {
+    fn new(name: &'static str, work: impl FnOnce(&mut Job) -> R + Send + 'static) -> Self {
+        Self {
+            name,
+            keyed: true,
+            stoppable: false,
+            work: Box::new(work),
+        }
+    }
+
+    fn keyless(mut self) -> Self {
+        self.keyed = false;
+        self
+    }
+
+    fn stoppable(mut self) -> Self {
+        self.stoppable = true;
+        self
+    }
+}
 
 struct Op {
-    name: String,
+    name: &'static str,
     cancel: Arc<AtomicBool>,
+    stoppable: bool,
     /// Progress while running, then the result.
     state: Arc<Mutex<(String, Option<R>)>>,
+}
+
+#[derive(Default, PartialEq)]
+enum HistoryTab {
+    #[default]
+    Versions,
+    Deleted,
+    Snapshots,
 }
 
 #[derive(Default)]
 pub struct Data {
     pass: Zeroizing<String>,
+    history_tab: HistoryTab,
     path: String,
-    number: String,
+    version: String,
+    item: String,
     name: String,
-    dest: String,
+    snapshot_path: String,
+    backup_dir: String,
+    recovery_dir: String,
+    upgrade_dir: String,
     ops: Vec<Op>,
 }
 
@@ -73,7 +114,7 @@ fn pool() -> Arc<vault::pipeline::Pool> {
 fn vault_id(dir: &Path) -> Result<[u8; 16], String> {
     match v3::detect(dir).map_err(s)? {
         Format::V3 { id } => Ok(id),
-        Format::V2 => Err("This is a VAULT 2 vault. History, snapshots and the rest need VAULT 3: see Upgrade below.".into()),
+        Format::V2 => Err("This is a VAULT 2 vault. History, snapshots and the rest need VAULT 3: see Upgrade.".into()),
     }
 }
 
@@ -83,7 +124,7 @@ fn open(dir: &Path, me: &Identity, exclusive: bool) -> Result<(Vault, vault::pla
     let l = vault::platform::lock::lock_vault(dir, exclusive)?;
     let v = Vault::open(dir, id, me, None).map_err(s)?;
     if exclusive && upgrade::importing(&v).map_err(s)? {
-        return Err("An upgrade import for this key is in progress; finish it first (Upgrade below).".into());
+        return Err("An upgrade import for this key is in progress; finish it first (see Upgrade).".into());
     }
     Ok((v, l))
 }
@@ -97,38 +138,38 @@ fn when(ns: i64) -> String {
 }
 
 impl Data {
-    /// Forgets every result (they can name files) and the passphrase.
+    pub fn clear_passphrase(&mut self) {
+        self.pass.zeroize();
+    }
+
+    /// Remove running work from the view and request a stop where supported.
     pub fn clear(&mut self) {
-        self.ops.retain(|o| o.state.lock().unwrap_or_else(|e| e.into_inner()).1.is_none());
-        for o in &self.ops {
-            o.cancel.store(true, Ordering::Relaxed);
+        for op in self.ops.drain(..) {
+            op.cancel.store(true, Ordering::Relaxed);
         }
-        self.pass = Zeroizing::new(String::new());
-        self.path.clear();
+        self.clear_passphrase();
+        self.path.zeroize();
+        self.snapshot_path.zeroize();
+        self.version.zeroize();
+        self.item.zeroize();
+        self.name.zeroize();
     }
 
     pub fn running(&self) -> usize {
         self.ops
             .iter()
-            .filter(|o| o.state.lock().unwrap_or_else(|e| e.into_inner()).1.is_none())
+            .filter(|op| op.state.lock().unwrap_or_else(|e| e.into_inner()).1.is_none())
             .count()
     }
 
-    fn start(
-        &mut self,
-        ctx: &egui::Context,
-        dir: &str,
-        key: &str,
-        name: String,
-        keyed: bool,
-        f: impl FnOnce(&mut Job) -> R + Send + 'static,
-    ) {
-        let pass = std::mem::take(&mut self.pass);
+    fn start(&mut self, ctx: &egui::Context, dir: &str, key: &str, action: Action) {
+        let pass = std::mem::replace(&mut self.pass, Zeroizing::new(String::with_capacity(PASS_CAPACITY)));
         let (dir, key) = (PathBuf::from(dir), PathBuf::from(key));
         let op = Op {
-            name,
+            name: action.name,
             cancel: Arc::new(AtomicBool::new(false)),
-            state: Arc::new(Mutex::new(("starting".into(), None))),
+            stoppable: action.stoppable,
+            state: Arc::new(Mutex::new(("Starting…".into(), None))),
         };
         let mut job = Job {
             dir,
@@ -139,15 +180,19 @@ impl Data {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let r = (|| {
-                if keyed {
+                if action.keyed {
                     if pass.is_empty() {
                         return Err("Enter the passphrase first.".to_string());
                     }
-                    job.say("unlocking the key".into());
+                    job.say("Unlocking the key…".into());
                     job.me = Some(vault::keyfile::unlock(&key, pass.as_bytes()).map_err(s)?);
                 }
                 drop(pass);
-                f(&mut job)
+                if job.cancel.load(Ordering::Relaxed) {
+                    return Ok("Stopped before the operation began.".into());
+                }
+                job.say("Working…".into());
+                (action.work)(&mut job)
             })();
             if let Some(me) = job.me.take() {
                 me.close();
@@ -158,217 +203,299 @@ impl Data {
         self.ops.insert(0, op);
     }
 
-    pub fn page(&mut self, ui: &mut egui::Ui, dir: &str, key: &str) {
-        let ctx = ui.ctx().clone();
+    pub fn page(&mut self, ui: &mut egui::Ui, page: Page, dir: &str, key: &str) -> bool {
+        theme::section_label(ui, "Vault folder");
+        ui.label(theme::muted(ui, dir));
+        ui.add_space(theme::SP[0]);
+        if page != Page::Backups {
+            theme::field(ui, "Passphrase", &mut self.pass, true, "");
+            ui.label(theme::muted(ui, "Enter the passphrase for each operation.").small());
+            ui.add_space(theme::SP[1]);
+        }
+        let action = match page {
+            Page::History => self.history_view(ui),
+            Page::Storage => self.storage_view(ui),
+            Page::Backups => self.backups_view(ui),
+            Page::Recovery => self.recovery_view(ui),
+            Page::Upgrade => self.upgrade_view(ui),
+            _ => unreachable!("data view"),
+        };
+        if let Some(action) = action {
+            self.start(ui.ctx(), dir, key, action);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn history_view(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         theme::card(ui, |ui| {
-            ui.label(RichText::new("Vault data").heading());
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.history_tab, HistoryTab::Versions, "File versions");
+                ui.selectable_value(&mut self.history_tab, HistoryTab::Deleted, "Recycle bin");
+                ui.selectable_value(&mut self.history_tab, HistoryTab::Snapshots, "Snapshots");
+            });
+            ui.separator();
+            let keyed = !self.pass.is_empty();
+            match self.history_tab {
+                HistoryTab::Versions => {
+                    theme::field(ui, "File path", &mut self.path, false, "e.g. Documents/report.pdf");
+                    theme::field(ui, "Version number", &mut self.version, false, "Required when restoring");
+                    let has_path = !self.path.trim().is_empty();
+                    let version = self.version.trim().parse::<u64>().ok();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(keyed && has_path, theme::primary(ui, "Show versions")).clicked() {
+                            let path = self.path.clone();
+                            return Some(Action::new("File versions", move |j| history(j, &path)));
+                        }
+                        if ui
+                            .add_enabled(keyed && has_path && version.is_some(), egui::Button::new("Restore version"))
+                            .clicked()
+                        {
+                            let path = self.path.clone();
+                            return Some(Action::new("Restore version", move |j| restore_version(j, &path, version)));
+                        }
+                        None
+                    })
+                    .inner
+                }
+                HistoryTab::Deleted => {
+                    theme::field(ui, "Item number", &mut self.item, false, "Required when restoring");
+                    let number = self.item.trim().parse::<u64>().ok();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(keyed, theme::primary(ui, "Show deleted files")).clicked() {
+                            return Some(Action::new("Recycle bin", bin));
+                        }
+                        if ui
+                            .add_enabled(keyed && number.is_some(), egui::Button::new("Restore item"))
+                            .clicked()
+                        {
+                            return Some(Action::new("Restore deleted item", move |j| bin_restore(j, number)));
+                        }
+                        None
+                    })
+                    .inner
+                }
+                HistoryTab::Snapshots => {
+                    theme::field(ui, "Snapshot name", &mut self.name, false, "Required when creating or restoring");
+                    theme::field(
+                        ui,
+                        "Path to restore",
+                        &mut self.snapshot_path,
+                        false,
+                        "Leave empty for the whole snapshot",
+                    );
+                    let named = !self.name.trim().is_empty();
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(keyed, theme::primary(ui, "List snapshots")).clicked() {
+                            return Some(Action::new("Snapshots", snapshots));
+                        }
+                        if ui.add_enabled(keyed && named, egui::Button::new("Take snapshot")).clicked() {
+                            let name = self.name.clone();
+                            return Some(Action::new("Take snapshot", move |j| snapshot(j, &name)));
+                        }
+                        if ui.add_enabled(keyed && named, egui::Button::new("Restore snapshot")).clicked() {
+                            let (name, path) = (self.name.clone(), self.snapshot_path.clone());
+                            return Some(Action::new("Restore snapshot", move |j| snapshot_restore(j, &name, &path)));
+                        }
+                        None
+                    })
+                    .inner
+                }
+            }
+        })
+    }
+
+    fn storage_view(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        let keyed = !self.pass.is_empty();
+        let integrity = theme::card(ui, |ui| {
+            ui.label(RichText::new("Integrity check").heading());
+            ui.label(theme::muted(ui, "Check encrypted file contents and metadata for damage."));
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(keyed, theme::primary(ui, "Check integrity")).clicked() {
+                    return Some(Action::new("Integrity check", |j| scrub(j, false)).stoppable());
+                }
+                if ui.add_enabled(keyed, egui::Button::new("Check metadata only")).clicked() {
+                    return Some(Action::new("Metadata check", |j| scrub(j, true)).stoppable());
+                }
+                None
+            })
+            .inner
+        });
+        ui.add_space(theme::SP[1]);
+        let space = theme::card(ui, |ui| {
+            ui.label(RichText::new("Disk usage").heading());
             ui.label(theme::muted(
                 ui,
-                &format!("{dir}. Operations that read this key's data ask for its passphrase each time."),
+                "Measure live data, retained history and space that can be reclaimed.",
             ));
-            ui.add_space(theme::SP[0]);
-            egui::Grid::new("data-fields")
-                .num_columns(2)
-                .spacing([theme::SP[1], theme::SP[0]])
+            if ui.add_enabled(keyed, egui::Button::new("Measure storage")).clicked() {
+                return Some(Action::new("Storage usage", storage));
+            }
+            egui::CollapsingHeader::new("Reclaim space…")
                 .show(ui, |ui| {
-                    ui.label(theme::muted(ui, "Passphrase"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut *self.pass)
-                            .password(true)
-                            .desired_width(f32::INFINITY),
-                    );
-                    ui.end_row();
-                    ui.label(theme::muted(ui, "File or folder in the vault"));
-                    ui.add(egui::TextEdit::singleline(&mut self.path).desired_width(f32::INFINITY));
-                    ui.end_row();
-                    ui.label(theme::muted(ui, "Number (version, bin item)"));
-                    ui.add(egui::TextEdit::singleline(&mut self.number).desired_width(120.0));
-                    ui.end_row();
-                    ui.label(theme::muted(ui, "Snapshot name"));
-                    ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(f32::INFINITY));
-                    ui.end_row();
-                    ui.label(theme::muted(ui, "Folder outside the vault"));
-                    ui.add(egui::TextEdit::singleline(&mut self.dest).desired_width(f32::INFINITY))
-                        .on_hover_text("Backup destination, recovery output or the new VAULT 3 vault of an upgrade.");
-                    ui.end_row();
-                });
+                    ui.label(theme::muted(
+                        ui,
+                        "Removes this key’s unreferenced data and expires eligible recycle bin items and old versions.",
+                    ));
+                    ui.add_enabled(keyed, theme::danger(ui, "Reclaim space"))
+                        .clicked()
+                        .then(|| Action::new("Reclaim space", gc).stoppable())
+                })
+                .body_returned
+                .flatten()
         });
-        ui.add_space(theme::SP[1]);
-        let (path, number, name, dest) = (
-            self.path.clone(),
-            self.number.trim().parse::<u64>().ok(),
-            self.name.clone(),
-            self.dest.clone(),
-        );
-        let mut go: Vec<Queued> = Vec::new();
+        integrity.or(space)
+    }
+
+    fn backups_view(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         theme::card(ui, |ui| {
-            ui.label(RichText::new("History").strong());
+            ui.label(RichText::new("Encrypted backups").heading());
+            ui.label(theme::muted(
+                ui,
+                "Copy the encrypted vault to another folder. Works with Vault 2 and Vault 3 without a passphrase.",
+            ));
+            theme::field(ui, "Backup folder", &mut self.backup_dir, false, "");
+            let ready = !self.backup_dir.trim().is_empty();
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Versions of the file").clicked() {
-                    let p = path.clone();
-                    go.push(("History".into(), true, Box::new(move |j| history(j, &p))));
+                if ui.add_enabled(ready, theme::primary(ui, "Back up now")).clicked() {
+                    let dir = self.backup_dir.clone();
+                    return Some(Action::new("Backup", move |j| backup(j, &dir)).keyless());
                 }
-                if ui.button("Restore that version").clicked() {
-                    let p = path.clone();
-                    go.push(("Restore version".into(), true, Box::new(move |j| restore_version(j, &p, number))));
+                if ui.add_enabled(ready, egui::Button::new("List backups")).clicked() {
+                    let dir = self.backup_dir.clone();
+                    return Some(Action::new("Backup history", move |j| backups(j, &dir)).keyless());
                 }
-            });
-            ui.add_space(theme::SP[0]);
-            ui.label(RichText::new("Recycle bin").strong());
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Show the bin").clicked() {
-                    go.push(("Recycle bin".into(), true, Box::new(bin)));
+                if ui.add_enabled(ready, egui::Button::new("Verify latest backup")).clicked() {
+                    let dir = self.backup_dir.clone();
+                    return Some(Action::new("Verify backup", move |j| backup_verify(j, &dir)).keyless());
                 }
-                if ui.button("Restore that item").clicked() {
-                    go.push(("Restore from the bin".into(), true, Box::new(move |j| bin_restore(j, number))));
-                }
-            });
-            ui.add_space(theme::SP[0]);
-            ui.label(RichText::new("Snapshots").strong());
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("List").clicked() {
-                    go.push(("Snapshots".into(), true, Box::new(snapshots)));
-                }
-                if ui.button("Take a snapshot").clicked() {
-                    let n = name.clone();
-                    go.push(("Take a snapshot".into(), true, Box::new(move |j| snapshot(j, &n))));
-                }
-                if ui.button("Restore the snapshot").clicked() {
-                    let (n, p) = (name.clone(), path.clone());
-                    go.push(("Restore a snapshot".into(), true, Box::new(move |j| snapshot_restore(j, &n, &p))));
-                }
-            });
-        });
-        ui.add_space(theme::SP[1]);
+                None
+            })
+            .inner
+        })
+    }
+
+    fn recovery_view(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         theme::card(ui, |ui| {
-            ui.label(RichText::new("Storage and integrity").strong());
+            ui.label(RichText::new("Lifeboat").heading());
+            ui.label(theme::muted(
+                ui,
+                "Scan the configured Vault 3 folder in read-only mode. Recovered files go into a new encrypted vault.",
+            ));
+            theme::field(
+                ui,
+                "Recovery folder",
+                &mut self.recovery_dir,
+                false,
+                "Required when recovering files",
+            );
+            let keyed = !self.pass.is_empty();
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Measure storage").clicked() {
-                    go.push(("Storage".into(), true, Box::new(storage)));
-                }
-                if ui.button("Check integrity").clicked() {
-                    go.push(("Integrity check".into(), true, Box::new(|j| scrub(j, false))));
-                }
-                if ui.button("Check metadata only").clicked() {
-                    go.push(("Metadata check".into(), true, Box::new(|j| scrub(j, true))));
+                if ui.add_enabled(keyed, theme::primary(ui, "Scan vault")).clicked() {
+                    return Some(Action::new("Recovery scan", |j| recover(j, None)));
                 }
                 if ui
-                    .button("Reclaim space")
-                    .on_hover_text("vault gc: removes only this key's unreferenced data")
+                    .add_enabled(keyed && !self.recovery_dir.trim().is_empty(), egui::Button::new("Recover files"))
                     .clicked()
                 {
-                    go.push(("Reclaim space".into(), true, Box::new(gc)));
+                    let dir = self.recovery_dir.clone();
+                    return Some(Action::new("Recover files", move |j| recover(j, Some(&dir))));
                 }
-            });
-        });
-        ui.add_space(theme::SP[1]);
+                None
+            })
+            .inner
+        })
+    }
+
+    fn upgrade_view(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         theme::card(ui, |ui| {
-            ui.label(RichText::new("Backups").strong());
+            ui.label(RichText::new("Upgrade to Vault 3").heading());
             ui.label(theme::muted(
                 ui,
-                "Copies the vault's ciphertext; no passphrase needed. Works on VAULT 2 too.",
+                "The original Vault 2 folder is retained. If you use another passphrase, run step 2 with it as well.",
             ));
+            theme::field(ui, "New vault folder", &mut self.upgrade_dir, false, "");
+            ui.add_space(theme::SP[0]);
+            let ready = !self.pass.is_empty() && !self.upgrade_dir.trim().is_empty();
             ui.horizontal_wrapped(|ui| {
-                let d = dest.clone();
-                if ui.button("Back up now").clicked() {
-                    go.push(("Backup".into(), false, Box::new(move |j| backup(j, &d))));
-                }
-                let d = dest.clone();
-                if ui.button("List backups").clicked() {
-                    go.push(("Backups".into(), false, Box::new(move |j| backups(j, &d))));
-                }
-                let d = dest.clone();
-                if ui.button("Verify the newest").clicked() {
-                    go.push(("Verify backup".into(), false, Box::new(move |j| backup_verify(j, &d))));
-                }
-            });
-        });
-        ui.add_space(theme::SP[1]);
-        theme::card(ui, |ui| {
-            ui.label(RichText::new("Recovery").strong());
-            ui.label(theme::muted(
-                ui,
-                "Reads a damaged VAULT 3 vault without changing it; saves into a new encrypted vault.",
-            ));
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Scan").clicked() {
-                    go.push(("Recovery scan".into(), true, Box::new(|j| recover(j, None))));
-                }
-                let d = dest.clone();
-                if ui.button("Recover into the folder").clicked() {
-                    go.push(("Recovery".into(), true, Box::new(move |j| recover(j, Some(&d)))));
-                }
-            });
-        });
-        ui.add_space(theme::SP[1]);
-        theme::card(ui, |ui| {
-            ui.label(RichText::new("Upgrade to VAULT 3").strong());
-            ui.label(theme::muted(
-                ui,
-                "The VAULT 2 vault is never changed. Steps, in order, with the new vault's folder above; each other key (a decoy) runs step 2 with its own passphrase.",
-            ));
-            ui.horizontal_wrapped(|ui| {
-                for (step, label) in [
-                    (0, "1. Preview"),
-                    (1, "2. Copy and import"),
-                    (2, "3. Verify"),
-                    (3, "4. Activate"),
-                    (4, "Status"),
-                ] {
-                    if ui.button(label).clicked() {
-                        let d = dest.clone();
-                        go.push((
-                            format!("Upgrade: {}", label.trim_start_matches(char::is_numeric).trim_start_matches(". ")),
-                            true,
-                            Box::new(move |j| upgrade_step(j, &d, step)),
-                        ));
-                    }
-                }
-            });
-        });
-        for (name, keyed, f) in go {
-            self.start(&ctx, dir, key, name, keyed, f);
-        }
-        ui.add_space(theme::SP[1]);
-        theme::card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Operations").heading());
-                if !self.ops.is_empty() && ui.button("Clear finished").clicked() {
-                    self.ops.retain(|o| o.state.lock().unwrap_or_else(|e| e.into_inner()).1.is_none());
-                }
-            });
-            if self.ops.is_empty() {
-                ui.label(theme::muted(ui, "Nothing has run yet."));
-            }
-            for o in &self.ops {
-                let st = o.state.lock().unwrap_or_else(|e| e.into_inner());
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&o.name).strong());
-                    match &st.1 {
-                        None => {
-                            ui.spinner();
-                            ui.label(theme::muted(ui, &st.0));
-                            if !o.cancel.load(Ordering::Relaxed) && ui.button("Cancel").clicked() {
-                                o.cancel.store(true, Ordering::Relaxed);
-                            }
-                        }
-                        Some(Ok(_)) => {
-                            ui.label(theme::muted(ui, "done"));
-                        }
-                        Some(Err(_)) => {
-                            ui.label(RichText::new("failed").color(ui.visuals().error_fg_color));
-                        }
-                    }
-                });
-                if let Some(r) = &st.1 {
-                    let t = match r {
-                        Ok(t) | Err(t) => t,
+                for (step, label) in ["Preview", "Copy and import", "Verify", "Activate", "Check status"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let caption = if step < 4 { format!("{}. {label}", step + 1) } else { label.into() };
+                    let button = if step == 0 {
+                        theme::primary(ui, &caption)
+                    } else {
+                        egui::Button::new(caption)
                     };
-                    ui.label(RichText::new(t).monospace());
+                    if ui.add_enabled(ready, button).clicked() {
+                        let dir = self.upgrade_dir.clone();
+                        let action = Action::new(label, move |j| upgrade_step(j, &dir, step as u8));
+                        return Some(if step == 1 { action.stoppable() } else { action });
+                    }
                 }
-            }
-        });
+                None
+            })
+            .inner
+        })
+    }
+
+    pub fn operations(&mut self, ui: &mut egui::Ui) {
+        if self.ops.is_empty() {
+            theme::card(ui, |ui| {
+                ui.label(RichText::new("No operations to show").strong());
+                ui.label(theme::muted(
+                    ui,
+                    "When you start a vault operation, its progress and result appear here.",
+                ));
+            });
+            return;
+        }
+        let has_finished = self
+            .ops
+            .iter()
+            .any(|op| op.state.lock().unwrap_or_else(|e| e.into_inner()).1.is_some());
+        let clear_finished = ui.add_enabled(has_finished, egui::Button::new("Clear finished")).clicked();
+        ui.add_space(theme::SP[0]);
+        for op in &self.ops {
+            let (phase, result) = op.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            theme::card(ui, |ui| {
+                ui.label(RichText::new(op.name).heading());
+                match result {
+                    None => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spinner();
+                            let stopped = op.cancel.load(Ordering::Relaxed);
+                            ui.label(theme::muted(ui, if stopped { "Stop requested" } else { &phase }));
+                            if op.stoppable
+                                && !stopped
+                                && ui
+                                    .button("Request stop")
+                                    .on_hover_text("The operation stops at the next supported checkpoint.")
+                                    .clicked()
+                            {
+                                op.cancel.store(true, Ordering::Relaxed);
+                            }
+                        });
+                    }
+                    Some(result) => {
+                        let (label, colour, text) = match result {
+                            Ok(text) if op.cancel.load(Ordering::Relaxed) => ("Finished after stop request", theme::WARN, text),
+                            Ok(text) => ("Completed", theme::GOOD, text),
+                            Err(text) => ("Failed", theme::DANGER, text),
+                        };
+                        ui.label(RichText::new(label).strong().color(colour.get(ui.visuals())));
+                        ui.separator();
+                        ui.label(RichText::new(text).monospace());
+                    }
+                }
+            });
+            ui.add_space(theme::SP[1]);
+        }
+        if clear_finished {
+            self.ops.retain(|op| op.state.lock().unwrap_or_else(|e| e.into_inner()).1.is_none());
+        }
     }
 }
 
@@ -470,7 +597,7 @@ fn snapshot_restore(j: &mut Job, name: &str, path: &str) -> R {
 fn storage(j: &mut Job) -> R {
     let me = j.me()?;
     let (v, _l) = open(&j.dir, &me, false)?;
-    j.say("measuring".into());
+    j.say("Measuring storage…".into());
     let st = ops::storage(&v).map_err(s)?;
     let mut out = format!("{} file(s), {} logical\n", st.files, human_size(st.logical));
     for (what, u) in [
@@ -506,20 +633,24 @@ fn scrub(j: &mut Job, metadata: bool) -> R {
     for p in &r.problems {
         out += &format!("\n{:?}: {} ({})", p.class, p.what, p.paths.join(", "));
     }
-    Err(out + "\nRecovery below can save what remains; a backup can restore the rest.")
+    Err(out + "\nUse Recovery to scan for recoverable data or restore from a backup.")
 }
 
 fn gc(j: &mut Job) -> R {
     let me = j.me()?;
     let (v, _l) = open(&j.dir, &me, true)?;
-    let r = ops::gc(&v, false, 256, &j.cancel, &mut |_| {}).map_err(s)?;
+    let r = ops::gc(&v, false, 256, &j.cancel, &mut |r| {
+        j.say(format!("Reclaimed {}", human_size(r.removed.bytes)));
+    })
+    .map_err(s)?;
     Ok(format!(
-        "Removed {} object(s), {}; {} item(s) expired from the bin, {} old version(s). {} object(s) that are not this key's were left untouched.",
+        "Removed {} object(s), {}; {} item(s) expired from the bin, {} old version(s). {} object(s) that are not this key's were left untouched.{}",
         r.removed.objects,
         human_size(r.removed.bytes),
         r.expired_trash,
         r.expired_versions,
-        r.other
+        r.other,
+        if r.cancelled { " Stopped before the end." } else { "" },
     ))
 }
 
@@ -622,14 +753,19 @@ fn upgrade_step(j: &mut Job, d: &str, step: u8) -> R {
         }
         let _l = vault::platform::lock::lock_vault(&src, false)?;
         let progress = Arc::clone(&j.progress);
-        upgrade::start(&src, &d, &mut |rel| {
-            progress.lock().unwrap_or_else(|e| e.into_inner()).0 = format!("copied {rel}");
+        let mut copied = 0;
+        upgrade::start(&src, &d, &mut |_| {
+            copied += 1;
+            progress.lock().unwrap_or_else(|e| e.into_inner()).0 = format!("{copied} encrypted files copied");
         })
         .map_err(s)?;
         let bad = upgrade::check_legacy(&d, Some(&src)).map_err(s)?;
         if !bad.is_empty() {
             return Err(format!("The legacy copy does not match the source: {}", bad.join(", ")));
         }
+    }
+    if step == 1 && j.cancel.load(Ordering::Relaxed) {
+        return Ok("Stopped before import. Run step 2 again to continue.".into());
     }
     let Format::V3 { id } = v3::detect(&d).map_err(s)? else {
         return Err(format!("{} is not an upgraded vault; run step 2 first.", d.display()));
@@ -708,6 +844,28 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Mutex::new((String::new(), None))),
         }
+    }
+
+    #[test]
+    fn locking_discards_pending_operation_results() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let result = Arc::new(Mutex::new(("Working…".into(), None)));
+        let mut data = Data {
+            path: "private/report".into(),
+            ops: vec![Op {
+                name: "History",
+                cancel: Arc::clone(&cancel),
+                stoppable: false,
+                state: Arc::clone(&result),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(data.running(), 1);
+        data.clear();
+        result.lock().unwrap().1 = Some(Ok("private/report".into()));
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(data.path.is_empty());
+        assert!(data.ops.is_empty());
     }
 
     /// The page's operations on a real VAULT 3 vault, end to end.

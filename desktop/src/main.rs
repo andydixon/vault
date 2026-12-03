@@ -23,6 +23,7 @@ mod data;
 #[cfg(any(windows, target_os = "macos"))]
 mod native;
 mod shell;
+mod theme;
 
 // The tray, its menu and the emergency-lock shortcut: over D-Bus on Linux,
 // natively on Windows and macOS.
@@ -31,14 +32,14 @@ use native::tray;
 #[cfg(target_os = "linux")]
 use shell::tray;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use shell::Settings;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use vault::sentinel::Status as Prot;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Where mounting is built (docs/PLATFORM_SUPPORT.md: tested on Linux only).
 const SUPPORTED: bool = cfg!(any(target_os = "linux", windows, target_os = "macos"));
@@ -107,8 +108,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title("Vault")
             .with_app_id("cx.dixon.vault")
-            .with_inner_size([620.0, 780.0])
-            .with_min_inner_size([460.0, 520.0])
+            .with_inner_size([1100.0, 780.0])
+            .with_min_inner_size([590.0, 480.0])
             .with_icon(Arc::new(icon)),
         ..Default::default()
     };
@@ -352,13 +353,64 @@ fn create_vault(dir: &Path, key: &Path, pass: Zeroizing<String>, decoy: Zeroizin
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
-    Mounts,
-    Data,
+    Vaults,
+    Sessions,
+    History,
+    Storage,
+    Backups,
+    Recovery,
+    Upgrade,
+    Operations,
     Devices,
     Diagnostics,
     Activity,
     Settings,
 }
+
+impl Page {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Vaults => "Vaults",
+            Self::Sessions => "Sessions",
+            Self::History => "History",
+            Self::Storage => "Storage & integrity",
+            Self::Backups => "Backups",
+            Self::Recovery => "Recovery",
+            Self::Upgrade => "Upgrade",
+            Self::Operations => "Operations",
+            Self::Devices => "Hardware",
+            Self::Diagnostics => "Diagnostics",
+            Self::Activity => "Activity",
+            Self::Settings => "Settings",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Vaults => "Unlock and mount encrypted storage.",
+            Self::Sessions => "Manage mounted vaults and their Sentinel protections.",
+            Self::History => "Find earlier versions, deleted files and snapshots.",
+            Self::Storage => "Inspect disk usage and check the integrity of vault data.",
+            Self::Backups => "Create and verify encrypted copies of your vault.",
+            Self::Recovery => "Scan a damaged vault with Lifeboat.",
+            Self::Upgrade => "Move to Vault 3 while keeping the original vault.",
+            Self::Operations => "Follow progress and review results.",
+            Self::Devices => "Register a hardware tether for your sessions.",
+            Self::Diagnostics => "Check the protections available on this computer.",
+            Self::Activity => "Review when sessions started and ended.",
+            Self::Settings => "Manage desktop notifications and shortcuts.",
+        }
+    }
+}
+
+const NAVIGATION: [(&str, &[Page]); 3] = [
+    ("Vault", &[Page::Vaults, Page::Sessions, Page::Operations]),
+    (
+        "Data",
+        &[Page::History, Page::Storage, Page::Backups, Page::Recovery, Page::Upgrade],
+    ),
+    ("Desktop", &[Page::Devices, Page::Diagnostics, Page::Activity, Page::Settings]),
+];
 
 #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 type TrayHandle = Arc<tray::Tray>;
@@ -371,6 +423,37 @@ fn lock_all_now() -> usize {
         .iter()
         .filter(|r| backend::control(&r.mountpoint, "emergency").is_err())
         .count()
+}
+
+#[derive(Default)]
+enum Refresh<T> {
+    #[default]
+    Empty,
+    Pending(mpsc::Receiver<T>),
+    Ready(T),
+}
+
+impl<T: Send + 'static> Refresh<T> {
+    fn get(&mut self, ctx: &egui::Context, work: impl FnOnce() -> T + Send + 'static) -> Option<&T> {
+        if let Self::Pending(rx) = self {
+            match rx.try_recv() {
+                Ok(value) => *self = Self::Ready(value),
+                Err(mpsc::TryRecvError::Disconnected) => *self = Self::Empty,
+                Err(mpsc::TryRecvError::Empty) => return None,
+            }
+        }
+        if let Self::Ready(data) = self {
+            return Some(data);
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+            ctx.request_repaint();
+        });
+        *self = Self::Pending(rx);
+        None
+    }
 }
 
 struct App {
@@ -388,12 +471,12 @@ struct App {
     forensic: bool,
     device: Option<String>,
     cache: usize,
-    mounts: Arc<Mutex<Vec<Row>>>,
+    mounts: Arc<Mutex<Option<Vec<Row>>>>,
     task: Option<mpsc::Receiver<Result<String, String>>>,
     message: Option<Result<String, String>>,
-    devices: Option<Result<Vec<Device>, String>>,
+    devices: Refresh<Result<Vec<Device>, String>>,
     new_device_name: String,
-    checks: Option<Vec<vault::doctor::Check>>,
+    checks: Refresh<Vec<vault::doctor::Check>>,
     activity: Vec<String>,
     notify_on: Arc<AtomicBool>,
     discreet: Arc<AtomicBool>,
@@ -401,11 +484,15 @@ struct App {
     #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
     shortcut: Arc<Mutex<Result<String, String>>>,
     creating: bool,
+    locations_open: bool,
+    probe: Option<(String, mpsc::Receiver<Option<vault::v3::Format>>)>,
+    detected: Option<(String, Option<vault::v3::Format>)>,
     new_pass: [Zeroizing<String>; 4],
     hardened: bool,
     data: data::Data,
-    /// Mounts seen last frame: when one ends, the Data page is cleared.
-    mounted_before: usize,
+    /// Mounted paths seen last frame, for clearing data views when a session ends.
+    mounted_before: Vec<PathBuf>,
+    mounts_observed: bool,
 }
 
 /// The CLI's defaults: $VAULT_DIR / $VAULT_KEY, else under ~/.vault.
@@ -433,7 +520,7 @@ impl App {
         });
         let notify_on = Arc::new(AtomicBool::new(settings.notifications));
         let discreet = Arc::new(AtomicBool::new(settings.discreet));
-        let mounts = Arc::new(Mutex::new(Vec::new()));
+        let mounts = Arc::new(Mutex::new(None));
         let tray = Self::start_tray(&ctx);
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         let tray_menu = tray.as_ref().ok().cloned();
@@ -479,8 +566,8 @@ impl App {
                     }
                     before = now;
                     let mut cur = shared.lock().unwrap_or_else(|e| e.into_inner());
-                    if *cur != rows {
-                        *cur = rows;
+                    if cur.as_ref() != Some(&rows) {
+                        *cur = Some(rows);
                         ctx.request_repaint();
                     }
                     drop(cur);
@@ -511,7 +598,7 @@ impl App {
         let p = profile(&settings.profile);
         let mut app = App {
             settings,
-            page: Page::Mounts,
+            page: Page::Vaults,
             pass: Zeroizing::new(String::with_capacity(PASS_CAPACITY)),
             extend_pass: Zeroizing::new(String::with_capacity(PASS_CAPACITY)),
             countdown: 3,
@@ -526,9 +613,9 @@ impl App {
             mounts,
             task: None,
             message: None,
-            devices: None,
+            devices: Refresh::Empty,
             new_device_name: String::new(),
-            checks: None,
+            checks: Refresh::Empty,
             activity: Vec::new(),
             notify_on,
             discreet,
@@ -536,10 +623,14 @@ impl App {
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             shortcut,
             creating: false,
+            locations_open: false,
+            probe: None,
+            detected: None,
             new_pass: std::array::from_fn(|_| Zeroizing::new(String::with_capacity(PASS_CAPACITY))),
             hardened,
             data: data::Data::default(),
-            mounted_before: 0,
+            mounted_before: Vec::new(),
+            mounts_observed: false,
         };
         app.apply_profile(p);
         app
@@ -609,7 +700,8 @@ impl App {
             self.message = Some(r);
             self.task = None;
             // Whatever it was may have changed the device list.
-            self.devices = None;
+            self.devices = Refresh::Empty;
+            self.detected = None;
         }
     }
 
@@ -641,193 +733,252 @@ impl App {
         self.run(ctx, move || backend::mount(&dir, &key, &mnt, pass, o));
     }
 
-    fn unlock_card(&mut self, ui: &mut egui::Ui) {
-        theme::card(ui, |ui| {
-            ui.label(RichText::new("Unlock a vault").heading());
-            ui.add_space(theme::SP[0]);
-            let busy = self.task.is_some();
-            egui::Grid::new("unlock")
-                .num_columns(2)
-                .spacing([theme::SP[1], theme::SP[0] + 2.0])
-                .show(ui, |ui| {
-                    let field = |ui: &mut egui::Ui, label: &str, v: &mut String| {
-                        ui.label(theme::muted(ui, label));
-                        ui.add(egui::TextEdit::singleline(v).desired_width(f32::INFINITY));
-                        ui.end_row();
-                    };
-                    field(ui, "Vault folder", &mut self.settings.vault_dir);
-                    field(ui, "Key file", &mut self.settings.key);
-                    field(ui, "Mount at", &mut self.settings.mountpoint);
-                    ui.label(theme::muted(ui, "Passphrase"));
-                    let r = ui.add(
-                        egui::TextEdit::singleline(&mut *self.pass)
-                            .password(true)
-                            .desired_width(f32::INFINITY),
-                    );
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && !self.pass.is_empty() && !busy && SUPPORTED {
-                        self.unlock(ui.ctx());
-                    }
-                    ui.end_row();
-                    ui.label(theme::muted(ui, "Profile"));
-                    let mut chosen = self.settings.profile.clone();
-                    egui::ComboBox::from_id_salt("profile")
-                        .selected_text(chosen.as_str())
-                        .show_ui(ui, |ui| {
-                            for p in PROFILES {
-                                ui.selectable_value(&mut chosen, p.to_string(), p);
-                            }
-                        });
-                    if chosen != self.settings.profile {
-                        self.apply_profile(profile(&chosen));
-                    }
-                    ui.end_row();
-                    ui.label(theme::muted(ui, "Lock after"));
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_id_salt("countdown")
-                            .selected_text(COUNTDOWNS[self.countdown].0)
-                            .show_ui(ui, |ui| {
-                                for (i, (name, _)) in COUNTDOWNS.iter().enumerate() {
-                                    ui.selectable_value(&mut self.countdown, i, *name);
-                                }
-                            });
-                        if self.countdown == CUSTOM {
-                            ui.add(egui::DragValue::new(&mut self.custom_minutes).range(1..=10_080).suffix(" min"));
-                        }
-                    });
-                    ui.end_row();
-                    ui.label(theme::muted(ui, "Idle timeout"));
-                    egui::ComboBox::from_id_salt("idle")
-                        .selected_text(IDLE[self.idle].0)
-                        .show_ui(ui, |ui| {
-                            for (i, (name, _)) in IDLE.iter().enumerate() {
-                                ui.selectable_value(&mut self.idle, i, *name);
-                            }
-                        });
-                    ui.end_row();
-                    ui.label(theme::muted(ui, "Read cache"));
-                    egui::ComboBox::from_id_salt("cache")
-                        .selected_text(CACHE[self.cache].0)
-                        .show_ui(ui, |ui| {
-                            for (i, (name, _)) in CACHE.iter().enumerate() {
-                                ui.selectable_value(&mut self.cache, i, *name);
-                            }
-                        });
-                    ui.end_row();
-                    ui.label(theme::muted(ui, "Require device"));
-                    let names: Vec<String> = match &self.devices {
-                        Some(Ok(d)) => d.iter().filter_map(|d| d.registered.clone()).collect(),
-                        _ => Vec::new(),
-                    };
-                    egui::ComboBox::from_id_salt("device")
-                        .selected_text(self.device.clone().unwrap_or_else(|| "None".into()))
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.device, None, "None");
-                            for n in names {
-                                ui.selectable_value(&mut self.device, Some(n.clone()), n);
-                            }
-                        });
-                    ui.end_row();
-                    ui.label("");
-                    ui.checkbox(&mut self.lock_on_sleep, "Lock when the computer sleeps");
-                    ui.end_row();
-                    ui.label("");
-                    ui.checkbox(&mut self.lock_on_screen, "Lock when the screen locks or the session is switched");
-                    ui.end_row();
-                    ui.label("");
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.read_only, "Read-only");
-                        ui.checkbox(&mut self.forensic, "Forensic (writes nothing to the vault)");
-                    });
-                    ui.end_row();
-                });
-            ui.add_space(theme::SP[1]);
-            ui.horizontal(|ui| {
-                let ok = SUPPORTED && !busy && !self.pass.is_empty();
-                if ui.add_enabled(ok, theme::primary(ui, "Unlock and mount")).clicked() {
-                    self.unlock(ui.ctx());
+    fn probe_format(&mut self, ctx: &egui::Context) -> Option<vault::v3::Format> {
+        if let Some((path, rx)) = &self.probe {
+            match rx.try_recv() {
+                Ok(format) => {
+                    self.detected = Some((path.clone(), format));
+                    self.probe = None;
                 }
-                if busy {
-                    ui.spinner();
-                    ui.label(theme::muted(ui, "Working…"));
+                Err(mpsc::TryRecvError::Disconnected) => self.probe = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let path = &self.settings.vault_dir;
+        if let Some((checked, format)) = &self.detected
+            && checked == path
+        {
+            return *format;
+        }
+        if self.probe.is_none() && !path.trim().is_empty() {
+            let (tx, rx) = mpsc::channel();
+            let dir = path.clone();
+            let ctx = ctx.clone();
+            self.probe = Some((dir.clone(), rx));
+            std::thread::spawn(move || {
+                let _ = tx.send(vault::v3::detect(Path::new(&dir)).ok());
+                ctx.request_repaint();
+            });
+        }
+        None
+    }
+
+    fn vaults_page(&mut self, ui: &mut egui::Ui, mounts: &[Row]) {
+        let format = self.probe_format(ui.ctx());
+        let path = Path::new(&self.settings.vault_dir);
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("Vault folder");
+        let mounted = mounts
+            .iter()
+            .any(|r| r.mountpoint == Path::new(&self.settings.mountpoint) && r.phase == "mounted");
+        let format_label = match format {
+            Some(vault::v3::Format::V2) => "VAULT 2",
+            Some(vault::v3::Format::V3 { .. }) => "VAULT 3",
+            None => "Format unverified",
+        };
+        theme::vault_overview(ui, name, format_label, mounted, !self.mounts_observed);
+        if mounted && ui.button("View active session").clicked() {
+            self.navigate(Page::Sessions);
+        }
+        ui.add_space(theme::SP[2]);
+        self.unlock_card(ui);
+
+        if format == Some(vault::v3::Format::V2) {
+            ui.add_space(theme::SP[1]);
+            theme::card(ui, |ui| {
+                ui.label(RichText::new("Upgrade available").strong());
+                ui.label(theme::muted(
+                    ui,
+                    "Vault 3 adds snapshots, file history and integrity checks. You can keep using this vault as it is.",
+                ));
+                if ui.button("Review upgrade…").clicked() {
+                    self.navigate(Page::Upgrade);
                 }
             });
+        }
+    }
+
+    fn unlock_card(&mut self, ui: &mut egui::Ui) {
+        theme::card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.creating, false, "Mount vault");
+                ui.selectable_value(&mut self.creating, true, "Create vault");
+            });
+            ui.separator();
+            ui.add_space(theme::SP[0]);
+            if self.creating {
+                self.pass.zeroize();
+                self.locations(ui, false);
+                ui.separator();
+                self.create_form(ui);
+                return;
+            }
+            for p in &mut self.new_pass {
+                p.zeroize();
+            }
+            let busy = self.task.is_some();
+            let response = theme::field(ui, "Passphrase", &mut self.pass, true, "Enter your vault passphrase");
+            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.add_space(theme::SP[0]);
+            if ui
+                .selectable_label(
+                    self.locations_open,
+                    if self.locations_open {
+                        "Hide locations"
+                    } else {
+                        "Edit locations…"
+                    },
+                )
+                .clicked()
+            {
+                self.locations_open = !self.locations_open;
+            }
+            if self.locations_open {
+                self.locations(ui, true);
+            } else {
+                ui.label(theme::muted(ui, &format!("Mount at {}", self.settings.mountpoint)).small());
+            }
+            ui.add_space(theme::SP[1]);
+            egui::CollapsingHeader::new("Session options")
+                .id_salt("session-policy")
+                .show(ui, |ui| self.unlock_options(ui));
+            let access = if self.forensic {
+                "Forensic"
+            } else if self.read_only {
+                "Read-only"
+            } else {
+                "Read/write"
+            };
+            let duration = if self.countdown == CUSTOM {
+                format!("Locks after {} min", self.custom_minutes)
+            } else if self.countdown == COUNTDOWNS.len() - 2 {
+                "No countdown".into()
+            } else {
+                format!("Locks after {}", COUNTDOWNS[self.countdown].0)
+            };
+            ui.label(theme::muted(ui, &format!("{access}  ·  {duration}  ·  {} profile", self.settings.profile)).small());
+            ui.add_space(theme::SP[1]);
+            let enabled = SUPPORTED && !busy && !self.pass.is_empty();
+            if (ui.add_enabled(enabled, theme::primary(ui, "Unlock and mount")).clicked() || enter) && enabled {
+                self.unlock(ui.ctx());
+            }
             ui.add_space(theme::SP[0]);
             let note = if SUPPORTED {
-                "Files are saved into the vault when they are closed; while a vault is mounted writable, other vault commands wait. Closing this window does not end a mount: each locks itself on time, and unsaved changes are lost then."
+                "Close files to save changes to the vault. Closing this window leaves mounts running. When a vault locks, unsaved changes are lost."
             } else {
-                "Mounting is not available on this platform (see docs/PLATFORM_SUPPORT.md). The command-line vault works here."
+                "Mounting is unavailable on this platform. You can use the Vault command line."
             };
             ui.label(theme::muted(ui, note).small());
         });
     }
 
-    fn create_card(&mut self, ui: &mut egui::Ui) {
-        theme::card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Create a vault").heading());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button(if self.creating { "Cancel" } else { "Start" }).clicked() {
-                        self.creating = !self.creating;
-                        for p in &mut self.new_pass {
-                            p.clear();
-                        }
-                    }
-                });
+    fn locations(&mut self, ui: &mut egui::Ui, mountpoint: bool) {
+        let folder = theme::field(ui, "Vault folder", &mut self.settings.vault_dir, false, "");
+        let key = theme::field(ui, "Key file", &mut self.settings.key, false, "");
+        if folder.changed() || key.changed() {
+            self.data.clear();
+        }
+        if mountpoint {
+            theme::field(ui, "Mount at", &mut self.settings.mountpoint, false, "");
+        }
+    }
+
+    fn unlock_options(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let mut chosen = self.settings.profile.as_str();
+            egui::ComboBox::from_label("Profile").selected_text(chosen).show_ui(ui, |ui| {
+                for p in PROFILES {
+                    ui.selectable_value(&mut chosen, p, p);
+                }
             });
-            if !self.creating {
-                ui.label(theme::muted(ui, "A new key file and an empty vault, at the folder and key file paths above.").small());
-                return;
+            if chosen != self.settings.profile {
+                self.apply_profile(profile(chosen));
             }
-            egui::Grid::new("create")
-                .num_columns(2)
-                .spacing([theme::SP[1], theme::SP[0] + 2.0])
-                .show(ui, |ui| {
-                    for (i, label) in ["Passphrase", "Again", "Decoy passphrase (optional)", "Decoy again"]
-                        .iter()
-                        .enumerate()
-                    {
-                        ui.label(theme::muted(ui, label));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut *self.new_pass[i])
-                                .password(true)
-                                .desired_width(f32::INFINITY),
-                        );
-                        ui.end_row();
+            egui::ComboBox::from_label("Lock after")
+                .selected_text(COUNTDOWNS[self.countdown].0)
+                .show_ui(ui, |ui| {
+                    for (i, (name, _)) in COUNTDOWNS.iter().enumerate() {
+                        ui.selectable_value(&mut self.countdown, i, *name);
                     }
                 });
-            let [p, p2, d, d2] = &self.new_pass;
-            let problem = if p.is_empty() {
-                Some("Choose a passphrase.")
-            } else if p != p2 {
-                Some("The passphrases do not match.")
-            } else if d != d2 {
-                Some("The decoy passphrases do not match.")
-            } else if !d.is_empty() && d == p {
-                Some("The decoy passphrase must differ.")
-            } else {
-                None
-            };
-            ui.label(
-                theme::muted(
-                    ui,
-                    problem.unwrap_or("The decoy passphrase opens a second, separate set of files that cannot be told apart from the first. Leave it empty for none."),
-                )
-                .small(),
-            );
-            if ui
-                .add_enabled(problem.is_none() && self.task.is_none(), theme::primary(ui, "Create"))
-                .clicked()
-            {
-                let take = |z: &mut Zeroizing<String>| std::mem::replace(z, Zeroizing::new(String::with_capacity(PASS_CAPACITY)));
-                let (pass, decoy) = (take(&mut self.new_pass[0]), take(&mut self.new_pass[2]));
-                self.new_pass[1].clear();
-                self.new_pass[3].clear();
-                self.creating = false;
-                let (dir, key) = (PathBuf::from(&self.settings.vault_dir), PathBuf::from(&self.settings.key));
-                let _ = self.settings.save();
-                self.run(ui.ctx(), move || create_vault(&dir, &key, pass, decoy));
+            if self.countdown == CUSTOM {
+                ui.add(egui::DragValue::new(&mut self.custom_minutes).range(1..=10_080).suffix(" min"));
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_label("Idle timeout")
+                .selected_text(IDLE[self.idle].0)
+                .show_ui(ui, |ui| {
+                    for (i, (name, _)) in IDLE.iter().enumerate() {
+                        ui.selectable_value(&mut self.idle, i, *name);
+                    }
+                });
+            egui::ComboBox::from_label("Read cache")
+                .selected_text(CACHE[self.cache].0)
+                .show_ui(ui, |ui| {
+                    for (i, (name, _)) in CACHE.iter().enumerate() {
+                        ui.selectable_value(&mut self.cache, i, *name);
+                    }
+                });
+        });
+        egui::ComboBox::from_label("Hardware tether")
+            .selected_text(self.device.as_deref().unwrap_or("None"))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.device, None, "None");
+                if let Some(Ok(devices)) = self.devices.get(ui.ctx(), backend::devices) {
+                    for name in devices.iter().filter_map(|d| d.registered.as_ref()) {
+                        ui.selectable_value(&mut self.device, Some(name.clone()), name);
+                    }
+                }
+            });
+        ui.checkbox(&mut self.lock_on_sleep, "Lock when the computer sleeps");
+        ui.checkbox(&mut self.lock_on_screen, "Lock when the screen locks or the session is switched");
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.read_only, "Read-only");
+            ui.checkbox(&mut self.forensic, "Forensic (writes nothing to the vault)");
+        });
+    }
+
+    fn create_form(&mut self, ui: &mut egui::Ui) {
+        ui.label(theme::muted(ui, "Creates a new vault and key file at the locations above."));
+        ui.add_space(theme::SP[0]);
+        for (label, pass) in [
+            "Passphrase",
+            "Confirm passphrase",
+            "Decoy passphrase (optional)",
+            "Confirm decoy passphrase",
+        ]
+        .into_iter()
+        .zip(&mut self.new_pass)
+        {
+            theme::field(ui, label, pass, true, "");
+        }
+        let [p, p2, d, d2] = &self.new_pass;
+        let problem = if p.is_empty() {
+            Some("Choose a passphrase.")
+        } else if p != p2 {
+            Some("The passphrases do not match.")
+        } else if d != d2 {
+            Some("The decoy passphrases do not match.")
+        } else if !d.is_empty() && d == p {
+            Some("The decoy passphrase must differ.")
+        } else {
+            None
+        };
+        ui.label(theme::muted(ui, problem.unwrap_or("A decoy passphrase opens a separate set of files.")).small());
+        ui.add_space(theme::SP[0]);
+        if ui
+            .add_enabled(problem.is_none() && self.task.is_none(), theme::primary(ui, "Create vault"))
+            .clicked()
+        {
+            let take = |z: &mut Zeroizing<String>| std::mem::replace(z, Zeroizing::new(String::with_capacity(PASS_CAPACITY)));
+            let (pass, decoy) = (take(&mut self.new_pass[0]), take(&mut self.new_pass[2]));
+            self.new_pass[1].zeroize();
+            self.new_pass[3].zeroize();
+            self.creating = false;
+            let (dir, key) = (PathBuf::from(&self.settings.vault_dir), PathBuf::from(&self.settings.key));
+            let _ = self.settings.save();
+            self.run(ui.ctx(), move || create_vault(&dir, &key, pass, decoy));
+        }
     }
 
     fn session_card(&mut self, ui: &mut egui::Ui, row: &Row) {
@@ -846,56 +997,51 @@ impl App {
             };
             ui.label(theme::muted(
                 ui,
-                &format!("Mounted {how} · {} profile · {}", row.profile, row.mountpoint.display()),
+                &format!("{how} · {} profile · {}", row.profile, row.mountpoint.display()),
             ));
             if row.phase != "mounted" {
                 ui.label(theme::muted(ui, &format!("Phase: {}", row.phase)));
             }
-            ui.add_space(theme::SP[2]);
-            ui.vertical_centered(|ui| {
-                ui.label(theme::muted(ui, "TIME UNTIL AUTOMATIC LOCK").small());
-                let t = row.left.map_or_else(|| "No countdown".to_string(), clock);
-                ui.label(RichText::new(t).monospace().strong().size(44.0));
-                let can = row.left.is_some() && self.task.is_none() && row.extend != "never";
+            ui.add_space(theme::SP[1]);
+            if let Some(left) = row.left {
+                theme::section_label(ui, "Automatic lock");
+                let tint = if left <= 300 {
+                    theme::WARN.get(ui.visuals())
+                } else {
+                    ui.visuals().text_color()
+                };
+                ui.label(RichText::new(clock(left)).color(tint).monospace().size(38.0));
                 let needs_pass = row.extend == "passphrase";
-                if needs_pass && row.left.is_some() {
-                    ui.horizontal(|ui| {
-                        ui.add_space((ui.available_width() - 320.0).max(0.0) / 2.0);
-                        ui.label(theme::muted(ui, "Passphrase to extend"));
-                        ui.add(
-                            egui::TextEdit::singleline(&mut *self.extend_pass)
-                                .password(true)
-                                .desired_width(160.0),
-                        );
+                if needs_pass {
+                    theme::field(ui, "Passphrase to extend", &mut self.extend_pass, true, "");
+                }
+                if row.extend == "never" {
+                    ui.label(theme::muted(ui, "This session’s policy does not allow extending it.").small());
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, secs) in EXTENSIONS {
+                            let enabled = self.task.is_none() && (!needs_pass || !self.extend_pass.is_empty());
+                            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                                let m = row.mountpoint.clone();
+                                let proof = needs_pass.then(|| {
+                                    (
+                                        PathBuf::from(&self.settings.key),
+                                        std::mem::replace(&mut self.extend_pass, Zeroizing::new(String::with_capacity(PASS_CAPACITY))),
+                                    )
+                                });
+                                self.run(ui.ctx(), move || {
+                                    backend::extend(&m, secs, proof).map(|left| format!("Extended: {} left.", human(left)))
+                                });
+                            }
+                        }
                     });
                 }
-                ui.horizontal(|ui| {
-                    ui.add_space((ui.available_width() - 4.0 * 92.0).max(0.0) / 2.0);
-                    for (label, secs) in EXTENSIONS {
-                        let enabled = can && (!needs_pass || !self.extend_pass.is_empty());
-                        if ui
-                            .add_enabled(enabled, egui::Button::new(label).min_size(egui::vec2(84.0, 30.0)))
-                            .clicked()
-                        {
-                            let m = row.mountpoint.clone();
-                            let proof = needs_pass.then(|| {
-                                (
-                                    PathBuf::from(&self.settings.key),
-                                    std::mem::replace(&mut self.extend_pass, Zeroizing::new(String::with_capacity(PASS_CAPACITY))),
-                                )
-                            });
-                            self.run(ui.ctx(), move || {
-                                backend::extend(&m, secs, proof).map(|left| format!("Extended: {} left.", human(left)))
-                            });
-                        }
-                    }
-                });
-                if row.extend == "never" && row.left.is_some() {
-                    ui.label(theme::muted(ui, "This session's policy does not allow extending it.").small());
-                }
-            });
-            ui.add_space(theme::SP[2]);
-            ui.label(theme::muted(ui, "SESSION PROTECTION").small());
+            } else {
+                ui.label(theme::muted(ui, "No automatic lock countdown"));
+            }
+            ui.add_space(theme::SP[1]);
+            ui.separator();
+            theme::section_label(ui, "Session protection");
             let idle = row
                 .idle
                 .map_or(theme::Status::Off, |s| theme::Status::Active(format!("{} without use", human(s))));
@@ -915,35 +1061,31 @@ impl App {
                 theme::status_row(ui, protection_label(&k), theme::Status::from(p));
             }
             ui.add_space(theme::SP[1]);
-            ui.horizontal(|ui| {
-                if ui.button("Open folder").clicked() {
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(theme::primary(ui, "Open folder")).clicked() {
                     open(&row.mountpoint);
                 }
                 if ui.add_enabled(self.task.is_none(), egui::Button::new("Lock")).clicked() {
                     let m = row.mountpoint.clone();
+                    self.data.clear();
                     self.run(ui.ctx(), move || {
                         backend::control(&m, "lock").map(|_| format!("Locked {}.", m.display()))
                     });
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(theme::danger(ui, "Emergency lock")).clicked() {
-                        let m = row.mountpoint.clone();
-                        self.run(ui.ctx(), move || {
-                            backend::control(&m, "emergency")
-                                .map(|_| format!("{} was locked; open files can no longer be read.", m.display()))
-                        });
-                    }
-                });
+                if ui.add(theme::danger(ui, "Emergency lock")).clicked() {
+                    let m = row.mountpoint.clone();
+                    self.data.clear();
+                    self.run(ui.ctx(), move || {
+                        backend::control(&m, "emergency").map(|_| format!("{} was locked; open files can no longer be read.", m.display()))
+                    });
+                }
             });
         });
     }
 
     fn devices_page(&mut self, ui: &mut egui::Ui) {
-        if self.devices.is_none() {
-            self.devices = Some(backend::devices());
-        }
         theme::card(ui, |ui| {
-            ui.label(RichText::new("Devices").heading());
+            ui.label(RichText::new("Tether devices").heading());
             ui.label(
                 theme::muted(
                     ui,
@@ -952,11 +1094,11 @@ impl App {
                 .small(),
             );
             ui.add_space(theme::SP[1]);
-            ui.horizontal(|ui| {
-                ui.label(theme::muted(ui, "Name for a new registration"));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(theme::muted(ui, "Registration name"));
                 ui.add(egui::TextEdit::singleline(&mut self.new_device_name).desired_width(160.0));
                 if ui.button("Refresh").clicked() {
-                    self.devices = None;
+                    self.devices = Refresh::Empty;
                 }
                 let ok = !self.new_device_name.trim().is_empty() && self.task.is_none();
                 if ui
@@ -970,60 +1112,66 @@ impl App {
                 }
             });
             ui.add_space(theme::SP[0]);
-            let list = self.devices.clone().unwrap_or(Ok(Vec::new()));
-            match list {
-                Err(e) => {
+            match self.devices.get(ui.ctx(), backend::devices).cloned() {
+                None => theme::working(ui, "Looking for hardware…"),
+                Some(Err(e)) => {
                     ui.label(e);
                 }
-                Ok(list) => {
-                    egui::Grid::new("devices").num_columns(4).striped(true).show(ui, |ui| {
-                        for d in &list {
-                            ui.label(&d.name);
-                            ui.label(theme::muted(ui, if d.caps.is_empty() { "-" } else { &d.caps }).small());
-                            ui.label(theme::muted(ui, d.id.as_deref().unwrap_or("no serial number")).small().monospace());
-                            match &d.registered {
-                                Some(n) => {
-                                    if ui.button(format!("Remove {n}")).clicked() {
-                                        let n = n.clone();
-                                        self.run(ui.ctx(), move || backend::unregister(&n));
-                                    }
+                Some(Ok(list)) if list.is_empty() => {
+                    ui.label(theme::muted(ui, "No devices found."));
+                }
+                Some(Ok(list)) => {
+                    for d in list {
+                        ui.separator();
+                        ui.label(RichText::new(&d.name).strong());
+                        ui.horizontal_wrapped(|ui| {
+                            if !d.caps.is_empty() {
+                                ui.label(theme::muted(ui, &d.caps).small());
+                            }
+                            ui.label(theme::muted(ui, d.id.as_deref().unwrap_or("No serial number")).small().monospace());
+                            if let Some(name) = &d.registered {
+                                if ui
+                                    .add_enabled(self.task.is_none(), egui::Button::new(format!("Remove {name}")))
+                                    .clicked()
+                                {
+                                    let name = name.clone();
+                                    self.run(ui.ctx(), move || backend::unregister(&name));
                                 }
-                                None => {
-                                    let ok = d.id.is_some() && !self.new_device_name.trim().is_empty() && self.task.is_none();
-                                    if ui.add_enabled(ok, egui::Button::new("Register")).clicked() {
-                                        let (n, d) = (self.new_device_name.trim().to_string(), d.clone());
-                                        self.new_device_name.clear();
-                                        self.run(ui.ctx(), move || backend::register(&n, &d));
-                                    }
+                            } else {
+                                let enabled = d.id.is_some() && !self.new_device_name.trim().is_empty() && self.task.is_none();
+                                if ui.add_enabled(enabled, egui::Button::new("Register")).clicked() {
+                                    let name = self.new_device_name.trim().to_string();
+                                    self.new_device_name.clear();
+                                    self.run(ui.ctx(), move || backend::register(&name, &d));
                                 }
                             }
-                            ui.end_row();
-                        }
-                    });
+                        });
+                    }
                 }
             }
         });
     }
 
     fn diagnostics_page(&mut self, ui: &mut egui::Ui) {
-        if self.checks.is_none() {
-            self.checks = Some(vault::doctor::run());
-        }
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Security diagnostics").heading());
+                ui.label(RichText::new("Protection checks").heading());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Check again").clicked() {
-                        self.checks = None;
+                        self.checks = Refresh::Empty;
                     }
                 });
             });
             ui.label(theme::muted(ui, "What this computer provides right now. There is no overall score.").small());
             ui.add_space(theme::SP[1]);
-            for c in self.checks.clone().unwrap_or_default() {
-                theme::status_row(ui, c.name, theme::Status::from(c.status));
-                ui.label(theme::muted(ui, &c.detail).small());
-                ui.add_space(theme::SP[0]);
+            if let Some(checks) = self.checks.get(ui.ctx(), vault::doctor::run) {
+                for c in checks {
+                    theme::status_row(ui, c.name, theme::Status::from(c.status));
+                    ui.label(theme::muted(ui, &c.detail).small());
+                    ui.add_space(theme::SP[0]);
+                }
+            } else {
+                theme::working(ui, "Running protection checks…");
             }
             if !self.hardened {
                 theme::status_row(ui, "this window", theme::Status::Failed);
@@ -1041,7 +1189,7 @@ impl App {
     fn activity_page(&mut self, ui: &mut egui::Ui) {
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Activity").heading());
+                ui.label(RichText::new("Session log").heading());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Refresh").clicked() {
                         self.activity = vault::activity::tail(200);
@@ -1067,7 +1215,7 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         theme::card(ui, |ui| {
-            ui.label(RichText::new("Settings").heading());
+            ui.label(RichText::new("Notifications").heading());
             ui.add_space(theme::SP[0]);
             let mut n = self.settings.notifications;
             ui.checkbox(&mut n, "Notify when a vault locks, and five minutes before it does");
@@ -1159,6 +1307,125 @@ fn protection_label(k: &str) -> &str {
     }
 }
 
+impl App {
+    fn navigate(&mut self, page: Page) {
+        if page == self.page {
+            return;
+        }
+        self.pass.zeroize();
+        self.extend_pass.zeroize();
+        for p in &mut self.new_pass {
+            p.zeroize();
+        }
+        self.data.clear_passphrase();
+        self.page = page;
+        if page == Page::Activity {
+            self.activity = vault::activity::tail(200);
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut egui::Ui, width: f32, mounts: usize) {
+        egui::Panel::left("vault-sidebar")
+            .resizable(false)
+            .exact_size(width)
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SIDEBAR.get(ui.visuals()))
+                    .inner_margin(egui::Margin::same(12)),
+            )
+            .show(ui, |ui| {
+                ui.set_width(width - 24.0);
+                theme::brand(ui);
+                ui.add_space(18.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("navigation")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (group, pages) in NAVIGATION {
+                            theme::section_label(ui, group);
+                            for &page in pages {
+                                let count = match page {
+                                    Page::Sessions => mounts,
+                                    Page::Operations => self.data.running(),
+                                    _ => 0,
+                                };
+                                if theme::nav_item(ui, page, self.page == page, count).clicked() {
+                                    self.navigate(page);
+                                }
+                            }
+                            ui.add_space(12.0);
+                        }
+                    });
+            });
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui, mounts: usize) {
+        egui::Panel::top("vault-toolbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::CARD.get(ui.visuals()))
+                    .inner_margin(egui::Margin::symmetric(20, 9)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (label, active) = if !self.mounts_observed {
+                        ("Checking sessions…".into(), false)
+                    } else {
+                        (
+                            match mounts {
+                                0 => "No active mounts".into(),
+                                1 => "1 active mount".into(),
+                                n => format!("{n} active mounts"),
+                            },
+                            mounts > 0,
+                        )
+                    };
+                    theme::indicator(ui, &label, active);
+                    if self.task.is_some() {
+                        ui.spinner().on_hover_text("Working…");
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(mounts > 0 || self.data.running() > 0, theme::danger(ui, "Lock all"))
+                            .on_hover_text("Immediately cuts off access to mounted files and requests a stop for vault operations.")
+                            .clicked()
+                        {
+                            self.data.clear();
+                            self.extend_pass.zeroize();
+                            self.run(ui.ctx(), move || match lock_all_now() {
+                                0 => Ok("Lock requested for all vaults.".into()),
+                                n => Err(format!("{n} vaults could not be locked. See Sessions.")),
+                            });
+                        }
+                    });
+                });
+            });
+    }
+
+    fn sessions_page(&mut self, ui: &mut egui::Ui, mounts: &[Row]) {
+        if mounts.is_empty() {
+            theme::card(ui, |ui| {
+                if self.mounts_observed {
+                    ui.label(RichText::new("No active mounts").strong());
+                    ui.label(theme::muted(ui, "Mount a vault to see its countdown and protections here."));
+                    if ui.add(theme::primary(ui, "Go to Vaults")).clicked() {
+                        self.navigate(Page::Vaults);
+                    }
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Checking sessions…");
+                    });
+                }
+            });
+        }
+        for row in mounts {
+            ui.push_id(&row.mountpoint, |ui| self.session_card(ui, row));
+            ui.add_space(theme::SP[1]);
+        }
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
@@ -1166,90 +1433,64 @@ impl eframe::App for App {
         if let Ok(t) = &self.tray {
             t.pump();
         }
-        let mounts = self.mounts.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        // A session ended (revoked, expired or locked): forget what the
-        // Data page showed, as the mount forgot its plaintext.
-        if mounts.len() < self.mounted_before {
+        let observed = self.mounts.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.mounts_observed = observed.is_some();
+        let mounts = observed.unwrap_or_default();
+        let mounted: Vec<_> = mounts
+            .iter()
+            .filter(|r| r.phase == "mounted")
+            .map(|r| r.mountpoint.clone())
+            .collect();
+        if self.mounted_before.iter().any(|path| !mounted.contains(path)) {
             self.data.clear();
+            self.extend_pass.zeroize();
         }
-        self.mounted_before = mounts.len();
-        egui::Panel::top("bar").show(ui, |ui| {
-            ui.add_space(theme::SP[0]);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("VAULT").strong().size(15.0).extra_letter_spacing(3.0));
-                ui.add_space(theme::SP[1]);
-                for (p, label) in [
-                    (Page::Mounts, "Mounts"),
-                    (Page::Data, "Data"),
-                    (Page::Devices, "Devices"),
-                    (Page::Diagnostics, "Diagnostics"),
-                    (Page::Activity, "Activity"),
-                    (Page::Settings, "Settings"),
-                ] {
-                    if ui.selectable_label(self.page == p, label).clicked() {
-                        self.page = p;
-                        if p == Page::Activity {
-                            self.activity = vault::activity::tail(200);
-                        }
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let n = mounts.len();
-                    if (n > 0 || self.data.running() > 0) && ui.add(theme::danger(ui, "Lock all")).clicked() {
-                        self.data.clear();
-                        self.run(ui.ctx(), move || match lock_all_now() {
-                            0 => Ok("Every vault was locked.".into()),
-                            n => Err(format!("{n} could not be locked; see vault mounts.")),
-                        });
-                    }
-                    ui.label(theme::muted(
-                        ui,
-                        &match n {
-                            0 => "Nothing mounted".to_string(),
-                            1 => "1 vault mounted".to_string(),
-                            n => format!("{n} vaults mounted"),
-                        },
-                    ));
-                });
-            });
-            ui.add_space(theme::SP[0]);
-        });
-        egui::CentralPanel::default_margins().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                if let Some(m) = &self.message {
-                    theme::banner(ui, m);
-                    ui.add_space(theme::SP[1]);
-                }
-                match self.page {
-                    Page::Mounts => {
-                        if self.devices.is_none() {
-                            self.devices = Some(backend::devices());
-                        }
-                        for row in &mounts {
-                            self.session_card(ui, row);
+        self.mounted_before = mounted;
+
+        let sidebar_width = if ui.available_width() < 740.0 { 168.0 } else { 204.0 };
+        self.sidebar(ui, sidebar_width, mounts.len());
+        self.toolbar(ui, mounts.len());
+        let page = self.page;
+        let pad = if ui.available_width() < 600.0 { 18 } else { 32 };
+        egui::CentralPanel::default_margins()
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG.get(ui.visuals()))
+                    .inner_margin(egui::Margin::symmetric(pad, 0)),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(page.label())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width().min(880.0));
+                        ui.add_space(25.0);
+                        theme::page_header(ui, page);
+                        ui.add_space(21.0);
+                        if let Some(m) = &self.message {
+                            if theme::banner(ui, m) {
+                                self.message = None;
+                            }
                             ui.add_space(theme::SP[1]);
                         }
-                        self.unlock_card(ui);
-                        ui.add_space(theme::SP[1]);
-                        self.create_card(ui);
-                    }
-                    Page::Data => {
-                        let (dir, key) = (self.settings.vault_dir.clone(), self.settings.key.clone());
-                        self.data.page(ui, &dir, &key);
-                    }
-                    Page::Devices => self.devices_page(ui),
-                    Page::Diagnostics => self.diagnostics_page(ui),
-                    Page::Activity => self.activity_page(ui),
-                    Page::Settings => self.settings_page(ui),
-                }
+                        match page {
+                            Page::Vaults => self.vaults_page(ui, &mounts),
+                            Page::Sessions => self.sessions_page(ui, &mounts),
+                            Page::Operations => self.data.operations(ui),
+                            Page::Devices => self.devices_page(ui),
+                            Page::Diagnostics => self.diagnostics_page(ui),
+                            Page::Activity => self.activity_page(ui),
+                            Page::Settings => self.settings_page(ui),
+                            _ => {
+                                let (dir, key) = (self.settings.vault_dir.clone(), self.settings.key.clone());
+                                if self.data.page(ui, page, &dir, &key) {
+                                    self.navigate(Page::Operations);
+                                }
+                            }
+                        }
+                        ui.add_space(25.0);
+                    });
             });
-        });
-        // The countdown is shown to the second.
-        if mounts.iter().any(|r| r.left.is_some()) {
-            ui.ctx().request_repaint_after(Duration::from_millis(500));
-        }
     }
 }
 
@@ -1277,170 +1518,6 @@ fn open(p: &Path) {
         "xdg-open"
     };
     let _ = std::process::Command::new(tool).arg(p).spawn();
-}
-
-/// Salvage's design tokens and widgets, mostly monochrome: colour only for
-/// the primary action, danger and session status.
-mod theme {
-    use super::*;
-
-    #[derive(Clone, Copy)]
-    pub struct Pair(Color32, Color32);
-    impl Pair {
-        pub fn get(self, v: &egui::Visuals) -> Color32 {
-            if v.dark_mode { self.1 } else { self.0 }
-        }
-    }
-    const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
-        Color32::from_rgb(r, g, b)
-    }
-    pub const BG: Pair = Pair(rgb(243, 244, 247), rgb(30, 32, 36));
-    pub const CARD: Pair = Pair(Color32::WHITE, rgb(40, 43, 48));
-    pub const LINE: Pair = Pair(rgb(222, 225, 230), rgb(60, 64, 70));
-    pub const MUTED: Pair = Pair(rgb(96, 102, 112), rgb(168, 174, 184));
-    pub const ACCENT: Pair = Pair(rgb(30, 32, 36), rgb(232, 234, 238));
-    pub const ACCENT_TEXT: Pair = Pair(Color32::WHITE, rgb(30, 32, 36));
-    pub const DANGER: Pair = Pair(rgb(185, 30, 30), rgb(200, 48, 48));
-    pub const GOOD: Pair = Pair(rgb(0, 120, 40), rgb(110, 200, 110));
-    pub const WARN: Pair = Pair(rgb(150, 90, 0), rgb(240, 170, 60));
-    pub const ERROR_SOFT: Pair = Pair(rgb(252, 228, 228), rgb(80, 40, 40));
-    pub const OK_SOFT: Pair = Pair(rgb(224, 244, 226), rgb(36, 66, 42));
-    pub const RADIUS: f32 = 10.0;
-    pub const RADIUS_SM: f32 = 6.0;
-    pub const SP: [f32; 3] = [6.0, 12.0, 20.0];
-
-    pub fn apply(ctx: &egui::Context) {
-        for theme in [egui::Theme::Light, egui::Theme::Dark] {
-            ctx.style_mut_of(theme, |s| {
-                use egui::{FontFamily, FontId, TextStyle::*};
-                s.spacing.item_spacing = egui::vec2(8.0, 6.0);
-                s.spacing.button_padding = egui::vec2(12.0, 5.0);
-                s.spacing.interact_size.y = 26.0;
-                s.text_styles = [
-                    (Small, FontId::new(11.0, FontFamily::Proportional)),
-                    (Body, FontId::new(13.5, FontFamily::Proportional)),
-                    (Button, FontId::new(13.5, FontFamily::Proportional)),
-                    (Heading, FontId::new(20.0, FontFamily::Proportional)),
-                    (Monospace, FontId::new(13.0, FontFamily::Monospace)),
-                ]
-                .into();
-                let v = &mut s.visuals;
-                let dark = v.dark_mode;
-                let g = |p: Pair| if dark { p.1 } else { p.0 };
-                v.panel_fill = g(BG);
-                v.window_fill = g(CARD);
-                v.extreme_bg_color = if dark { Color32::from_gray(24) } else { Color32::WHITE };
-                v.selection.bg_fill = g(MUTED);
-                let w = &mut v.widgets;
-                for ws in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
-                    ws.corner_radius = RADIUS_SM.into();
-                }
-                w.noninteractive.bg_stroke.color = g(LINE);
-                w.inactive.bg_stroke = egui::Stroke::new(1.0, g(LINE));
-                w.hovered.bg_stroke = egui::Stroke::new(1.0, g(MUTED));
-            });
-        }
-    }
-
-    pub fn muted(ui: &egui::Ui, t: &str) -> RichText {
-        RichText::new(t).color(MUTED.get(ui.visuals()))
-    }
-
-    pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-        let v = ui.visuals();
-        egui::Frame::new()
-            .fill(CARD.get(v))
-            .stroke(egui::Stroke::new(1.0, LINE.get(v)))
-            .corner_radius(RADIUS)
-            .inner_margin(egui::Margin::same(SP[2] as i8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                add(ui)
-            })
-            .inner
-    }
-
-    fn filled(t: &str, fill: Color32, text: Color32) -> egui::Button<'static> {
-        egui::Button::new(RichText::new(t).color(text))
-            .fill(fill)
-            .stroke(egui::Stroke::NONE)
-            .corner_radius(RADIUS_SM)
-            .min_size(egui::vec2(120.0, 32.0))
-    }
-
-    pub fn primary(ui: &egui::Ui, t: &str) -> egui::Button<'static> {
-        filled(t, ACCENT.get(ui.visuals()), ACCENT_TEXT.get(ui.visuals()))
-    }
-
-    pub fn danger(ui: &egui::Ui, t: &str) -> egui::Button<'static> {
-        filled(t, DANGER.get(ui.visuals()), Color32::WHITE)
-    }
-
-    pub enum Status {
-        Active(String),
-        Off,
-        Unsupported,
-        Failed,
-        Unverified,
-    }
-
-    impl From<vault::sentinel::Status> for Status {
-        fn from(s: vault::sentinel::Status) -> Status {
-            use vault::sentinel::Status as S;
-            match s {
-                S::Active => Status::Active(String::new()),
-                S::DisabledByUser => Status::Off,
-                S::Unsupported => Status::Unsupported,
-                S::Failed => Status::Failed,
-                S::Unverified => Status::Unverified,
-            }
-        }
-    }
-
-    /// One protection and its real state: never a tick for something that
-    /// is not in force.
-    pub fn status_row(ui: &mut egui::Ui, what: &str, s: Status) {
-        let v = ui.visuals().clone();
-        ui.horizontal(|ui| {
-            ui.label(what);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match s {
-                Status::Active(detail) => {
-                    ui.label(RichText::new("Active").color(GOOD.get(&v)).strong());
-                    if !detail.is_empty() {
-                        ui.label(muted(ui, &detail).small());
-                    }
-                }
-                Status::Off => {
-                    ui.label(muted(ui, "Off"));
-                }
-                Status::Unsupported => {
-                    ui.label(RichText::new("Not available").color(WARN.get(&v)));
-                }
-                Status::Failed => {
-                    ui.label(RichText::new("Failed").color(DANGER.get(&v)).strong());
-                }
-                Status::Unverified => {
-                    ui.label(RichText::new("Unverified").color(WARN.get(&v)));
-                }
-            });
-        });
-    }
-
-    pub fn banner(ui: &mut egui::Ui, m: &Result<String, String>) {
-        let v = ui.visuals().clone();
-        let (fill, text) = match m {
-            Ok(t) => (OK_SOFT.get(&v), t),
-            Err(t) => (ERROR_SOFT.get(&v), t),
-        };
-        egui::Frame::new()
-            .fill(fill)
-            .corner_radius(RADIUS_SM)
-            .inner_margin(egui::Margin::same(SP[1] as i8))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(text.as_str());
-            });
-    }
 }
 
 #[cfg(test)]
