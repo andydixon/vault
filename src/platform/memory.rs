@@ -245,8 +245,8 @@ pub struct ArenaStatus {
 /// construction: when every slot is in use, [`SecureArena::alloc`] says
 /// so and the caller evicts or spills.
 ///
-/// Locking is attempted for the whole mapping; when the locked-memory limit
-/// is too small it fails and [`ArenaStatus::locked`] is false, which the
+/// Locking is attempted for every slot (the guard pages hold nothing and
+/// cannot be locked); when the locked-memory limit is too small it fails and [`ArenaStatus::locked`] is false, which the
 /// caller reports, or refuses when its policy requires locked buffers.
 pub struct SecureArena(std::sync::Arc<Arena>);
 
@@ -297,8 +297,15 @@ impl SecureArena {
                 return Err(e);
             }
         }
-        // SAFETY: our own mapping.
-        let locked = unsafe { os::lock(p, map_len) }.is_ok();
+        // Slot by slot: a range that includes the inaccessible guard pages
+        // cannot be locked (mlock reports ENOMEM for them), which would
+        // leave every arena reported as unlocked.
+        let mut locked = true;
+        for i in 0..slots {
+            let at = p.wrapping_add(page + i * (slot_len + page));
+            // SAFETY: a slot's pages inside our own mapping.
+            locked &= unsafe { os::lock(at, slot_len) }.is_ok();
+        }
         // SAFETY: our own mapping.
         let (no_dump, wipe_on_fork) = unsafe { os::exclude(p, map_len) };
         Ok(SecureArena(std::sync::Arc::new(Arena {
@@ -361,11 +368,12 @@ impl Drop for Arena {
             // SAFETY: every slot is back (no Slot outlives its Arc).
             zero(unsafe { std::slice::from_raw_parts_mut(self.slot_ptr(i), self.slot_len) });
         }
-        // SAFETY: the whole mapping, owned by self and no longer used.
-        unsafe {
-            os::unlock(self.base.as_ptr(), self.map_len);
-            os::unmap(self.base.as_ptr(), self.map_len);
+        for i in 0..(self.map_len - self.page) / (self.slot_len + self.page) {
+            // SAFETY: a slot's pages, as locked in `new`; no longer used.
+            unsafe { os::unlock(self.slot_ptr(i), self.slot_len) };
         }
+        // SAFETY: the whole mapping, owned by self and no longer used.
+        unsafe { os::unmap(self.base.as_ptr(), self.map_len) };
     }
 }
 
@@ -489,7 +497,16 @@ mod tests {
     fn arena_slots_are_bounded_zeroed_and_guarded() {
         let a = SecureArena::new(2, 5000).unwrap();
         assert_eq!(a.slot_len() % rustix::param::page_size(), 0);
-        assert!(a.status().no_dump && a.status().wipe_on_fork);
+        // Dump and fork exclusion exist on Linux only.
+        assert_eq!(
+            a.status().no_dump && a.status().wipe_on_fork,
+            cfg!(any(target_os = "linux", target_os = "android"))
+        );
+        // Where an ordinary mapping of this size can be locked, so can the
+        // slots, guard pages notwithstanding.
+        if LockedBuf::new(2 * a.slot_len()).is_ok() {
+            assert!(a.status().locked, "slots are locked");
+        }
         let mut x = a.alloc().unwrap();
         let y = a.alloc().unwrap();
         assert!(a.alloc().is_none(), "bounded");
@@ -528,14 +545,23 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .status()
             .unwrap();
-        assert_eq!(st.signal(), Some(rustix::process::Signal::SEGV.as_raw()), "{st:?}");
+        // A write to an inaccessible page is SIGSEGV on Linux and SIGBUS on
+        // macOS and the BSDs.
+        let sig = st.signal();
+        assert!(
+            sig == Some(rustix::process::Signal::SEGV.as_raw()) || sig == Some(rustix::process::Signal::BUS.as_raw()),
+            "{st:?}"
+        );
     }
 
     #[test]
     fn lock_region_locks() {
         let v = vec![1u8; 100];
         lock_region(&v).unwrap();
-        assert!(locked_kib().unwrap() >= 4);
+        // `VmLck` is read from /proc, which only Linux has.
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            assert!(locked_kib().unwrap() >= 4);
+        }
     }
 
     #[test]
