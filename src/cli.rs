@@ -34,7 +34,9 @@ pub const USAGE: &str = "Usage:
                                     links to relative paths
     vault absorb [FOLDER]           read a tar archive (optionally gzipped) from
                                     standard input and add every file in it,
-                                    optionally under a folder inside the vault
+                                    optionally under a folder inside the vault;
+                                    for a gpg-encrypted archive:
+                                    gpg --decrypt backup.tar.gz.gpg | vault absorb restored
     vault ls [FOLDER]               list one folder: its files, and its
                                     sub-folders (ending in /) with their
                                     total size; -r lists everything under it
@@ -742,17 +744,8 @@ fn run(cmd: &str, args: &[String]) -> Result<i32> {
         }
         "absorb" => {
             want(0, 1)?;
-            if stdin_is_terminal() {
-                crate::bail!("absorb reads a tar archive from standard input; pipe one in");
-            }
             let dest = pos.first().map(|d| d.trim_matches('/').to_string()).unwrap_or_default();
-            // Wait for the archive to start arriving before asking for the
-            // passphrase, so a program feeding the pipe (gpg, ssh) has
-            // finished with the terminal and cannot bury the prompt.
-            let mut input = std::io::BufReader::with_capacity(1 << 16, std::io::stdin().lock());
-            if std::io::BufRead::fill_buf(&mut input).map_or(true, |b| b.is_empty()) {
-                crate::bail!("nothing to absorb on standard input");
-            }
+            let input = absorb_input()?;
             let (s, _lock) = ctx.open(true)?;
             let mut cat = s.catalogue()?;
             crate::absorb::absorb(&s, &mut cat, input, &dest, &mut report("added"))?;
@@ -1430,6 +1423,21 @@ fn devices(ctx: &Ctx, pos: &[String]) -> Result<()> {
         let _ = (ctx, pos);
         crate::bail!("device tethering needs a build with the mount feature; see docs/HARDWARE_TETHERING.md")
     }
+}
+
+/// Standard input for `absorb`, once the archive has started arriving:
+/// waiting before asking for the passphrase means a program feeding the
+/// pipe (gpg, ssh) has finished with the terminal and cannot bury the
+/// prompt.
+fn absorb_input() -> Result<std::io::BufReader<std::io::StdinLock<'static>>> {
+    if stdin_is_terminal() {
+        crate::bail!("absorb reads a tar archive from standard input; pipe one in");
+    }
+    let mut input = std::io::BufReader::with_capacity(1 << 16, std::io::stdin().lock());
+    if std::io::BufRead::fill_buf(&mut input).map_or(true, |b| b.is_empty()) {
+        crate::bail!("nothing to absorb on standard input");
+    }
+    Ok(input)
 }
 
 fn stdin_is_terminal() -> bool {

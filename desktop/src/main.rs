@@ -477,6 +477,13 @@ type TrayHandle = Arc<tray::Tray>;
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 type TrayHandle = ();
 
+/// Set by the tray's Quit: the next close request ends the process
+/// instead of hiding the window.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+/// Set by the tray's Open: the window (and on macOS the Dock icon) comes
+/// back on the next logic pass, on the UI thread.
+static SHOW: AtomicBool = AtomicBool::new(false);
+
 /// Emergency-locks every mount; the number that could not be locked.
 fn lock_all_now() -> usize {
     backend::mounts()
@@ -702,9 +709,8 @@ impl App {
         let c = ctx.clone();
         let on: Arc<dyn Fn(Action) + Send + Sync> = Arc::new(move |a| match a {
             Action::Open => {
-                c.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                c.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                c.send_viewport_cmd(egui::ViewportCommand::Focus);
+                SHOW.store(true, Ordering::SeqCst);
+                c.request_repaint();
             }
             // Off the tray's thread: a lock can take a while.
             Action::LockAll => {
@@ -713,7 +719,10 @@ impl App {
             Action::Lock(m) => {
                 std::thread::spawn(move || backend::control(&m, "lock"));
             }
-            Action::Quit => c.send_viewport_cmd(egui::ViewportCommand::Close),
+            Action::Quit => {
+                QUITTING.store(true, Ordering::SeqCst);
+                c.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         });
         #[cfg(target_os = "linux")]
         let t = {
@@ -923,7 +932,7 @@ impl App {
             }
             ui.add_space(theme::SP[0]);
             let note = if SUPPORTED {
-                "Close files to save changes to the vault. Closing this window leaves mounts running. When a vault locks, unsaved changes are lost."
+                "Close files to save changes to the vault. Closing this window keeps Vault running from its tray or menu-bar icon, with mounts running; choose Quit there to exit. When a vault locks, unsaved changes are lost."
             } else {
                 "Mounting is unavailable on this platform. You can use the Vault command line."
             };
@@ -1491,13 +1500,50 @@ impl App {
     }
 }
 
+impl App {
+    /// Closing the window keeps Vault running from its tray (menu-bar)
+    /// icon, which can open it again or quit; without a tray, closing quits.
+    fn hide_or_show(&mut self, ctx: &egui::Context) {
+        if SHOW.swap(false, Ordering::SeqCst) {
+            #[cfg(target_os = "macos")]
+            native::dock::set_visible(true);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if !ctx.input(|i| i.viewport().close_requested()) || QUITTING.load(Ordering::SeqCst) || self.tray.is_err() {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        // Nothing typed stays behind in a hidden window.
+        self.pass.zeroize();
+        self.extend_pass.zeroize();
+        for p in &mut self.new_pass {
+            p.zeroize();
+        }
+        // Wayland lets no client hide its own window: minimise there.
+        if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+        #[cfg(target_os = "macos")]
+        native::dock::set_visible(false);
+    }
+}
+
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    /// Runs while the window is hidden too, so the tray keeps working.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll();
         #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
         if let Ok(t) = &self.tray {
             t.pump();
         }
+        self.hide_or_show(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let observed = self.mounts.lock().unwrap_or_else(|e| e.into_inner()).clone();
         self.mounts_observed = observed.is_some();
         let mounts = observed.unwrap_or_default();

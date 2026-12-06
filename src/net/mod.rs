@@ -38,7 +38,7 @@ pub mod url;
 mod tests;
 
 use crate::error::{Error, Result};
-use crate::store::{Catalogue, FILE_LIMIT, Store, VaultName};
+use crate::store::{Catalogue, FILE_LIMIT, Sink, Store, StoreSink, VaultName};
 use crate::util::Instant;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, Write};
@@ -267,10 +267,10 @@ impl TempFile {
     }
 
     /// Stores the `n` bytes written so far as `name`.
-    fn store(mut self, store: &Store, cat: &mut Catalogue, n: u64, mtime: Instant, name: &VaultName) -> Result<crate::store::Added> {
+    fn store(mut self, sink: &mut dyn Sink, n: u64, mtime: Instant, name: &VaultName) -> Result<crate::store::Added> {
         let f = self.file.as_mut().expect("open");
         f.rewind().map_err(|e| Error::io("seek", &self.path, &e))?;
-        store.add_reader(cat, f, n, 0o600, mtime, name)
+        sink.add_reader(f, n, 0o600, mtime, name)
     }
 }
 
@@ -297,6 +297,11 @@ pub fn add_url(
     limits: &Limits,
     report: &mut dyn FnMut(&VaultName, bool),
 ) -> Result<()> {
+    add_url_into(&mut StoreSink { store, cat }, url, dest, limits, report)
+}
+
+/// [`add_url`] into either vault format.
+pub fn add_url_into(sink: &mut dyn Sink, url: &str, dest: &str, limits: &Limits, report: &mut dyn FnMut(&VaultName, bool)) -> Result<()> {
     let u = Url::parse(url).map_err(|e| Error::new(format!("{url}: {e}")))?;
     let shown = u.redacted();
     let mut client = Client::new(limits);
@@ -323,7 +328,7 @@ pub fn add_url(
         .and_then(|v| v.to_str().ok())
         .and_then(parse_http_time)
         .map_or_else(Instant::now, |secs| Instant { secs, nanos: 0 });
-    let added = tmp.store(store, cat, n, mtime, &vn)?;
+    let added = tmp.store(sink, n, mtime, &vn)?;
     report(&vn, added.replaced);
     Ok(())
 }
@@ -376,7 +381,7 @@ pub(crate) fn relative(from: &str, to: &str) -> String {
 }
 
 struct Crawl<'a> {
-    store: &'a Store,
+    sink: &'a mut dyn Sink,
     client: Client,
     host: String,
     root: String,
@@ -401,6 +406,17 @@ pub fn mirror(
     limits: &Limits,
     report: &mut dyn FnMut(&VaultName, bool),
 ) -> Result<MirrorOutcome> {
+    mirror_into(&mut StoreSink { store, cat }, url, dest, limits, report)
+}
+
+/// [`mirror`] into either vault format.
+pub fn mirror_into(
+    sink: &mut dyn Sink,
+    url: &str,
+    dest: &str,
+    limits: &Limits,
+    report: &mut dyn FnMut(&VaultName, bool),
+) -> Result<MirrorOutcome> {
     let mut start = Url::parse(url).map_err(|e| Error::new(format!("{url}: {e}")))?;
     if start.scheme != "http" && start.scheme != "https" {
         crate::bail!("mirror needs an http:// or https:// URL");
@@ -411,7 +427,7 @@ pub fn mirror(
     }
     let host = start.host.to_lowercase();
     let mut c = Crawl {
-        store,
+        sink,
         client: Client::new(limits),
         root: crate::util::join(&[dest, &host]),
         host,
@@ -426,7 +442,7 @@ pub fn mirror(
     c.enqueue(start);
     let (mut stored, mut skipped) = (0u64, 0u64);
     while let Some(u) = c.queue.pop_front() {
-        match c.one(cat, &u, report) {
+        match c.one(&u, report) {
             Ok(()) => stored += 1,
             Err(FetchError::Budget(n)) => {
                 eprintln!("skipping {}: the mirror's {n}-byte budget is used up", u.redacted());
@@ -464,7 +480,7 @@ impl Crawl<'_> {
         self.queue.push_back(u);
     }
 
-    fn one(&mut self, cat: &mut Catalogue, u: &Url, report: &mut dyn FnMut(&VaultName, bool)) -> std::result::Result<(), FetchError> {
+    fn one(&mut self, u: &Url, report: &mut dyn FnMut(&VaultName, bool)) -> std::result::Result<(), FetchError> {
         let local = local_path(u);
         if !safe_local(&local) {
             return Err(format!("unsafe local name {local:?}").into());
@@ -503,15 +519,15 @@ impl Crawl<'_> {
                 e => e,
             })?;
             let body = self.rewrite(&body, is_html, &fin, &local)?;
-            self.store
-                .add_reader(cat, &mut &body[..], body.len() as u64, 0o600, Instant::now(), &name)
+            self.sink
+                .add_reader(&mut &body[..], body.len() as u64, 0o600, Instant::now(), &name)
                 .map_err(|e| FetchError::Other(e.msg))?
         } else {
             let mut tmp = TempFile::new("vault-mirror-").map_err(|e| FetchError::Other(e.msg))?;
             let (n, r) = copy_body(&mut resp, tmp.file(), self.budget);
             self.budget = self.budget.saturating_sub(n);
             r?;
-            tmp.store(self.store, cat, n, Instant::now(), &name)
+            tmp.store(&mut *self.sink, n, Instant::now(), &name)
                 .map_err(|e| FetchError::Other(e.msg))?
         };
         report(&name, added.replaced);

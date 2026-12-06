@@ -59,7 +59,8 @@ pub(super) fn dispatch(cmd: &str, pos: &[String], ctx: &mut Ctx) -> Result<Optio
     };
     let code = match cmd {
         "add" | "migrate" => add(pos, ctx, id, cmd == "migrate")?,
-        "mirror" | "absorb" => crate::bail!("{cmd} is not available for VAULT 3 vaults yet; extract the files and use vault add"),
+        "mirror" => mirror(pos, ctx, id)?,
+        "absorb" => absorb(pos, ctx, id)?,
         "list" | "ls" => list(pos, ctx, id, cmd == "list" || ctx.flags.r)?,
         "get" => get(pos, ctx, id)?,
         "mv" | "rename" | "cp" => transfer(pos, ctx, id, cmd == "cp")?,
@@ -71,7 +72,7 @@ pub(super) fn dispatch(cmd: &str, pos: &[String], ctx: &mut Ctx) -> Result<Optio
             v.commit()?;
             0
         }
-        "verify" => scrub(&[], ctx, id, true)?,
+        "verify" => verify(pos, ctx, id)?,
         "scrub" => scrub(pos, ctx, id, false)?,
         "snapshot" => snapshot(pos, ctx, id)?,
         "history" => history(pos, ctx, id)?,
@@ -237,7 +238,7 @@ pub fn capability_table(format: u8) -> Vec<(&'static str, bool)> {
         ("recovery (vault recover)", v3),
         ("decoy key", true),
         ("mounts", true),
-        ("add URL, mirror, absorb", !v3),
+        ("add URL, mirror, absorb", true),
         ("readable by VAULT 2 programs and the Go version", !v3),
     ]
 }
@@ -263,7 +264,15 @@ fn capabilities(ctx: &mut Ctx) -> Result<i32> {
 fn add(pos: &[String], ctx: &mut Ctx, id: [u8; 16], migrate: bool) -> Result<i32> {
     want(pos, 1, 2)?;
     if crate::net::is_url(&pos[0]) {
-        crate::bail!("add URL is not available for VAULT 3 vaults yet; download it and add the file");
+        if migrate {
+            crate::bail!("cannot migrate a URL; use add");
+        }
+        let dest = pos.get(1).map(|d| d.trim_matches('/').to_string()).unwrap_or_default();
+        let limits = ctx.net_limits(false)?;
+        let (v, _l) = open(ctx, id, true)?;
+        crate::net::add_url_into(&mut ops::VaultSink(&v), &pos[0], &dest, &limits, &mut super::report("added"))?;
+        commit(&v)?;
+        return Ok(0);
     }
     let dest = pos.get(1).map(|d| d.trim_matches('/').to_string()).unwrap_or_default();
     let vault_dir = ctx.vault_dir()?;
@@ -359,6 +368,35 @@ fn add(pos: &[String], ctx: &mut Ctx, id: [u8; 16], migrate: bool) -> Result<i32
             remove_source(&p, s)?;
         }
     }
+    Ok(0)
+}
+
+fn mirror(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
+    want(pos, 1, 2)?;
+    if !crate::net::is_url(&pos[0]) {
+        crate::bail!("mirror needs an http:// or https:// URL");
+    }
+    let dest = pos.get(1).map(|d| d.trim_matches('/').to_string()).unwrap_or_default();
+    let limits = ctx.net_limits(true)?;
+    let (v, _l) = open(ctx, id, true)?;
+    let outcome = crate::net::mirror_into(&mut ops::VaultSink(&v), &pos[0], &dest, &limits, &mut super::report("added"))?;
+    commit(&v)?;
+    match outcome {
+        crate::net::MirrorOutcome::Complete { .. } => Ok(0),
+        crate::net::MirrorOutcome::Partial { stored, skipped } => {
+            say!("vault: mirror incomplete: stored {stored}, skipped {skipped}");
+            Ok(super::EXIT_PARTIAL)
+        }
+    }
+}
+
+fn absorb(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
+    want(pos, 0, 1)?;
+    let dest = pos.first().map(|d| d.trim_matches('/').to_string()).unwrap_or_default();
+    let input = super::absorb_input()?;
+    let (v, _l) = open(ctx, id, true)?;
+    crate::absorb::absorb_into(&mut ops::VaultSink(&v), input, &dest, &mut super::report("added"))?;
+    commit(&v)?;
     Ok(0)
 }
 
@@ -899,6 +937,44 @@ fn gc(ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
         r.other
     );
     Ok(0)
+}
+
+/// `vault verify [--repair [-f]]`: a full scrub; with --repair, VAULT 3's
+/// repair, which is garbage collection (unreferenced and orphaned data;
+/// committed metadata is never rewritten in place), previewed first and
+/// applied once confirmed. Damaged chunks cannot be rebuilt from nothing:
+/// vault recover saves what remains, a backup restores the rest.
+fn verify(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
+    want(pos, 0, 0)?;
+    let (repair, forced) = (ctx.flags.repair, ctx.flags.f);
+    if forced && !repair {
+        crate::bail!("-f only applies with --repair");
+    }
+    let code = scrub(&[], ctx, id, true)?;
+    if !repair {
+        return Ok(code);
+    }
+    let plan = {
+        let (v, _l) = open(ctx, id, false)?;
+        let r = ops::gc(&v, true, 256, &AtomicBool::new(false), &mut |_| {})?;
+        if r.removed.objects == 0 && r.expired_trash == 0 && r.expired_versions == 0 {
+            say!("nothing to repair");
+            return Ok(code);
+        }
+        format!(
+            "repair would remove {} unreferenced object(s), {}; {} expired from the recycle bin, {} old version(s)",
+            r.removed.objects,
+            human_size(r.removed.bytes),
+            r.expired_trash,
+            r.expired_versions
+        )
+    };
+    if !forced && !confirm(&plan, &[], "apply the repair?") {
+        crate::bail!("repair cancelled; nothing changed (-f skips the question)");
+    }
+    ctx.flags.dry_run = false;
+    gc(ctx, id)?;
+    Ok(code)
 }
 
 fn scrub(pos: &[String], ctx: &mut Ctx, id: [u8; 16], verify: bool) -> Result<i32> {

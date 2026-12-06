@@ -31,6 +31,9 @@ exists is narrower and honest about it:
   directories) and to its own drafts for VAULT 2.
 - **The command line** dispatches by format (`cli::v3::dispatch`); VAULT 2
   commands are unchanged and still interoperate with the Go version.
+- **Streamed imports** are common: `absorb`, `add URL` and `mirror`
+  write through `store::Sink`, implemented by `store::StoreSink` (VAULT 2)
+  and `v3::ops::VaultSink` (VAULT 3, one transaction per file).
 - **Backups** work on either format without a key.
 
 Operations VAULT 2 cannot do (snapshots, history, recycle bin, statistics,

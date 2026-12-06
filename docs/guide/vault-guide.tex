@@ -589,6 +589,17 @@ and goes before vault's appears. If the
 archive stops halfway through a file, that file isn't stored and vault
 stops; everything before it is already safely in.
 
+To bring in an archive you encrypted with gpg, decrypt it straight into
+the pipe, so the plaintext never touches the disk:
+
+\begin{verbatim}
+gpg --decrypt backup.tar.gz.gpg | vault absorb restored
+\end{verbatim}
+
+This works the same in VAULT 2 and VAULT 3 vaults (as do \cmd{add URL}
+and \cmd{mirror}); in VAULT 3 a replaced file's old content goes to its
+history.
+
 \shot{absorb}{A gzipped tarball and a plain tar stream, both absorbed.}
 
 \subsection{Moving in: \texttt{migrate}}

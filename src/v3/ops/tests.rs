@@ -207,3 +207,39 @@ fn scrub_finds_damage_and_names_files() {
     let part = scrub(&v, false, None, 0, Some(1), &cancel, &mut |_| {}).unwrap();
     assert!(part.cursor.is_some());
 }
+
+#[test]
+fn sink_adds_replaces_and_rolls_back() {
+    use crate::store::{Sink, VaultName};
+    let (_d, dir, vid) = fresh("v3-sink");
+    let me = ident();
+    let v = Vault::open(&dir, vid, &me, None).unwrap();
+    let t = crate::util::Instant {
+        secs: 1_600_000_000,
+        nanos: 5,
+    };
+    let name = VaultName::new("a/b/c.txt").unwrap();
+    let mut sink = VaultSink(&v);
+    assert!(!sink.add_reader(&mut &b"first"[..], 5, 0o640, t, &name).unwrap().replaced);
+    assert_eq!(text(&v, "a/b/c.txt"), "first");
+    let a = v.stat(v.resolve("a/b/c.txt").unwrap()).unwrap();
+    assert_eq!((a.mode, a.mtime), (0o640, 1_600_000_000_000_000_005));
+    assert!(sink.add_reader(&mut &b"second"[..], 6, 0o600, t, &name).unwrap().replaced);
+    assert_eq!(text(&v, "a/b/c.txt"), "second");
+    // A short source stores nothing and leaves the last commit intact.
+    let other = VaultName::new("a/d.txt").unwrap();
+    let e = sink.add_reader(&mut &b"abc"[..], 10, 0o600, t, &other).unwrap_err();
+    assert_eq!(e.kind, Kind::SourceShort);
+    assert!(v.resolve("a/d.txt").is_err());
+    let e = sink.add_reader(&mut &b"abc"[..], 10, 0o600, t, &name).unwrap_err();
+    assert_eq!(e.kind, Kind::SourceShort);
+    assert_eq!(text(&v, "a/b/c.txt"), "second");
+    // Committed: a fresh view sees it.
+    let w = Vault::open(&dir, vid, &me, None).unwrap();
+    assert_eq!(text(&w, "a/b/c.txt"), "second");
+    // A directory is not overwritten.
+    let e = sink
+        .add_reader(&mut &b"x"[..], 1, 0o600, t, &VaultName::new("a/b").unwrap())
+        .unwrap_err();
+    assert_eq!(e.kind, Kind::IsDir);
+}

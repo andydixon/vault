@@ -123,6 +123,17 @@ pub mod shortcut {
     }
 }
 
+/// The Dock icon (macOS): shown while the window is, hidden while Vault
+/// runs from its menu-bar item alone. A Dock icon the user kept in the
+/// Dock stays, as for any app that is not running. Main thread only;
+/// nothing elsewhere.
+pub mod dock {
+    pub fn set_visible(_visible: bool) {
+        #[cfg(target_os = "macos")]
+        super::imp::dock(_visible);
+    }
+}
+
 pub mod notify {
     pub fn send(summary: &str, body: &str) -> Result<(), String> {
         super::imp::notify(summary, body)
@@ -355,7 +366,7 @@ mod imp {
     use objc2::rc::Retained;
     use objc2::runtime::{NSObject, Sel};
     use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-    use objc2_app_kit::{NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem};
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSImage, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem};
     use objc2_foundation::{NSData, NSSize, NSString};
     use std::cell::RefCell;
     use std::ffi::c_void;
@@ -409,6 +420,23 @@ mod imp {
         UI.with(|u| *u.borrow_mut() = Some(Ui { item, menu, target }));
         rebuild_if_changed();
         Ok(())
+    }
+
+    /// Regular (Dock icon, app menu) or accessory (menu-bar item only).
+    pub fn dock(visible: bool) {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let app = NSApplication::sharedApplication(mtm);
+        let policy = if visible {
+            NSApplicationActivationPolicy::Regular
+        } else {
+            NSApplicationActivationPolicy::Accessory
+        };
+        app.setActivationPolicy(policy);
+        if visible {
+            // `activate` needs macOS 14; this works on every supported release.
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+        }
     }
 
     /// Rebuilds the menu if the mounts changed (main thread only).

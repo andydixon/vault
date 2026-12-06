@@ -123,6 +123,28 @@ pub struct Added {
     pub replaced: bool,
 }
 
+/// Where a whole file can be added from a stream: a VAULT 2 store and its
+/// catalogue ([`StoreSink`]) or a VAULT 3 vault (`v3::ops::VaultSink`).
+/// `absorb`, `add URL` and `mirror` write through this, so they work on
+/// either format. Each call stores one file completely or not at all.
+pub trait Sink {
+    /// Stores exactly `size` bytes of `src` as `name`; a source that ends
+    /// early fails with [`Kind::SourceShort`] and stores nothing.
+    fn add_reader(&mut self, src: &mut dyn Read, size: u64, mode: u32, mtime: Instant, name: &VaultName) -> Result<Added>;
+}
+
+/// A VAULT 2 store and its catalogue, as a [`Sink`].
+pub struct StoreSink<'a> {
+    pub store: &'a Store,
+    pub cat: &'a mut Catalogue,
+}
+
+impl Sink for StoreSink<'_> {
+    fn add_reader(&mut self, src: &mut dyn Read, size: u64, mode: u32, mtime: Instant, name: &VaultName) -> Result<Added> {
+        self.store.add_reader(self.cat, src, size, mode, mtime, name)
+    }
+}
+
 fn after_publish(e: &Error) -> bool {
     e.kind == Kind::AfterPublish
 }

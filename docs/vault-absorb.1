@@ -1,4 +1,4 @@
-.TH VAULT-ABSORB 1 "October 2026" "vault" "User Commands"
+.TH VAULT-ABSORB 1 "December 2026" "vault" "User Commands"
 .SH NAME
 vault-absorb \- add the files in a tar archive to an encrypted vault
 .SH SYNOPSIS
@@ -21,6 +21,11 @@ unpacked automatically.
 .PP
 Each file is encrypted straight from the stream; nothing is unpacked to
 disk. Anything already stored under the same name is replaced.
+.PP
+Both vault formats are supported. In a VAULT 3 vault each file is its own
+transaction, committed once all of it is stored; missing parent
+directories are created, and a replaced file's old content goes to its
+version history when history is enabled.
 .PP
 Directory entries are not stored (directories exist implicitly). Symbolic
 and hard links, devices and other special entries are reported on standard
@@ -69,6 +74,25 @@ Store a directory under
 .PP
 .RS
 tar \-cz photos | vault absorb backup
+.RE
+.PP
+Decrypt a
+.BR gpg (1)\-encrypted
+archive and store its files under
+.BR restored/ ,
+with no plaintext written to disk (gpg asks for its passphrase first,
+then vault for its own):
+.PP
+.RS
+gpg \-\-decrypt backup.tar.gz.gpg | vault absorb restored
+.RE
+.PP
+The same, from an archive encrypted with
+.B gpg \-c
+(a passphrase rather than a key pair), unattended:
+.PP
+.RS
+gpg \-\-batch \-\-pinentry\-mode loopback \-\-passphrase\-file pw.txt \-\-decrypt backup.tar.gpg | vault absorb restored
 .RE
 .PP
 Pull a remote directory straight into the vault:

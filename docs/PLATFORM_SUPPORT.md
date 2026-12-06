@@ -121,4 +121,7 @@ only where tethering exists (tested on Linux only).
 | Tray icon and menu | StatusNotifierItem and `com.canonical.dbusmenu`, tested against a stand-in watcher | `NSStatusItem`, unverified | `Shell_NotifyIconW`, unverified |
 | Emergency-lock shortcut | XDG GlobalShortcuts portal, tested against a stand-in portal | Carbon hot key Ctrl+Option+Shift+L, unverified | `RegisterHotKey` Ctrl+Alt+Shift+L, unverified |
 | Notifications | `org.freedesktop.Notifications` | `osascript`, unverified | tray balloon, unverified |
+| Closing the window | hides it; Vault keeps running from the tray (minimised instead on Wayland, which lets no app hide its window) | hides it and removes the Dock icon (a Dock icon the user kept stays); the menu-bar item's Open Vault brings both back | hides it; the notification-area icon reopens it |
 | Device tethering page | yes (USB and security keys) | USB, unverified | USB, unverified |
+
+Where no tray is available (no StatusNotifierItem host, say), closing the window quits as before. The tray menu's Quit always exits; mounts keep running either way.

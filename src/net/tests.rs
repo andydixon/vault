@@ -516,3 +516,37 @@ fn proxy_rules() {
     assert!(use_proxy(&u("https://11.1.2.3/"), "10.0.0.0/8, 192.168.1.1"));
     assert!(!use_proxy(&u("https://192.168.1.1/"), "10.0.0.0/8, 192.168.1.1"));
 }
+
+/// `add URL` and `mirror` into a VAULT 3 vault, through its sink.
+#[test]
+fn add_url_and_mirror_into_vault3() {
+    use crate::v3::ops::VaultSink;
+    use crate::v3::vault::Vault as V3;
+    let srv = Server::start(|p, _| match p {
+        "/" => ok("text/html", r#"<a href="/sub/page.html">p</a><img src="/img.png">"#),
+        "/sub/page.html" => ok("text/html", r#"<a href="/">home</a>"#),
+        "/img.png" => ok("image/png", "PNG"),
+        "/file.txt" => ok("", "plain"),
+        _ => not_found(),
+    });
+    let (_d, dir, vid) = crate::v3::vault::tests::fresh("net-v3");
+    let me = crate::v3::vault::tests::ident();
+    let v = V3::open(&dir, vid, &me, None).unwrap();
+    let read = |path: &str| {
+        let i = v.resolve(path).unwrap();
+        String::from_utf8(v.read(i, 0, 1 << 20).unwrap().to_vec()).unwrap()
+    };
+    let lim = Limits::add_defaults();
+    add_url_into(&mut VaultSink(&v), &srv.url("/file.txt"), "web", &lim, &mut |_, _| {}).unwrap();
+    assert_eq!(read("web/file.txt"), "plain");
+    let out = mirror_into(&mut VaultSink(&v), &srv.url("/"), "m", &Limits::mirror_defaults(), &mut |_, _| {}).unwrap();
+    assert!(matches!(out, MirrorOutcome::Complete { stored: 3 }));
+    let h = srv.url("").trim_start_matches("http://").trim_end_matches('/').to_lowercase();
+    assert_eq!(read(&format!("m/{h}/img.png")), "PNG");
+    assert!(
+        read(&format!("m/{h}/index.html")).contains(r#"href="sub/page.html""#),
+        "{}",
+        read(&format!("m/{h}/index.html"))
+    );
+    assert!(read(&format!("m/{h}/sub/page.html")).contains(r#"href="../index.html""#));
+}

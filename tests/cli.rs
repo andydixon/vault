@@ -306,6 +306,51 @@ fn absorb_from_stdin() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("nothing to absorb"));
 }
 
+/// `absorb` on a VAULT 3 vault: every file lands, a truncated archive
+/// keeps the files before the break and none of the broken one, and
+/// `verify --repair -f` runs.
+#[cfg(unix)]
+#[test]
+fn v3_absorb_from_stdin() {
+    let e = Env::new("v3-absorb");
+    genkey(&e, RUST, false);
+    e.ok(RUST, None, &["init", "--format", "3"]);
+    let mut tw = tar::Builder::new(Vec::new());
+    for (name, body) in [("dir/a.txt", &b"hello"[..]), ("dir/sub/b.bin", &[7u8; 70_000][..])] {
+        let mut h = tar::Header::new_ustar();
+        h.set_size(body.len() as u64);
+        h.set_mode(0o640);
+        h.set_mtime(1_600_000_000);
+        tw.append_data(&mut h, name, body).unwrap();
+    }
+    let t = tw.into_inner().unwrap();
+    let feed = |data: &[u8]| {
+        let mut c = e
+            .cmd(RUST, Some(REAL))
+            .args(["absorb", "in"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(data).unwrap();
+        c.wait_with_output().unwrap()
+    };
+    let o = feed(&t);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(stderr(&o), "added in/dir/a.txt\nadded in/dir/sub/b.bin\n");
+    assert_eq!(e.get(RUST, REAL, "in/dir/a.txt"), b"hello");
+    assert_eq!(e.get(RUST, REAL, "in/dir/sub/b.bin"), vec![7u8; 70_000]);
+    // Cut inside the second file: the first is replaced, the second keeps
+    // its old content.
+    e.ok(RUST, Some(REAL), &["rm", "-f", "--permanent", "in/dir/sub/b.bin"]);
+    let o = feed(&t[..512 * 3 + 30_000]);
+    assert!(!o.status.success() && stderr(&o).contains("archive ends early"), "{}", stderr(&o));
+    assert_eq!(e.ok(RUST, Some(REAL), &["ls", "in/dir"]), "a.txt\nsub/\n");
+    assert_eq!(e.ok(RUST, Some(REAL), &["ls", "in/dir/sub"]), "");
+    assert!(e.ok(RUST, Some(REAL), &["capabilities"]).contains("yes  add URL, mirror, absorb"));
+    e.ok(RUST, Some(REAL), &["verify", "--repair", "-f"]);
+}
+
 /// Starts `absorb` and feeds it one byte: it takes the exclusive lock and
 /// then holds it until its standard input closes or it is killed. The
 /// caller kills and waits for it.

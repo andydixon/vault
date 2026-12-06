@@ -7,17 +7,17 @@
 //! are reported and skipped, as in the Go version.
 
 use crate::error::{Error, Kind, Result};
-use crate::store::{Catalogue, Store, VaultName};
+use crate::store::{Catalogue, Sink, Store, StoreSink, VaultName};
 use crate::util::{Instant, clean, join};
 use std::io::{BufRead, Read};
 
-pub fn absorb(
-    store: &Store,
-    cat: &mut Catalogue,
-    mut input: impl BufRead,
-    dest: &str,
-    report: &mut dyn FnMut(&VaultName, bool),
-) -> Result<()> {
+/// [`absorb_into`] a VAULT 2 store.
+pub fn absorb(store: &Store, cat: &mut Catalogue, input: impl BufRead, dest: &str, report: &mut dyn FnMut(&VaultName, bool)) -> Result<()> {
+    absorb_into(&mut StoreSink { store, cat }, input, dest, report)
+}
+
+/// Adds the archive's regular files to `sink` (either vault format).
+pub fn absorb_into(sink: &mut dyn Sink, mut input: impl BufRead, dest: &str, report: &mut dyn FnMut(&VaultName, bool)) -> Result<()> {
     let gz = input
         .fill_buf()
         .map_err(|e| Error::new(format!("reading archive: {}", crate::util::io_reason(&e))))?
@@ -62,7 +62,7 @@ pub fn absorb(
         }
         let mode = entry.header().mode().unwrap_or(0) & 0o777;
         let mtime = mtime(&mut entry)?;
-        match store.add_reader(cat, &mut entry, size, mode, mtime, &name) {
+        match sink.add_reader(&mut entry, size, mode, mtime, &name) {
             Ok(a) => report(&name, a.replaced),
             Err(e) if e.kind == Kind::SourceShort => crate::bail!("{shown}: archive ends early"),
             Err(e) => return Err(e),

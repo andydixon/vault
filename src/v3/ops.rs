@@ -712,5 +712,74 @@ pub fn resolve(v: &Vault, path: &str) -> Result<u64> {
     v.resolve(path)
 }
 
+/// A VAULT 3 vault as a [`crate::store::Sink`], for `absorb`, `add URL`
+/// and `mirror`. Each file is its own transaction, as with VAULT 2: it is
+/// committed once all of it is written, and a file that fails (a short
+/// archive, a dropped download) is rolled back, leaving the vault as the
+/// last file left it. Parent directories are created as needed; a file
+/// that already exists is replaced (its old content goes to the version
+/// history when that is enabled).
+pub struct VaultSink<'a>(pub &'a Vault);
+
+impl crate::store::Sink for VaultSink<'_> {
+    fn add_reader(
+        &mut self,
+        src: &mut dyn std::io::Read,
+        size: u64,
+        mode: u32,
+        mtime: crate::util::Instant,
+        name: &crate::store::VaultName,
+    ) -> Result<crate::store::Added> {
+        let v = self.0;
+        if size > crate::store::FILE_LIMIT {
+            crate::bail!("{name}: larger than 1 TiB");
+        }
+        let r = (|| -> Result<bool> {
+            let (dir, file) = split(name.as_str());
+            let parent = v.mkdir_all(&dir)?;
+            let (ino, replaced) = match v.lookup(parent, &file)? {
+                Some(i) if v.stat(i)?.kind == NodeKind::Dir => {
+                    return Err(err(Kind::IsDir, format!("{name}: is a directory")));
+                }
+                Some(i) => {
+                    v.truncate(i, 0)?;
+                    (i, true)
+                }
+                None => (v.create(parent, &file, mode)?, false),
+            };
+            let mut buf = zeroize::Zeroizing::new(vec![0u8; (4 << 20).min(size.max(1)) as usize]);
+            let mut off = 0u64;
+            while off < size {
+                let want = (size - off).min(buf.len() as u64) as usize;
+                let n = match crate::crypto::stream::read_full(src, &mut buf[..want]) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => 0,
+                    Err(e) => return Err(Error::from(e)),
+                };
+                if n < want {
+                    return Err(err(Kind::SourceShort, "source ended early"));
+                }
+                v.write(ino, off, &buf[..n])?;
+                off += n as u64;
+            }
+            let ns = mtime.secs.saturating_mul(1_000_000_000).saturating_add(mtime.nanos as i64);
+            v.set_attr(ino, Some(mode & 0o777), Some(ns))?;
+            v.commit()?;
+            Ok(replaced)
+        })();
+        match r {
+            Ok(replaced) => Ok(crate::store::Added { replaced }),
+            Err(e) => {
+                // Callers such as mirror go on to the next file; if the
+                // partial one cannot be dropped, publish nothing more.
+                if v.rollback().is_err() {
+                    v.revoke();
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
