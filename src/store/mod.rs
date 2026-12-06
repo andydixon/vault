@@ -420,6 +420,12 @@ impl Store {
 
     /// Deletes every record for `name` and the objects no other name uses.
     fn remove(&self, cat: &mut Catalogue, name: &str) -> Result<()> {
+        // Nothing to replace, the usual case when adding: skip deriving an
+        // object ID for every record in the vault, which made adding N
+        // files quadratic.
+        if cat.records(name).is_empty() {
+            return Ok(());
+        }
         let in_use: HashSet<Id> = cat
             .iter_all()
             .filter(|(n, _)| *n != name)
@@ -453,15 +459,21 @@ impl Store {
             .filter(|(n, _)| !gone.contains(n))
             .map(|(_, r)| r.seed.object_id(0))
             .collect();
+        // Every record first, then the objects: two of the names may share
+        // objects (a copy and its original), and a record must never be
+        // left naming objects that are already gone.
+        let mut old = Vec::new();
         for name in names {
             for r in cat.records(name) {
                 self.inner.remove_record(&r.id)?;
-                if !in_use.contains(&r.seed.object_id(0)) {
-                    self.drop_objects(&r.seed, r.size)?;
-                }
             }
-            cat.by_name.remove(name);
+            old.extend(cat.by_name.remove(name).unwrap_or_default());
             done(name);
+        }
+        for r in old {
+            if !in_use.contains(&r.seed.object_id(0)) {
+                self.drop_objects(&r.seed, r.size)?;
+            }
         }
         Ok(())
     }

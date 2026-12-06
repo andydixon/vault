@@ -234,6 +234,38 @@ fn failed_commit_keeps_the_old_version() {
     assert_eq!(read_all(&mut v.fs(false), "f"), b"old");
 }
 
+/// A commit whose object write fails keeps the changed data, so the next
+/// commit stores it. It used to drop the data first, and the retry then
+/// published the file with the old (or zero) content in its place.
+#[cfg(unix)]
+#[test]
+fn failed_object_write_keeps_the_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let v = V::new("vfs-enospc");
+    v.add("f", b"old!");
+    let mut fs = v.fs(true);
+    let f = ino(&fs, "f");
+    let h = fs.open(f, true, false).unwrap();
+    fs.write(f, 0, b"new!").unwrap();
+    // No object can be created: every shard directory is read-only.
+    let shards = |mode: u32| {
+        for d in std::fs::read_dir(v.root.join("objects")).unwrap() {
+            let d = d.unwrap().path();
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+    };
+    shards(0o500);
+    let failed = fs.commit(f, &yes);
+    shards(0o700);
+    if failed.is_ok() {
+        return; // root ignores directory modes; nothing to test
+    }
+    fs.commit(f, &yes).unwrap();
+    fs.release(h, &yes).unwrap();
+    drop(fs);
+    assert_eq!(read_all(&mut v.fs(false), "f"), b"new!");
+}
+
 #[test]
 fn uncommitted_drafts_are_removed_at_the_end() {
     let v = V::new("vfs-discard");

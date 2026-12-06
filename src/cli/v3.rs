@@ -357,7 +357,7 @@ fn add(pos: &[String], ctx: &mut Ctx, id: [u8; 16], migrate: bool) -> Result<i32
             .modified()
             .ok()
             .map(util::Instant::from_system)
-            .map(|t| t.secs * 1_000_000_000 + t.nanos as i64);
+            .map(|t| t.secs.saturating_mul(1_000_000_000).saturating_add(t.nanos as i64));
         v.set_attr(ino, Some(mode_of(&m)), mtime)?;
         stamps.push((abs.clone(), SourceStamp::of(&m)));
         say!("added {name}");

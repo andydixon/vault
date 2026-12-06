@@ -822,16 +822,22 @@ impl Vfs {
     /// Encrypts changed object `i` of `ino` out to the store under the
     /// draft's seed, freeing its slot.
     fn spill_one(&mut self, ino: u64, i: u64) -> R<()> {
-        self.dirty_order.retain(|&k| k != (ino, i));
         let (store, work, d) = self.parts(ino);
-        let Some(b) = d.dirty.remove(&i) else { return Ok(()) };
+        let Some(b) = d.dirty.get(&i) else {
+            self.dirty_order.retain(|&k| k != (ino, i));
+            return Ok(());
+        };
         work.clear();
         work.extend_within_capacity(&d.seed.object_id(i).0);
         work.extend_within_capacity(b.expose());
         let n = b.len() as u64;
-        drop(b);
+        // The only copy of this data stays in memory until the store has
+        // it: a failed write (a full disk, say) must not lose it and let a
+        // later commit publish the file without it.
         store.put_object_buf(&d.seed, i, work).map_err(io)?;
+        d.dirty.remove(&i);
         d.staged.insert(i, (n, n));
+        self.dirty_order.retain(|&k| k != (ino, i));
         Ok(())
     }
 
@@ -970,13 +976,14 @@ impl Vfs {
             let p = p as usize;
             if dirty {
                 let (store, work, d) = self.parts(ino);
-                let b = d.dirty.remove(&i).expect("dirty");
+                let b = d.dirty.get(&i).expect("dirty");
                 work.clear();
                 work.extend_within_capacity(&d.seed.object_id(i).0);
                 work.extend_within_capacity(&b.expose()[..b.len().min(p)]);
-                drop(b);
                 work.resize_within_capacity(ID_SIZE + p);
+                // Kept until it is stored, as in `spill_one`.
                 store.put_object_buf(&d.seed, i, work).map_err(io)?;
+                d.dirty.remove(&i);
                 d.staged.insert(i, (p as u64, p as u64));
                 self.dirty_order.retain(|&k| k != (ino, i));
                 continue;

@@ -274,7 +274,12 @@ pub fn import(
         v.set_attr(
             ino,
             Some(rec.mode),
-            Some(rec.modified.secs.saturating_mul(1_000_000_000) + rec.modified.nanos as i64),
+            Some(
+                rec.modified
+                    .secs
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(rec.modified.nanos as i64),
+            ),
         )?;
         st.done.insert(name.to_string(), path);
         rep.files += 1;
@@ -289,7 +294,7 @@ pub fn import(
         }
     }
     st.finished = st.done.len() as u64 == st.total;
-    rep.remaining = st.total - st.done.len() as u64;
+    rep.remaining = st.total.saturating_sub(st.done.len() as u64);
     v.put_entry(keys::IMPORT, &st)?;
     v.commit()?;
     Ok(rep)
