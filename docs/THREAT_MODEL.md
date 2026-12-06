@@ -21,7 +21,7 @@ the key file's secrets; the fact that a second (decoy) identity exists.
 | Malware running as you | **no** | it can read mounted files, watch the passphrase being typed or replace the binary; undumpable workers stop casual memory reads (`/proc/PID/mem`, ptrace) only |
 | Root, the kernel, the hypervisor | **no** | |
 | Cold boot / DMA on a running machine | **no** | locked memory is kept out of swap, not out of RAM |
-| Forensic examination of a host after use | partly | see `PRIVACY_AND_HOST_ARTEFACTS.md`: vault itself writes no plaintext to disk, but applications and the desktop can |
+| Forensic examination of a host after use | partly | see `PRIVACY_AND_HOST_ARTEFACTS.md`: vault writes no plaintext to disk except the staging file of `add URL` and `mirror` and what you extract with `get`, but applications and the desktop can |
 
 ## Assumptions
 
