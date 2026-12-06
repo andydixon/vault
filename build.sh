@@ -275,13 +275,13 @@ fi
 if [[ $want_cli == 1 ]]; then
 	rm -f -- "$out"/vault-* "$out"/SHA256SUMS "$out"/manifests/cli-* "$out"/manifests/sbom/cli-* "$out"/manifests/status-cli.tsv
 	rm -rf -- "$out/cli"
-	printf '%s\n' $targets | xargs -P "$jobs" -I{} bash -c 'build_one cli {}' || status=1
+	printf '%s\n' $targets | xargs -P "$jobs" -I{} bash -c 'build_one cli "$1"' _ {} || status=1
 fi
 
 # ---- Lifeboat (VAULT 3 recovery) ---------------------------------------------
 if [[ $want_lifeboat == 1 ]]; then
 	rm -rf -- "$out/lifeboat" "$out"/manifests/lifeboat-* "$out"/manifests/sbom/lifeboat-* "$out"/manifests/status-lifeboat.tsv
-	printf '%s\n' $targets | xargs -P "$jobs" -I{} bash -c 'build_one lifeboat {}' || status=1
+	printf '%s\n' $targets | xargs -P "$jobs" -I{} bash -c 'build_one lifeboat "$1"' _ {} || status=1
 fi
 
 # ---- Sentinel and the filesystem adapters (the mount feature) --------------

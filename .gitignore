@@ -1,6 +1,10 @@
 /vault
 /vault.exe
 .claude/
+.DS_Store
+# the end-to-end check in CLAUDE.md writes a test key and store here
+/k
+/s
 /dist
 /docs/guide/.tools/
 /docs/guide/version.tex
