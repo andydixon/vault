@@ -163,6 +163,14 @@ mod imp {
         Identity::from_suite_seed(u16::from_be_bytes([b[0], b[1]]), &b[2..]).map_err(Error::from)
     }
 
+    /// Whether an agent is serving `key`, asked without fetching the key:
+    /// a bare connection that is closed again. The agent sees end of file
+    /// and carries on, so this neither copies the seed into this process
+    /// nor counts as use for an `--idle` agent.
+    pub fn running(key: &Path) -> bool {
+        socket_path(key).is_ok_and(|sock| UnixStream::connect(sock).is_ok())
+    }
+
     /// Tells the agent for `key` to forget it; whether one was running.
     pub fn stop(key: &Path) -> bool {
         let Ok(mut c) = dial(key, QUIT) else { return false };
@@ -366,7 +374,7 @@ mod imp {
 }
 
 #[cfg(unix)]
-pub use imp::{command, identity, run, start, stop};
+pub use imp::{command, identity, run, running, start, stop};
 
 #[cfg(not(unix))]
 mod imp {
@@ -379,6 +387,9 @@ mod imp {
     pub fn stop(_: &Path) -> bool {
         false
     }
+    pub fn running(_: &Path) -> bool {
+        false
+    }
     pub fn start(_: &Path, _: &Identity, _: Duration, _: bool) -> Result<()> {
         Err(Error::new(UNSUPPORTED))
     }
@@ -386,7 +397,7 @@ mod imp {
 }
 
 #[cfg(not(unix))]
-pub use imp::{identity, run, start, stop};
+pub use imp::{identity, run, running, start, stop};
 
 #[cfg(all(test, unix))]
 mod tests {

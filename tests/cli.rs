@@ -216,7 +216,29 @@ fn errors_and_messages() {
     let o = e.run(RUST, None, &[]);
     assert_eq!(o.status.code(), Some(2));
     let o = e.run(RUST, Some(REAL), &["get"]);
-    assert!(String::from_utf8_lossy(&o.stderr).starts_with("vault: wrong number of arguments for get\n\nUsage:"));
+    // A usage error is the error and a pointer, not the whole usage text.
+    assert_eq!(
+        String::from_utf8_lossy(&o.stderr),
+        "vault: wrong number of arguments for get\nrun 'vault help' for usage\n"
+    );
+    // Help that was asked for goes to standard output and succeeds.
+    let o = e.run(RUST, Some(REAL), &["get", "--help"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&o.stdout).starts_with("Usage:") && o.stderr.is_empty());
+    // A flag starting with a multi-byte character is refused, not a panic.
+    let o = e.run(RUST, Some(REAL), &["list", "-\u{e9}"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).starts_with("vault: flag provided but not defined: -\u{e9}\n"));
+    // --dry-run is refused where it would be ignored: rm must not delete.
+    e.write("dry.txt", b"keep me");
+    e.ok(RUST, Some(REAL), &["add", "dry.txt"]);
+    let o = e.run(RUST, Some(REAL), &["rm", "--dry-run", "dry.txt"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).starts_with("vault: rm has no --dry-run; nothing was done\n"));
+    assert!(e.ok(RUST, Some(REAL), &["list"]).contains("dry.txt"));
+    // Everything after "--" is a name, however it looks.
+    let o = e.run(RUST, Some(REAL), &["mv", "--", "-a", "-b"]);
+    assert_eq!(String::from_utf8_lossy(&o.stderr), "vault: -a: not in the vault\n");
     let o = e.run(RUST, Some(REAL), &["frobnicate"]);
     assert!(String::from_utf8_lossy(&o.stderr).starts_with("vault: unknown command \"frobnicate\""));
     let o = e.run(RUST, Some(""), &["list"]);
@@ -565,6 +587,25 @@ fn agent_idle_extends_and_expires() {
     assert!(!use_key(), "idle agent outlived its idle time");
 }
 
+/// `status` reports the agent without fetching the key, so polling it does
+/// not keep an `--idle` agent alive.
+#[cfg(unix)]
+#[test]
+fn status_does_not_extend_an_idle_agent() {
+    let e = Env::new("idlestatus");
+    genkey(&e, RUST, false);
+    e.ok(RUST, Some(REAL), &["init"]);
+    e.ok(RUST, Some(REAL), &["unlock", "--for", "2s", "--idle"]);
+    let status = || String::from_utf8_lossy(&e.cmd(RUST, None).arg("status").output().unwrap().stdout).into_owned();
+    assert!(status().contains("agent: unlocked"), "{}", status());
+    // Polled well inside the idle time, for well over the idle time.
+    for _ in 0..8 {
+        std::thread::sleep(Duration::from_millis(500));
+        status();
+    }
+    assert!(status().contains("agent: locked"), "{}", status());
+}
+
 #[cfg(unix)]
 #[test]
 fn agent_start_failures() {
@@ -852,6 +893,45 @@ fn v3_files_directories_history_bin_and_snapshots() {
     assert!(e.ok(RUST, Some(REAL), &["verify"]).ends_with("ok\n"));
     assert_eq!(e.get(RUST, REAL, "made/big.bin"), big);
     assert_eq!(e.ok(RUST, Some(DECOY), &["ls"]), "decoy.txt\n", "gc left the decoy alone");
+}
+
+#[test]
+fn v3_command_edges() {
+    let e = Env::new("v3-edges");
+    genkey(&e, RUST, false);
+    e.ok(RUST, None, &["init", "--format", "3"]);
+    e.write("d/x.txt", b"x");
+    e.ok(RUST, Some(REAL), &["add", "d"]);
+    // A directory copied into itself (or below itself) is refused; it used
+    // to recurse until the stack ran out.
+    for dst in ["d", "d/sub", "d/a/b/"] {
+        let o = e.run(RUST, Some(REAL), &["cp", "-r", "d", dst]);
+        assert_eq!(o.status.code(), Some(1), "{dst}");
+        assert_eq!(
+            String::from_utf8_lossy(&o.stderr),
+            "vault: cannot copy a directory into itself\n",
+            "{dst}"
+        );
+    }
+    assert_eq!(e.ok(RUST, Some(REAL), &["ls", "d"]), "x.txt\n", "and nothing was left behind");
+    e.ok(RUST, Some(REAL), &["cp", "-r", "d", "e"]);
+    assert_eq!(e.ok(RUST, Some(REAL), &["ls", "e"]), "x.txt\n");
+    // rm --dry-run must not move anything to the recycle bin.
+    let o = e.run(RUST, Some(REAL), &["rm", "--dry-run", "d/x.txt"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert_eq!(e.ok(RUST, Some(REAL), &["ls", "d"]), "x.txt\n");
+    // trash remove without a number is a usage error, not "empty".
+    e.ok(RUST, Some(REAL), &["rm", "e/x.txt"]);
+    let o = e.run(RUST, Some(REAL), &["trash", "remove"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("needs at least one item number"));
+    // A number too large for a setting is refused instead of wrapping to 0.
+    let o = e.run(RUST, Some(REAL), &["settings", "set", "trash.days", "4294967296"]);
+    assert_eq!(String::from_utf8_lossy(&o.stderr), "vault: trash.days: too large\n");
+    assert!(e.ok(RUST, Some(REAL), &["settings", "show"]).contains("\"days\": 30"));
+    // history show needs its version number.
+    let o = e.run(RUST, Some(REAL), &["history", "show", "d/x.txt"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("give the version number"));
 }
 
 #[test]

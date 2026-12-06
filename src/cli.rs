@@ -141,6 +141,13 @@ real files stay invisible. The key file does not reveal whether a decoy
 exists, and init fills each vault with unreadable filler, so hidden
 files look like filler to anyone holding only the decoy passphrase.";
 
+/// Ends a usage error. The full usage runs to well over a hundred lines,
+/// which would push the error itself off the screen.
+pub const USAGE_HINT: &str = "run 'vault help' for usage";
+const HELP_REQUESTED: &str = "flag: help requested";
+/// The commands that implement `--dry-run`.
+const DRY_RUN_COMMANDS: &[&str] = &["gc", "backup", "recover", "upgrade"];
+
 const PASSPHRASE_ENV: &str = "VAULT_PASSPHRASE";
 const DECOY_ENV: &str = "VAULT_DECOY_PASSPHRASE";
 /// Exit status when `mirror` stored some resources but skipped others.
@@ -369,18 +376,21 @@ impl Flags {
 
 /// Go's `flag.FlagSet.Parse`: consumes flags from the front of `args`,
 /// returning the remaining arguments.
-fn parse_flags(fl: &mut Flags, mut args: &[String]) -> std::result::Result<Vec<String>, String> {
+///
+/// The flag says whether a `--` ended the flags, so that everything after
+/// it is positional.
+fn parse_flags(fl: &mut Flags, mut args: &[String]) -> std::result::Result<(Vec<String>, bool), String> {
     loop {
-        let Some(s) = args.first() else { return Ok(Vec::new()) };
+        let Some(s) = args.first() else { return Ok((Vec::new(), false)) };
         let b = s.as_bytes();
         if b.len() < 2 || b[0] != b'-' {
-            return Ok(args.to_vec());
+            return Ok((args.to_vec(), false));
         }
         let mut minuses = 1;
         if b[1] == b'-' {
             minuses = 2;
             if b.len() == 2 {
-                return Ok(args[1..].to_vec());
+                return Ok((args[1..].to_vec(), true));
             }
         }
         let mut name = &s[minuses..];
@@ -389,13 +399,15 @@ fn parse_flags(fl: &mut Flags, mut args: &[String]) -> std::result::Result<Vec<S
         }
         args = &args[1..];
         let mut value = None;
-        if let Some(i) = name[1..].find('=') {
-            value = Some(&name[i + 2..]);
-            name = &name[..i + 1];
+        // A leading '=' was refused above, so this never leaves the name
+        // empty; searching the whole name keeps to character boundaries.
+        if let Some(i) = name.find('=') {
+            value = Some(&name[i + 1..]);
+            name = &name[..i];
         }
         let Some(kind) = flag_kind(name) else {
             if name == "help" || name == "h" {
-                return Err("flag: help requested".into());
+                return Err(HELP_REQUESTED.into());
             }
             return Err(format!("flag provided but not defined: -{name}"));
         };
@@ -418,7 +430,11 @@ fn parse_interleaved(fl: &mut Flags, args: &[String]) -> std::result::Result<Vec
     let mut pos = Vec::new();
     let mut rest = args.to_vec();
     loop {
-        let left = parse_flags(fl, &rest)?;
+        let (left, terminated) = parse_flags(fl, &rest)?;
+        if terminated {
+            pos.extend(left);
+            return Ok(pos);
+        }
         let Some(first) = left.first() else { return Ok(pos) };
         pos.push(first.clone());
         rest = left[1..].to_vec();
@@ -660,10 +676,23 @@ pub fn lifeboat_main() -> i32 {
 
 fn run(cmd: &str, args: &[String]) -> Result<i32> {
     let mut flags = Flags::default();
-    let pos = parse_interleaved(&mut flags, args).map_err(|e| Error::new(format!("{e}\n\n{USAGE}")))?;
+    let pos = match parse_interleaved(&mut flags, args) {
+        Ok(pos) => pos,
+        // Asked for, so it goes to standard output and is not a failure.
+        Err(e) if e == HELP_REQUESTED => {
+            out(&format!("{USAGE}\n"));
+            return Ok(0);
+        }
+        Err(e) => crate::bail!("{e}\n{USAGE_HINT}"),
+    };
+    // A flag that a command would silently ignore must not make a
+    // destructive command look like a rehearsal.
+    if flags.dry_run && !DRY_RUN_COMMANDS.contains(&cmd) {
+        crate::bail!("{cmd} has no --dry-run; nothing was done\n{USAGE_HINT}");
+    }
     let want = |min: usize, max: usize| -> Result<()> {
         if pos.len() < min || pos.len() > max {
-            crate::bail!("wrong number of arguments for {cmd}\n\n{USAGE}");
+            crate::bail!("wrong number of arguments for {cmd}\n{USAGE_HINT}");
         }
         Ok(())
     };
@@ -945,7 +974,7 @@ fn run(cmd: &str, args: &[String]) -> Result<i32> {
             mounts::unmount(pos.first().map(Path::new), ctx.flags.emergency)?;
         }
         "help" | "-h" | "--help" => out(&format!("{USAGE}\n")),
-        _ => crate::bail!("unknown command {cmd:?}\n\n{USAGE}"),
+        _ => crate::bail!("unknown command {cmd:?}\n{USAGE_HINT}"),
     }
     Ok(0)
 }
@@ -1118,7 +1147,7 @@ mod mounts {
 
     pub fn status(ctx: &Ctx) -> Result<()> {
         let f = &ctx.flags;
-        let unlocked = ctx.key().ok().is_some_and(|k| agent::identity(&k).is_ok());
+        let unlocked = ctx.key().ok().is_some_and(|k| agent::running(&k));
         if f.json {
             let mut v = serde_json::json!({ "agent_unlocked": unlocked, "mounts": json(f.security)? });
             if f.security {
@@ -1235,7 +1264,7 @@ mod mounts {
         Err(Error::new(UNSUPPORTED))
     }
     pub fn status(ctx: &Ctx) -> Result<()> {
-        let unlocked = ctx.key().ok().is_some_and(|k| agent::identity(&k).is_ok());
+        let unlocked = ctx.key().ok().is_some_and(|k| agent::running(&k));
         out(&format!(
             "agent: {}\nmounts: unsupported on this platform\n",
             if unlocked { "unlocked" } else { "locked" }
@@ -1766,6 +1795,16 @@ mod tests {
         assert_eq!(f.ttl, Some(3_600_000_000_000));
         let mut f = Flags::default();
         assert_eq!(parse_interleaved(&mut f, &s(&["--", "-x", "y"])).unwrap(), ["-x", "y"]);
+        // Everything after "--" is positional, not just the next argument.
+        assert_eq!(
+            parse_interleaved(&mut f, &s(&["a", "--", "-x", "-f", "--"])).unwrap(),
+            ["a", "-x", "-f", "--"]
+        );
+        assert!(!f.f);
+        // A flag is cut at its first '=', on a character boundary.
+        let mut f = Flags::default();
+        assert_eq!(parse_interleaved(&mut f, &s(&["-o=a=b"])).unwrap(), Vec::<String>::new());
+        assert_eq!(f.output.as_deref(), Some("a=b"));
         assert_eq!(parse_interleaved(&mut f, &s(&["-", "y"])).unwrap(), ["-", "y"]);
         for (args, err) in [
             (vec!["-x"], "flag provided but not defined: -x"),
@@ -1775,6 +1814,8 @@ mod tests {
             (vec!["-for", "soon"], "invalid value \"soon\" for flag -for: parse error"),
             (vec!["-yes=maybe"], "invalid boolean value \"maybe\" for -yes: parse error"),
             (vec!["-h"], "flag: help requested"),
+            (vec!["-é"], "flag provided but not defined: -é"),
+            (vec!["-é=1"], "flag provided but not defined: -é"),
         ] {
             assert_eq!(parse_interleaved(&mut Flags::default(), &s(&args)).err().as_deref(), Some(err));
         }

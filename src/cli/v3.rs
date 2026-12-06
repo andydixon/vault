@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use super::USAGE;
+use super::USAGE_HINT;
 
 fn err(kind: Kind, msg: impl Into<String>) -> Error {
     Error::new(msg).with_kind(kind)
@@ -88,7 +88,7 @@ pub(super) fn dispatch(cmd: &str, pos: &[String], ctx: &mut Ctx) -> Result<Optio
 
 fn want(pos: &[String], min: usize, max: usize) -> Result<()> {
     if pos.len() < min || pos.len() > max {
-        crate::bail!("wrong number of arguments\n\n{USAGE}");
+        crate::bail!("wrong number of arguments\n{USAGE_HINT}");
     }
     Ok(())
 }
@@ -544,6 +544,20 @@ fn transfer(pos: &[String], ctx: &mut Ctx, id: [u8; 16], copy: bool) -> Result<i
         if a.kind == NodeKind::Dir && !ctx.flags.r {
             crate::bail!("{}: is a directory (cp -r copies a directory)", pos[0]);
         }
+        if a.kind == NodeKind::Dir {
+            // Not into itself or below it: the copy would list its own
+            // output and never end.
+            let mut p = dparent;
+            for _ in 0..4096 {
+                if p == src {
+                    return Err(err(Kind::Invalid, "cannot copy a directory into itself"));
+                }
+                if p == v3::vault::ROOT_INO {
+                    break;
+                }
+                p = v.inode_of(p)?.parent;
+            }
+        }
         copy_tree(&v, src, dparent, &dname)?;
         say!("copied {} -> {}", pos[0], pos[1]);
     }
@@ -717,7 +731,7 @@ fn snapshot(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
             ops::snapshot_delete(&v, &rest[0])?;
             say!("snapshot {} deleted; vault gc reclaims its space", rest[0]);
         }
-        _ => crate::bail!("unknown snapshot command {sub:?}\n\n{USAGE}"),
+        _ => crate::bail!("unknown snapshot command {sub:?}\n{USAGE_HINT}"),
     }
     Ok(0)
 }
@@ -755,9 +769,10 @@ fn history(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
             }
         }
         "show" | "export" => {
+            let wanted = n()?;
             let ver = ops::versions(&v, ino)?
                 .into_iter()
-                .find(|x| x.0 == n().unwrap_or(0))
+                .find(|x| x.0 == wanted)
                 .ok_or_else(|| err(Kind::NotFound, "no such version"))?
                 .1;
             let i = ops::as_inode(&ver);
@@ -766,18 +781,23 @@ fn history(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
                     let p = PathBuf::from(o);
                     let parent = p.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
                     let dir = pfs::Dir::open(parent).map_err(|e| Error::io("open", parent, &e))?;
+                    let name = p.file_name().ok_or_else(|| err(Kind::Invalid, format!("{o}: not a file name")))?;
                     let (mut f, tmp) = dir.create_temp(".vault-get-").map_err(|e| Error::io("open", parent, &e))?;
-                    let mut off = 0;
-                    while off < i.size {
-                        let b = v.read_inode(&i, off, 4 << 20)?;
-                        f.write_all(&b).map_err(|e| Error::io("write", &p, &e))?;
-                        off += b.len() as u64;
-                    }
-                    f.sync_all().map_err(|e| Error::io("sync", &p, &e))?;
-                    dir.publish(&tmp, p.file_name().unwrap_or_default()).map_err(|e| {
+                    let r = (|| -> Result<()> {
+                        let mut off = 0;
+                        while off < i.size {
+                            let b = v.read_inode(&i, off, 4 << 20)?;
+                            f.write_all(&b).map_err(|e| Error::io("write", &p, &e))?;
+                            off += b.len() as u64;
+                        }
+                        f.sync_all().map_err(|e| Error::io("sync", &p, &e))?;
+                        dir.publish(&tmp, name).map_err(|e| Error::io("publish", &p, &e))
+                    })();
+                    // Never leave decrypted bytes behind under a temporary name.
+                    if r.is_err() {
                         let _ = dir.remove(&tmp);
-                        Error::io("publish", &p, &e)
-                    })?;
+                    }
+                    r?;
                     say!("version written to {o}");
                 }
                 None if sub == "show" => {
@@ -850,6 +870,9 @@ fn trash(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
                     .map(|s| s.parse().map_err(|_| err(Kind::Invalid, format!("{s}: not an item number"))))
                     .collect::<Result<_>>()?
             };
+            if sub == "remove" && seqs.is_empty() {
+                crate::bail!("vault trash remove needs at least one item number (vault trash list shows them)");
+            }
             if seqs.is_empty() {
                 say!("the recycle bin is empty");
                 return Ok(0);
@@ -867,7 +890,7 @@ fn trash(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
             let n = ops::trash_remove(&v, &seqs)?;
             say!("removed {n} item(s) for good; vault gc reclaims their space");
         }
-        _ => crate::bail!("unknown trash command {sub:?}\n\n{USAGE}"),
+        _ => crate::bail!("unknown trash command {sub:?}\n{USAGE_HINT}"),
     }
     Ok(0)
 }
@@ -1028,7 +1051,7 @@ fn settings(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
         return Ok(0);
     }
     if sub != "set" || pos.len() != 3 {
-        crate::bail!("vault settings set KEY VALUE\n\n{USAGE}");
+        crate::bail!("vault settings set KEY VALUE\n{USAGE_HINT}");
     }
     let (k, val) = (pos[1].as_str(), pos[2].as_str());
     let num = || -> Result<u64> { val.parse().map_err(|_| err(Kind::Invalid, format!("{k} needs a number"))) };
@@ -1052,12 +1075,12 @@ fn settings(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
                 _ => crate::bail!("padding: balanced or conservative"),
             }
         }
-        "history.keep" => s.history.keep = num()? as u32,
-        "history.days" => s.history.days = num()? as u32,
+        "history.keep" => s.history.keep = u32::try_from(num()?).map_err(|_| err(Kind::Invalid, format!("{k}: too large")))?,
+        "history.days" => s.history.days = u32::try_from(num()?).map_err(|_| err(Kind::Invalid, format!("{k}: too large")))?,
         "history.budget" => s.history.budget = size()?,
         "history.coalesce" => s.history.coalesce = num()?,
         "trash" => s.trash.enabled = yes()?,
-        "trash.days" => s.trash.days = num()? as u32,
+        "trash.days" => s.trash.days = u32::try_from(num()?).map_err(|_| err(Kind::Invalid, format!("{k}: too large")))?,
         "quota.logical" => s.quota.logical = size()?,
         "quota.physical" => s.quota.physical = size()?,
         "quota.warn" => s.quota.warn = num()?.min(100) as u8,
@@ -1074,10 +1097,12 @@ fn settings(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
 fn backup(pos: &[String], ctx: &mut Ctx) -> Result<i32> {
     let sub = pos.first().map(String::as_str).unwrap_or("");
     let rest = pos.get(1..).unwrap_or_default();
-    let dest = rest
-        .first()
-        .map(PathBuf::from)
-        .ok_or_else(|| err(Kind::Invalid, format!("vault backup {sub} needs the backup directory\n\n{USAGE}")))?;
+    let dest = rest.first().map(PathBuf::from).ok_or_else(|| {
+        err(
+            Kind::Invalid,
+            format!("vault backup {sub} needs the backup directory\n{USAGE_HINT}"),
+        )
+    })?;
     match sub {
         "create" => {
             want(rest, 1, 1)?;
@@ -1168,7 +1193,7 @@ fn backup(pos: &[String], ctx: &mut Ctx) -> Result<i32> {
                 human_size(r.bytes)
             );
         }
-        _ => crate::bail!("unknown backup command {sub:?}\n\n{USAGE}"),
+        _ => crate::bail!("unknown backup command {sub:?}\n{USAGE_HINT}"),
     }
     Ok(0)
 }

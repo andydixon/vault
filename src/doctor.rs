@@ -122,6 +122,8 @@ fn platform(v: &mut Vec<Check>) {
     let fusermount = ["fusermount3", "fusermount"].iter().any(|b| {
         std::process::Command::new(b)
             .arg("-V")
+            .env_remove("VAULT_PASSPHRASE")
+            .env_remove("VAULT_DECOY_PASSPHRASE")
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()

@@ -420,6 +420,10 @@ fn unmount(_: &Path, _: bool) -> bool {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn quiet(mut c: std::process::Command) -> bool {
+    // System helpers have no use for the passphrase variables.
+    for v in SECRETS {
+        c.env_remove(v);
+    }
     c.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
