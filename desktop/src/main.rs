@@ -763,9 +763,17 @@ impl App {
     }
 
     fn poll(&mut self) {
-        if let Some(rx) = &self.task
-            && let Ok(r) = rx.try_recv()
-        {
+        let done = match &self.task {
+            Some(rx) => match rx.try_recv() {
+                Ok(r) => Some(r),
+                // The task ended without a result (it panicked): say so
+                // rather than leave every action disabled until restart.
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("The operation stopped unexpectedly.".into())),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            },
+            None => None,
+        };
+        if let Some(r) = done {
             self.message = Some(r);
             self.task = None;
             // Whatever it was may have changed the device list.
@@ -975,7 +983,8 @@ impl App {
                     }
                 });
             if self.countdown == CUSTOM {
-                ui.add(egui::DragValue::new(&mut self.custom_minutes).range(1..=10_080).suffix(" min"));
+                ui.add(egui::DragValue::new(&mut self.custom_minutes).range(1..=10_080).suffix(" min"))
+                    .on_hover_text("Minutes until the vault locks");
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -1169,8 +1178,9 @@ impl App {
             );
             ui.add_space(theme::SP[1]);
             ui.horizontal_wrapped(|ui| {
-                ui.label(theme::muted(ui, "Registration name"));
-                ui.add(egui::TextEdit::singleline(&mut self.new_device_name).desired_width(160.0));
+                let label = ui.label(theme::muted(ui, "Registration name"));
+                ui.add(egui::TextEdit::singleline(&mut self.new_device_name).desired_width(160.0))
+                    .labelled_by(label.id);
                 if ui.button("Refresh").clicked() {
                     self.devices = Refresh::Empty;
                 }
@@ -1327,7 +1337,11 @@ impl App {
                     ui.label(
                         theme::muted(
                             ui,
-                            &format!("{e}. The desktop's GlobalShortcuts portal is needed (KDE Plasma, GNOME 48 or later); otherwise bind vault lock --all --emergency to a key in the desktop's settings."),
+                            &if cfg!(target_os = "linux") {
+                                format!("{e}. The desktop's GlobalShortcuts portal is needed (KDE Plasma, GNOME 48 or later); otherwise bind vault lock --all --emergency to a key in the desktop's settings.")
+                            } else {
+                                format!("{e}. Until it is free, vault lock --all --emergency in a terminal does the same.")
+                            },
                         )
                         .small(),
                     );
@@ -1521,6 +1535,7 @@ impl App {
         for p in &mut self.new_pass {
             p.zeroize();
         }
+        self.data.clear_passphrase();
         // Wayland lets no client hide its own window: minimise there.
         if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
@@ -1628,7 +1643,18 @@ fn open(p: &Path) {
     } else {
         "xdg-open"
     };
-    let _ = std::process::Command::new(tool).arg(p).spawn();
+    // The file manager has no use for the passphrase variables, and the
+    // child is reaped so repeated clicks leave no zombies.
+    if let Ok(mut child) = std::process::Command::new(tool)
+        .arg(p)
+        .env_remove("VAULT_PASSPHRASE")
+        .env_remove("VAULT_DECOY_PASSPHRASE")
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
 }
 
 #[cfg(test)]
