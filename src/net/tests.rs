@@ -342,6 +342,32 @@ fn mirror_bounds_rewrite_growth() {
     ));
 }
 
+/// A page cannot make the crawl hold or follow arbitrarily long
+/// references, or queue more links than it may still fetch.
+#[test]
+fn mirror_bounds_what_a_page_can_queue() {
+    let long = format!("/{}", "x".repeat(9000));
+    let many: String = (0..500).map(|i| format!(r#"<a href="/n{i}">n</a>"#)).collect();
+    let page = format!(r#"<a href="/ok">ok</a><a href="{long}">long</a>{many}"#);
+    let server = Server::start(move |p, _| match p {
+        "/" => ok("text/html", &page),
+        _ => ok("", "fine"),
+    });
+    let v = vault();
+    let lim = Limits {
+        max_pages: 5,
+        ..Limits::mirror_defaults()
+    };
+    // The start page, /ok and three of the short links; the long one is
+    // never requested, and the rest are cut off by the page limit.
+    match mirror_with(&v, &server.url("/"), &lim) {
+        MirrorOutcome::Partial { stored: 5, skipped: 1 } => {}
+        MirrorOutcome::Partial { stored, skipped } => panic!("stored {stored}, skipped {skipped}"),
+        MirrorOutcome::Complete { stored } => panic!("complete with {stored}"),
+    }
+    assert!(v.names().iter().all(|n| n.len() < 200), "{:?}", v.names());
+}
+
 /// Go's TestMirror: links in HTML and CSS become relative, off-host links
 /// stay, everything lands under host/.
 #[test]

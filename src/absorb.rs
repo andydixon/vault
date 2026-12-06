@@ -39,7 +39,7 @@ pub fn absorb_into(sink: &mut dyn Sink, mut input: impl BufRead, dest: &str, rep
         let kind = entry.header().entry_type();
         if !kind.is_file() {
             if !kind.is_dir() {
-                eprintln!("skipping {shown}: not a regular file");
+                crate::util::warn(format_args!("skipping {}: not a regular file", crate::util::printable(&shown)));
             }
             continue;
         }
@@ -47,7 +47,7 @@ pub fn absorb_into(sink: &mut dyn Sink, mut input: impl BufRead, dest: &str, rep
             crate::bail!("invalid vault path {shown:?}");
         };
         let Some(rel) = safe_name(text) else {
-            eprintln!("skipping {shown}: unsafe name");
+            crate::util::warn(format_args!("skipping {}: unsafe name", crate::util::printable(&shown)));
             continue;
         };
         let name = join(&[dest, &rel]);
@@ -57,14 +57,17 @@ pub fn absorb_into(sink: &mut dyn Sink, mut input: impl BufRead, dest: &str, rep
         // Go's archive/tar writes for sizes past 8 GiB.
         let size = entry.size();
         if is_gnu_sparse(&mut entry) {
-            eprintln!("skipping {shown}: sparse files are not supported");
+            crate::util::warn(format_args!(
+                "skipping {}: sparse files are not supported",
+                crate::util::printable(&shown)
+            ));
             continue;
         }
         let mode = entry.header().mode().unwrap_or(0) & 0o777;
         let mtime = mtime(&mut entry)?;
         match sink.add_reader(&mut entry, size, mode, mtime, &name) {
             Ok(a) => report(&name, a.replaced),
-            Err(e) if e.kind == Kind::SourceShort => crate::bail!("{shown}: archive ends early"),
+            Err(e) if e.kind == Kind::SourceShort => crate::bail!("{}: archive ends early", crate::util::printable(&shown)),
             Err(e) => return Err(e),
         }
         n += 1;

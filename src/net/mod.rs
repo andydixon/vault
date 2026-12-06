@@ -380,6 +380,9 @@ pub(crate) fn relative(from: &str, to: &str) -> String {
     format!("{}{}", "../".repeat(f.len()), t.join("/"))
 }
 
+/// The longest link or base reference the mirror resolves, in bytes.
+const MAX_REFERENCE: usize = 8 << 10;
+
 struct Crawl<'a> {
     sink: &'a mut dyn Sink,
     client: Client,
@@ -389,6 +392,8 @@ struct Crawl<'a> {
     queue: VecDeque<Url>,
     owners: HashMap<String, String>,
     budget: u64,
+    /// The configured budget, for messages (`budget` counts down).
+    total: u64,
     max_pages: u64,
     limit_hit: bool,
     max_text: u64,
@@ -435,6 +440,7 @@ pub fn mirror_into(
         queue: VecDeque::new(),
         owners: HashMap::new(),
         budget: limits.max_bytes.min(FILE_LIMIT),
+        total: limits.max_bytes.min(FILE_LIMIT),
         max_pages: limits.max_pages,
         limit_hit: false,
         max_text: limits.max_text,
@@ -444,19 +450,26 @@ pub fn mirror_into(
     while let Some(u) = c.queue.pop_front() {
         match c.one(&u, report) {
             Ok(()) => stored += 1,
-            Err(FetchError::Budget(n)) => {
-                eprintln!("skipping {}: the mirror's {n}-byte budget is used up", u.redacted());
+            Err(FetchError::Budget(_)) => {
+                crate::util::warn(format_args!(
+                    "skipping {}: the mirror's {}-byte budget is used up",
+                    u.redacted(),
+                    c.total
+                ));
                 skipped += 1 + c.queue.len() as u64;
                 c.queue.clear();
             }
             Err(FetchError::Other(e)) => {
-                eprintln!("skipping {}: {e}", u.redacted());
+                crate::util::warn(format_args!("skipping {}: {e}", u.redacted()));
                 skipped += 1;
             }
         }
     }
     if c.limit_hit {
-        eprintln!("mirror: page limit of {} reached; further links were not followed", c.max_pages);
+        crate::util::warn(format_args!(
+            "mirror: page limit of {} reached; further links were not followed",
+            c.max_pages
+        ));
         skipped += 1;
     }
     Ok(if skipped == 0 {
@@ -487,7 +500,15 @@ impl Crawl<'_> {
         }
         let k = key(u);
         match self.owners.get(&local) {
-            Some(owner) if *owner != k => return Err(format!("its local name {local} is already used by {owner}").into()),
+            // The name is percent-decoded from the page's own links and the
+            // owner may carry credentials: neither is printed raw.
+            Some(owner) if *owner != k => {
+                return Err(format!(
+                    "its local name {} is already used by another address",
+                    crate::util::printable(&local)
+                )
+                .into());
+            }
             _ => {
                 self.owners.insert(local.clone(), k);
             }
@@ -543,7 +564,15 @@ impl Crawl<'_> {
         let added = std::cell::Cell::new(0u64);
         let cap = self.max_text.saturating_mul(4);
         let host = self.host.clone();
+        // One page cannot queue more than the crawl could still fetch, and
+        // an over-long reference (or base) is not a link worth following:
+        // together they bound what a hostile page makes this hold.
+        let room = (self.max_pages as usize).saturating_sub(self.seen.len());
+        let seen = &self.seen;
         let mut link = |v: &str| -> Option<String> {
+            if v.len() > MAX_REFERENCE {
+                return None;
+            }
             let mut l = base.borrow().join(v).ok()?;
             if (l.scheme != "http" && l.scheme != "https") || l.host.to_lowercase() != host {
                 return None;
@@ -556,7 +585,8 @@ impl Crawl<'_> {
             let target = local_path(&l);
             {
                 let (list, set) = &mut *found.borrow_mut();
-                if set.insert(key(&l)) {
+                let k = key(&l);
+                if !seen.contains(&k) && list.len() <= room && set.insert(k) {
                     // Queued even when unsafe, so it is reported as skipped.
                     list.push(l);
                 }
@@ -578,7 +608,9 @@ impl Crawl<'_> {
         let out = if is_html {
             let mut on_base = |v: &str| -> Option<String> {
                 let joined = base.borrow().join(v);
-                if let Ok(b) = joined {
+                if let Ok(b) = joined
+                    && v.len() <= MAX_REFERENCE
+                {
                     *base.borrow_mut() = b;
                 }
                 // Point the copy's base at the page itself, whatever host it

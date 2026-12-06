@@ -7,6 +7,33 @@
 use std::path::Path;
 use std::time::Duration;
 
+/// `s` with control characters (C0, C1, DEL) and bidirectional overrides
+/// shown as escapes, for names from outside (archive entries, web pages)
+/// printed to a terminal: they must not move the cursor, recolour or
+/// reorder what the user reads.
+pub fn printable(s: &str) -> std::borrow::Cow<'_, str> {
+    let bad = |c: char| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    if !s.chars().any(bad) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut o = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if bad(c) {
+            o.extend(c.escape_unicode());
+        } else {
+            o.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(o)
+}
+
+/// A line on standard error. Unlike `eprintln!`, a closed or failing
+/// standard error does not panic.
+pub fn warn(line: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 /// `op path: reason`, with the OS reason lower-cased and without Rust's
 /// "(os error N)" suffix, as Go prints a `*PathError`.
 pub fn io_msg(op: &str, path: &Path, e: &std::io::Error) -> String {
@@ -436,6 +463,12 @@ mod tests {
 
     fn v() -> Value {
         serde_json::from_str(include_str!("../tests/vectors/store.json")).unwrap()
+    }
+
+    #[test]
+    fn printable_escapes_only_what_a_terminal_would_act_on() {
+        assert!(matches!(printable("plain näme 文"), std::borrow::Cow::Borrowed(_)));
+        assert_eq!(printable("a\x1b[2Jb\tc\u{9b}d\u{202e}e"), "a\\u{1b}[2Jb\\u{9}c\\u{9b}d\\u{202e}e");
     }
 
     #[test]
