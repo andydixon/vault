@@ -38,7 +38,7 @@ impl Drop for Lock {
 }
 
 #[cfg(unix)]
-pub fn acquire(path: &Path, exclusive: bool, waiting: &mut dyn FnMut()) -> io::Result<Lock> {
+fn acquire_with(path: &Path, exclusive: bool, wait: &mut dyn FnMut() -> bool) -> io::Result<Lock> {
     use rustix::fs::{FlockOperation, fcntl_lock};
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()
@@ -56,7 +56,9 @@ pub fn acquire(path: &Path, exclusive: bool, waiting: &mut dyn FnMut()) -> io::R
     match fcntl_lock(&f, try_op) {
         Ok(()) => {}
         Err(e) if e == rustix::io::Errno::AGAIN || e == rustix::io::Errno::ACCESS => {
-            waiting();
+            if !wait() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             loop {
                 match fcntl_lock(&f, wait_op) {
                     Ok(()) => break,
@@ -116,7 +118,7 @@ pub fn acquire_read_only(path: &Path) -> io::Result<Option<Lock>> {
 }
 
 #[cfg(windows)]
-pub fn acquire(path: &Path, exclusive: bool, waiting: &mut dyn FnMut()) -> io::Result<Lock> {
+fn acquire_with(path: &Path, exclusive: bool, wait: &mut dyn FnMut() -> bool) -> io::Result<Lock> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
     use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx};
@@ -138,7 +140,9 @@ pub fn acquire(path: &Path, exclusive: bool, waiting: &mut dyn FnMut()) -> io::R
     match lock(flags | LOCKFILE_FAIL_IMMEDIATELY) {
         Ok(()) => {}
         Err(e) if e.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) => {
-            waiting();
+            if !wait() {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             lock(flags)?;
         }
         Err(e) => return Err(e),
@@ -147,7 +151,7 @@ pub fn acquire(path: &Path, exclusive: bool, waiting: &mut dyn FnMut()) -> io::R
 }
 
 #[cfg(not(any(unix, windows)))]
-pub fn acquire(path: &Path, _exclusive: bool, waiting: &mut dyn FnMut()) -> io::Result<Lock> {
+fn acquire_with(path: &Path, _exclusive: bool, wait: &mut dyn FnMut() -> bool) -> io::Result<Lock> {
     for i in 0.. {
         match super::fs::create_new_private(path) {
             Ok(_) => {
@@ -159,8 +163,8 @@ pub fn acquire(path: &Path, _exclusive: bool, waiting: &mut dyn FnMut()) -> io::
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
-        if i == 0 {
-            waiting();
+        if i == 0 && !wait() {
+            return Err(io::ErrorKind::WouldBlock.into());
         }
         if i == 600 {
             return Err(io::Error::other(format!(
@@ -171,6 +175,32 @@ pub fn acquire(path: &Path, _exclusive: bool, waiting: &mut dyn FnMut()) -> io::
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     unreachable!()
+}
+
+/// Takes the lock at `path`, shared or exclusive, creating the file if
+/// needed. If another process holds it, calls `waiting` once and then
+/// waits for it.
+pub fn acquire(path: &Path, exclusive: bool, waiting: &mut dyn FnMut()) -> io::Result<Lock> {
+    acquire_with(path, exclusive, &mut || {
+        waiting();
+        true
+    })
+}
+
+/// As `lock_vault`, but never waits: `Ok(None)` if another process holds
+/// the lock (a writable mount holds it until it is locked).
+pub fn try_lock_vault(root: &Path, exclusive: bool) -> Result<Option<Lock>, String> {
+    let path = root.join(LOCK_NAME);
+    match acquire_with(&path, exclusive, &mut || false) {
+        Ok(l) => Ok(Some(l)),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(e) if !exclusive && e.kind() == io::ErrorKind::ReadOnlyFilesystem => Ok(Some(Lock {
+            _file: None,
+            #[cfg(not(any(unix, windows)))]
+            remove: None,
+        })),
+        Err(e) => Err(format!("cannot lock the vault: {}", crate::util::io_msg("lock", &path, &e))),
+    }
 }
 
 /// Locks the vault at `root`. A shared (reader) lock on a read-only

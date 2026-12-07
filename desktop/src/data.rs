@@ -159,18 +159,24 @@ impl Drop for Held {
     }
 }
 
+const RUNNING: &str = "Another operation on this vault is still running. Wait for it to finish, then try again.";
+const BUSY: &str = "The vault is in use: it is mounted for writing, or another vault program is changing it. Lock the mount (see Sessions) or wait, then try again.";
+
 fn hold(dir: &Path, exclusive: bool) -> Result<Held, String> {
     let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     {
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
         if held.contains(&key) {
-            return Err("Another operation on this vault is still running. Wait for it to finish, then try again.".into());
+            return Err(RUNNING.into());
         }
         held.push(key.clone());
     }
     // From here `Held` gives the directory back, also when locking fails.
     let mut h = Held { lock: None, dir: key };
-    h.lock = Some(vault::platform::lock::lock_vault(dir, exclusive)?);
+    // Never waited for: a writable mount holds the lock until it is locked,
+    // and an operation that waited would sit at "Working…" with the key in
+    // memory, could not be stopped, and would run whenever the mount ended.
+    h.lock = Some(vault::platform::lock::try_lock_vault(dir, exclusive)?.ok_or(BUSY)?);
     Ok(h)
 }
 
@@ -768,8 +774,13 @@ fn backup_verify(_j: &mut Job, d: &str) -> R {
 fn recover(j: &mut Job, out: Option<&str>) -> R {
     let me = j.me()?;
     let id = vault_id(&j.dir)?;
-    // A shared lock where possible; read-only media have none.
-    let _l = hold(&j.dir, false).ok();
+    // A shared lock where possible; media that cannot be locked have none.
+    // A vault in use is still refused: nothing is read while it changes.
+    let _l = match hold(&j.dir, false) {
+        Ok(l) => Some(l),
+        Err(e) if e == RUNNING || e == BUSY => return Err(e),
+        Err(_) => None,
+    };
     let progress = Arc::clone(&j.progress);
     let scan = v3::lifeboat::scan(&j.dir, id, &me, &mut |n| {
         progress.lock().unwrap_or_else(|e| e.into_inner()).0 = format!("{n} objects read");
@@ -925,6 +936,52 @@ mod tests {
         assert!(cancel.load(Ordering::Relaxed));
         assert!(data.path.is_empty());
         assert!(data.ops.is_empty());
+    }
+
+    /// Stands in for a mount worker: run as a child by the test below, it
+    /// holds the vault lock until its standard input closes.
+    #[test]
+    fn lock_holder() {
+        let Some(d) = std::env::var_os("VAULT_DESKTOP_TEST_HOLD") else {
+            return;
+        };
+        let _l = vault::platform::lock::lock_vault(Path::new(&d), true).unwrap();
+        println!("lock held");
+        let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0u8; 1]);
+    }
+
+    /// A vault locked by another process (a writable mount) is refused at
+    /// once with an explanation, never waited for.
+    #[test]
+    fn a_vault_in_use_elsewhere_is_refused_at_once() {
+        use std::io::BufRead;
+        let d = std::env::temp_dir().join(format!("vault-desktop-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "data::tests::lock_holder", "--nocapture", "--test-threads=1"])
+            .env("VAULT_DESKTOP_TEST_HOLD", &d)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("lock held") {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "the holder ended early");
+        }
+        let start = std::time::Instant::now();
+        for exclusive in [false, true] {
+            let e = hold(&d, exclusive).err().expect("refused");
+            assert!(e.contains("in use"), "{e}");
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        // Nothing was left claimed: once the holder ends, it works.
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        drop(hold(&d, true).unwrap());
+        std::fs::remove_file(d.join(vault::platform::lock::LOCK_NAME)).ok();
+        std::fs::remove_dir(&d).ok();
     }
 
     /// Two operations of this process never hold one vault's lock file
