@@ -38,6 +38,8 @@ A leading
 or
 .B /
 is dropped.
+An archive whose long-name and extended headers for one entry come to
+more than 4 MiB is refused.
 .PP
 The passphrase prompt reads from the terminal, not standard input, so
 it still works with an archive piped in. It waits until the archive starts

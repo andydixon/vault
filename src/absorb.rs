@@ -9,7 +9,56 @@
 use crate::error::{Error, Kind, Result};
 use crate::store::{Catalogue, Sink, Store, StoreSink, VaultName};
 use crate::util::{Instant, clean, join};
+use std::cell::Cell;
 use std::io::{BufRead, Read};
+use std::rc::Rc;
+
+/// The most archive metadata accepted between two entries' data: headers,
+/// GNU long names and PAX records. The tar reader buffers a long name or a
+/// PAX record whole, whatever size its header declares, so without a limit
+/// a small gzip stream could make it allocate gigabytes. Go's archive/tar
+/// refuses any such record over 1 MiB; this allows one of each kind.
+const MAX_METADATA: u64 = 4 << 20;
+
+/// Passes the archive through unchanged, but fails once the reader goes
+/// past `limit` (an offset in the archive). `absorb_into` moves the limit
+/// to the end of each entry's data plus [`MAX_METADATA`], so only what is
+/// read between entries is bounded.
+struct Bounded<R> {
+    inner: R,
+    pos: Rc<Cell<u64>>,
+    limit: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for Bounded<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let room = self.limit.get().saturating_sub(self.pos.get());
+        if room == 0 && !buf.is_empty() {
+            return Err(std::io::Error::other("extension headers are too large"));
+        }
+        let n = buf.len().min(usize::try_from(room).unwrap_or(usize::MAX));
+        let k = self.inner.read(&mut buf[..n])?;
+        self.pos.set(self.pos.get().saturating_add(k as u64));
+        Ok(k)
+    }
+}
+
+/// The bytes an entry's data takes in the archive, before padding: its
+/// size, except for an old-format GNU sparse entry, whose size is that of
+/// the expanded file.
+fn stored_size<R: Read>(entry: &mut tar::Entry<R>) -> u64 {
+    if entry.header().entry_type() != tar::EntryType::GNUSparse {
+        return entry.size();
+    }
+    // As the tar reader: the first PAX "size", else the header's field.
+    let pax = match entry.pax_extensions() {
+        Ok(Some(mut exts)) => exts
+            .find_map(|e| e.ok().filter(|e| e.key_bytes() == b"size"))
+            .and_then(|e| std::str::from_utf8(e.value_bytes()).ok()?.parse().ok()),
+        _ => None,
+    };
+    pax.or_else(|| entry.header().entry_size().ok()).unwrap_or(0)
+}
 
 /// [`absorb_into`] a VAULT 2 store.
 pub fn absorb(store: &Store, cat: &mut Catalogue, input: impl BufRead, dest: &str, report: &mut dyn FnMut(&VaultName, bool)) -> Result<()> {
@@ -27,13 +76,22 @@ pub fn absorb_into(sink: &mut dyn Sink, mut input: impl BufRead, dest: &str, rep
     } else {
         Box::new(input)
     };
-    let mut archive = tar::Archive::new(r);
+    let pos = Rc::new(Cell::new(0u64));
+    let limit = Rc::new(Cell::new(MAX_METADATA));
+    let mut archive = tar::Archive::new(Bounded {
+        inner: r,
+        pos: pos.clone(),
+        limit: limit.clone(),
+    });
     let entries = archive
         .entries()
         .map_err(|e| Error::new(format!("reading archive: {}", crate::util::io_reason(&e))))?;
     let mut n = 0u64;
     for entry in entries {
         let mut entry = entry.map_err(|e| Error::new(format!("reading archive: {}", crate::util::io_reason(&e))))?;
+        // The reader now stands at the start of this entry's data.
+        let end = pos.get().saturating_add(stored_size(&mut entry).saturating_add(511) & !511);
+        limit.set(end.saturating_add(MAX_METADATA));
         let raw = entry.path_bytes().into_owned();
         let shown = String::from_utf8_lossy(&raw).into_owned();
         let kind = entry.header().entry_type();
@@ -289,6 +347,68 @@ mod tests {
         let dir = crate::platform::fs::Dir::open(&d.0).unwrap();
         s.extract(r, &dir, std::ffi::OsStr::new("o")).unwrap();
         assert_eq!(std::fs::read(d.0.join("o")).unwrap(), b"hello world");
+    }
+
+    /// A long-name or PAX entry that declares (and delivers) a huge body
+    /// fails once the limit is reached instead of being buffered; a long
+    /// name of ordinary size after a large file still works.
+    #[test]
+    fn oversized_extension_headers_are_refused() {
+        /// Counts what the archive reader takes from the input.
+        struct Counting<R>(R, Rc<Cell<u64>>);
+        impl<R: Read> Read for Counting<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                self.1.set(self.1.get() + n as u64);
+                Ok(n)
+            }
+        }
+        let (_d, s) = store("absorb-ext");
+        let mut cat = s.catalogue().unwrap();
+        let file = header("f", tar::EntryType::Regular, 3, 0o600, 0);
+        for kind in [tar::EntryType::GNULongName, tar::EntryType::XHeader, tar::EntryType::GNULongLink] {
+            // A real file first, then the hostile header: 64 MiB of zeros.
+            let mut t = file.as_bytes().to_vec();
+            t.extend_from_slice(b"abc");
+            t.resize(1024, 0);
+            t.extend_from_slice(header("x", kind, 64 << 20, 0o600, 0).as_bytes());
+            let taken = Rc::new(Cell::new(0));
+            let input = Counting(t.chain(std::io::repeat(0).take(64 << 20)), taken.clone());
+            let e = absorb(&s, &mut cat, std::io::BufReader::new(input), "", &mut |_, _| {}).unwrap_err();
+            assert_eq!(e.msg, "reading archive: extension headers are too large");
+            assert!(taken.get() < 2 * MAX_METADATA, "read {} bytes of a refused header", taken.get());
+        }
+        // Base-256 sizes are bounded the same way.
+        let mut h = header("x", tar::EntryType::GNULongName, 0, 0o600, 0);
+        h.set_size(1 << 40);
+        h.set_cksum();
+        assert_eq!(h.as_old().size[0], 0x80, "not a base-256 size");
+        let input = h.as_bytes().chain(std::io::repeat(0).take(64 << 20));
+        let e = absorb(&s, &mut cat, std::io::BufReader::new(input), "", &mut |_, _| {}).unwrap_err();
+        assert_eq!(e.msg, "reading archive: extension headers are too large");
+        // Well-formed: a file larger than the limit, then a long name.
+        let long = format!("{}/name", "d".repeat(300));
+        let mut tw = tar::Builder::new(Vec::new());
+        tw.append(
+            &header("big", tar::EntryType::Regular, 5 << 20, 0o600, 0),
+            std::io::repeat(7).take(5 << 20),
+        )
+        .unwrap();
+        // A skipped entry's data does not count as metadata either.
+        tw.append(
+            &header("../skipped", tar::EntryType::Regular, 5 << 20, 0o600, 0),
+            std::io::repeat(7).take(5 << 20),
+        )
+        .unwrap();
+        let mut h = tar::Header::new_gnu();
+        h.set_size(2);
+        h.set_mode(0o600);
+        tw.append_data(&mut h, &long, &b"hi"[..]).unwrap();
+        let t = tw.into_inner().unwrap();
+        let mut added = Vec::new();
+        absorb(&s, &mut cat, &t[..], "", &mut |n, _| added.push(n.to_string())).unwrap();
+        assert_eq!(added, ["big".to_string(), long]);
+        assert_eq!(cat.current("big").unwrap().size, 5 << 20);
     }
 
     #[test]
