@@ -238,7 +238,13 @@ pub fn save(path: &Path, list: &[Enrolled]) -> Result<()> {
     crate::platform::fs::create_private_dir_all(dir).map_err(|e| Error::io("mkdir", dir, &e))?;
     let tmp = path.with_extension("json.tmp");
     let body = serde_json::to_vec_pretty(list).expect("serialisable");
-    std::fs::write(&tmp, body).map_err(|e| Error::io("write", &tmp, &e))?;
+    // Created anew with mode 0600 whatever the umask, so the registry is
+    // private even where its directory is not; a leftover from an
+    // interrupted save is replaced, never written through.
+    let _ = std::fs::remove_file(&tmp);
+    let mut f = crate::platform::fs::create_new_private(&tmp).map_err(|e| Error::io("create", &tmp, &e))?;
+    std::io::Write::write_all(&mut f, &body).map_err(|e| Error::io("write", &tmp, &e))?;
+    drop(f);
     std::fs::rename(&tmp, path).map_err(|e| Error::io("rename", path, &e))
 }
 

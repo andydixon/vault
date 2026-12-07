@@ -49,7 +49,12 @@ impl Settings {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let p = Self::path().ok_or("no home directory")?;
+        self.save_to(&Self::path().ok_or("no home directory")?)
+    }
+
+    /// Writes the file with mode 0600 whatever the umask: it names the
+    /// vault folder, the key file and the mount point.
+    fn save_to(&self, p: &std::path::Path) -> Result<(), String> {
         let dir = p.parent().ok_or("no settings directory")?;
         vault::platform::fs::create_private_dir_all(dir).map_err(|e| e.to_string())?;
         let v = serde_json::json!({
@@ -57,8 +62,13 @@ impl Settings {
             "profile": self.profile, "notifications": self.notifications, "discreet": self.discreet,
         });
         let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&v).expect("json")).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+        // Created anew, so a leftover from an interrupted save (or a link
+        // put in its place) is replaced, never written through.
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = vault::platform::fs::create_new_private(&tmp).map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(&v).expect("json")).map_err(|e| e.to_string())?;
+        drop(f);
+        std::fs::rename(&tmp, p).map_err(|e| e.to_string())
     }
 }
 
@@ -505,6 +515,47 @@ pub fn events(before: &[(PathBuf, Option<u64>)], after: &[(PathBuf, Option<u64>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// desktop.json and devices.json are owner-only whatever the umask,
+    /// also when they replace a file or a leftover that was not.
+    #[cfg(unix)]
+    #[test]
+    fn settings_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        use vault::sentinel::usb;
+        let d = std::env::temp_dir().join(format!("vault-desktop-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (desktop, devices) = (d.join("vault").join("desktop.json"), d.join("vault").join("devices.json"));
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let settings = Settings {
+            vault_dir: "/v".into(),
+            key: "/k".into(),
+            mountpoint: "/m".into(),
+            profile: "standard".into(),
+            notifications: true,
+            discreet: true,
+        };
+        let entry = usb::Enrolled {
+            name: "key".into(),
+            id: "usb:1050:0407:1".into(),
+            description: "a key".into(),
+        };
+        for round in 0..2 {
+            settings.save_to(&desktop).unwrap();
+            usb::save(&devices, std::slice::from_ref(&entry)).unwrap();
+            for p in [&desktop, &devices] {
+                assert_eq!(mode(p), 0o600, "{} (round {round})", p.display());
+                assert!(!p.with_extension("json.tmp").exists());
+                // Next round: an older, readable file and a stale leftover.
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).unwrap();
+                std::fs::write(p.with_extension("json.tmp"), b"stale").unwrap();
+            }
+        }
+        assert_eq!(usb::load(&devices).unwrap().len(), 1);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&desktop).unwrap()).unwrap();
+        assert_eq!(saved["key"], "/k");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn notification_events_are_neutral_when_discreet() {
