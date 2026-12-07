@@ -123,6 +123,9 @@ pub fn request(path: &Path, req: &str, deadline: Duration, max: usize) -> io::Re
 pub use imp::{Listener, Parent};
 
 #[cfg(unix)]
+pub use imp::same_user;
+
+#[cfg(unix)]
 mod imp {
     use super::*;
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -141,7 +144,7 @@ mod imp {
 
         pub(super) fn accept(&self, deadline: Duration) -> io::Result<Conn> {
             let (c, _) = self.0.accept()?;
-            if peer_uid(&c) != Some(rustix::process::getuid().as_raw()) {
+            if !same_user(&c) {
                 return Err(io::ErrorKind::PermissionDenied.into());
             }
             c.set_read_timeout(Some(deadline))?;
@@ -154,6 +157,13 @@ mod imp {
         pub(super) fn request(&self, max: usize) -> Option<String> {
             line(&self.0, max)
         }
+    }
+
+    /// Whether the process at the other end of `c` runs as this user
+    /// (false when that cannot be established). For the mount's control
+    /// socket and the key agent's.
+    pub fn same_user(c: &UnixStream) -> bool {
+        peer_uid(c) == Some(rustix::process::getuid().as_raw())
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -485,5 +495,11 @@ mod tests {
         // An over-long request gets no answer.
         assert_eq!(request(&sock, &"x".repeat(100), Duration::from_secs(2), 64).unwrap_or_default(), "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_peer_of_this_process_is_the_same_user() {
+        let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(same_user(&a) && same_user(&b));
     }
 }

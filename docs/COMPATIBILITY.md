@@ -177,7 +177,9 @@ followed by the first 8 bytes of SHA-256 of the key file's absolute path
 (Go `filepath.Abs`, including its use of `$PWD`) in hex. The directory must
 be the user's own with mode exactly 0700. One request per connection: `g`
 → 34 bytes (u16 BE suite ID, seed); `q` → the agent wipes the key and
-closes. Two-second deadline per request. Tests:
+closes. Two-second deadline per request. The Rust agent also checks that
+the peer is the same user and keeps its deadline on the clock that counts
+time asleep (the Go agent does neither); the wire protocol is unchanged. Tests:
 `tests/cli.rs::agent_*` (Rust client with Go agent and the reverse).
 
 ## 8. What is deliberately not identical
