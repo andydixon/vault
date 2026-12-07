@@ -378,7 +378,7 @@ mod backend {
 }
 
 /// Writes a new key file and creates an empty vault, like `vault genkey`
-/// and `vault init --format 3`. An empty decoy leaves the second slot random.
+/// and `vault init`. An empty decoy leaves the second slot random.
 fn create_vault(dir: &Path, key: &Path, pass: Zeroizing<String>, decoy: Zeroizing<String>) -> Result<String, String> {
     if pass.is_empty() {
         return Err("Choose a passphrase.".into());

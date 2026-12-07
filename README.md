@@ -13,7 +13,7 @@ spread over 256 subfolders (`records/3f/3fa9…`) to keep directories small.
 
 ## VAULT 3
 
-`vault init --format 3` creates a vault in the newer, copy-on-write format:
+`vault init` creates a vault in the newer, copy-on-write format:
 real directories (empty ones too), small writes that rewrite one chunk
 instead of the whole file, snapshots, per-file version history, a
 recycle bin, compression, per-key deduplication, quotas, storage
@@ -21,9 +21,9 @@ statistics, garbage collection, scrubbing, backups (`vault backup`) and a
 recovery tool (`vault recover`, `vault-lifeboat`). Every key still sees
 only its own files, and every object is a padded ciphertext in one opaque
 namespace. `vault upgrade` copies a VAULT 2 vault into a new VAULT 3 vault
-without changing the original. VAULT 2 stays the default for `vault init`
-and remains readable by the Go version; VAULT 3 is not (old programs
-refuse it). The format and its trade-offs are documented in
+without changing the original. `vault init --format 2` still creates a
+VAULT 2 vault, which the Go version also reads; VAULT 3 is not readable by
+old programs (they refuse it). The format and its trade-offs are documented in
 `docs/VAULT3_FORMAT.md`, `docs/CRYPTOGRAPHIC_DESIGN.md` and
 `docs/INFORMATION_LEAKAGE.md`; it has had no independent review yet.
 

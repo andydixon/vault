@@ -37,7 +37,7 @@ const V3_ONLY: &[&str] = &["snapshot", "history", "trash", "gc", "scrub", "setti
 /// leaves it to the VAULT 2 code.
 pub(super) fn dispatch(cmd: &str, pos: &[String], ctx: &mut Ctx) -> Result<Option<i32>> {
     match cmd {
-        "init" if ctx.flags.format.is_some() => return init(ctx).map(Some),
+        "init" => return init(pos, ctx).map(Some),
         "info" => return info(ctx).map(Some),
         "capabilities" => return capabilities(ctx).map(Some),
         "backup" => return backup(pos, ctx).map(Some),
@@ -148,22 +148,36 @@ fn settings_from_flags(ctx: &Ctx, base: Settings) -> Result<Settings> {
     Ok(s)
 }
 
-fn init(ctx: &mut Ctx) -> Result<i32> {
+fn init(pos: &[String], ctx: &mut Ctx) -> Result<i32> {
     let dir = ctx.vault_dir()?;
+    if !pos.is_empty() {
+        crate::bail!("wrong number of arguments for init\n{}", super::USAGE_HINT);
+    }
+    // VAULT 3 unless asked otherwise; VAULT 2 is what the Go version reads.
     match ctx.flags.format.as_deref() {
         Some("2") => {
+            for (given, flag) in [
+                (ctx.flags.chunk.is_some(), "--chunk"),
+                (ctx.flags.compress.is_some(), "--compress"),
+                (ctx.flags.profile.is_some(), "--profile"),
+            ] {
+                if given {
+                    crate::bail!("{flag} needs a VAULT 3 vault; leave out --format 2");
+                }
+            }
             let size = util::parse_size(ctx.flags.filler.as_deref().unwrap_or("0"), crate::store::FILE_LIMIT)?;
             crate::store::Store::init(&dir, size, ctx.pool()?)?;
             say!("vault created at {} (VAULT 2)", dir.display());
             return Ok(0);
         }
-        Some("3") => {}
+        Some("3") | None => {}
         _ => crate::bail!("--format must be 2 or 3"),
     }
     let size = util::parse_size(ctx.flags.filler.as_deref().unwrap_or("0"), crate::store::FILE_LIMIT)?;
     let base = match ctx.flags.profile.as_deref() {
         Some("hardened" | "maximum") => Settings::hardened(),
-        _ => Settings::default(),
+        Some("standard") | None => Settings::default(),
+        Some(_) => crate::bail!("--profile must be standard, hardened or maximum"),
     };
     let s = settings_from_flags(ctx, base)?;
     let id = v3::init(&dir, size)?;

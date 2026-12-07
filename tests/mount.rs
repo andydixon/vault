@@ -17,7 +17,7 @@ struct Env {
 
 impl Env {
     fn new(tag: &str) -> Env {
-        Env::with(tag, &["init", "--filler", "0"])
+        Env::with(tag, &["init", "--format", "2", "--filler", "0"])
     }
 
     fn with(tag: &str, init: &[&str]) -> Env {

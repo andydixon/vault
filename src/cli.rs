@@ -88,8 +88,11 @@ pub const USAGE: &str = "Usage:
     vault devices remove NAME       forget an enrolled device
     vault doctor [--json] [--bundle FILE]  what this system protects, and
                                     a support bundle to inspect and save
-    vault init --format 3 [--chunk 256K|1M|4M] [--compress off|fast|balanced|maximum]
-                                    create a VAULT 3 vault (see below)
+    vault init [--chunk 256K|1M|4M] [--compress off|fast|balanced|maximum]
+               [--profile standard|hardened|maximum]
+                                    VAULT 3 (the default) with other settings
+    vault init --format 2           a VAULT 2 vault, which the Go version
+                                    also reads
 
 VAULT 3 (vault info shows a vault's format):
     vault info [--json]             format, vault ID and size (no key needed)
@@ -716,13 +719,6 @@ fn run(cmd: &str, args: &[String]) -> Result<i32> {
             // One left from an old key at this path would serve it.
             agent::stop(&key);
             say!("key written to {}", key.display());
-        }
-        "init" => {
-            want(0, 0)?;
-            let size = util::parse_size(ctx.flags.filler.as_deref().unwrap_or("0"), FILE_LIMIT)?;
-            let dir = ctx.vault_dir()?;
-            Store::init(&dir, size, ctx.pool()?)?;
-            say!("vault created at {}", dir.display());
         }
         "add" | "migrate" => {
             want(1, 2)?;
