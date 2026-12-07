@@ -18,6 +18,8 @@ corrupt or unreadable with the files it affects.
 .B vault verify
 does the same on VAULT 3. Nothing is repaired; see
 .BR vault\-recover (1).
+A damaged or missing root slot is reported as a problem too: the vault is
+then running from its other slot, and the newest commit may be lost.
 .SH OPTIONS
 .TP
 .B \-\-metadata

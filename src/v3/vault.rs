@@ -37,6 +37,8 @@ const KEY_MAGIC: &[u8] = b"VAULT3-KEY\x01";
 /// Dirty chunk bytes kept in memory before they are written early.
 const DIRTY_LIMIT: usize = 64 << 20;
 const PAGE_CACHE: usize = 512;
+/// Directory levels walked towards the root before giving up.
+const MAX_DEPTH: usize = 4096;
 
 fn err(kind: Kind, msg: impl Into<String>) -> Error {
     Error::new(msg).with_kind(kind)
@@ -496,6 +498,9 @@ struct State {
     /// Whether anything changed since the last commit.
     changed: bool,
     key_written: bool,
+    /// Which of the two key record copies are absent; the next commit
+    /// writes them.
+    key_missing: [bool; 2],
 }
 
 pub struct Vault {
@@ -509,6 +514,8 @@ pub struct Vault {
     state: Mutex<State>,
     pub gate: Arc<Gate>,
     pub read_only: bool,
+    /// A root slot was damaged or missing when this view was opened.
+    slot_damaged: bool,
     /// The last chunks decrypted, by object ID (objects never change, so
     /// an entry cannot go stale): sequential reads smaller than a chunk
     /// decrypt it once.
@@ -549,12 +556,13 @@ impl Vault {
             None if view.is_some() => return Err(err(Kind::NotFound, "this key has no data in the vault")),
             None => (SecretArray::from_slice(&crate::rng::os().array::<32>()).expect("32 bytes"), false),
         };
+        let key_missing = [0, 1].map(|i| !objs.exists(&crypto::locator(&k_loc, &key_label(i))));
         let keys = Arc::new(Keys::derive(vault_id, &k_id));
         let read_only = view.is_some();
-        let root = match view {
-            Some(r) => Some(r),
+        let (root, slot_damaged) = match view {
+            Some(r) => (Some(r), false),
             None if key_written => read_root(&objs, &keys, &k_loc)?,
-            None => None,
+            None => (None, false),
         };
         let fresh = root.is_none();
         let root = match root {
@@ -590,10 +598,12 @@ impl Vault {
                 touched: HashSet::new(),
                 changed: false,
                 key_written,
+                key_missing,
             }),
             gate: Arc::new(Gate::default()),
             chunks: Mutex::new(Default::default()),
             read_only,
+            slot_damaged,
         };
         if fresh {
             let mut st = v.lock()?;
@@ -629,6 +639,16 @@ impl Vault {
     /// Whether this identity has a key record here (has ever committed).
     pub fn exists(&self) -> bool {
         self.lock().map(|s| s.key_written).unwrap_or(false)
+    }
+
+    /// Whether one of this identity's two root slots was damaged or
+    /// missing when the vault was opened. The other slot was used, so the
+    /// newest commit may be lost: its pages and chunks are then
+    /// unreferenced, and only `vault recover` can still rebuild from them.
+    /// Stays true for the life of this view, although the next commit
+    /// overwrites the damaged slot.
+    pub fn root_slot_damaged(&self) -> bool {
+        self.slot_damaged
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, State>> {
@@ -778,7 +798,7 @@ impl Vault {
 
     fn path_in(&self, st: &State, mut ino: u64) -> Result<String> {
         let mut parts = Vec::new();
-        for _ in 0..4096 {
+        for _ in 0..=MAX_DEPTH {
             if ino == ROOT_INO {
                 parts.reverse();
                 return Ok(format!("/{}", parts.join("/")));
@@ -962,12 +982,15 @@ impl Vault {
         if i.k == NodeKind::Dir {
             // Not into itself or below it.
             let mut p = np;
-            for _ in 0..4096 {
+            let mut levels = 0;
+            while p != ROOT_INO {
                 if p == ino {
                     return Err(err(Kind::Invalid, "cannot move a directory into itself"));
                 }
-                if p == ROOT_INO {
-                    break;
+                // Too deep to prove the move makes no loop: refuse it.
+                levels += 1;
+                if levels > MAX_DEPTH {
+                    return Err(err(Kind::Invalid, "cannot move a directory more than 4096 levels deep"));
                 }
                 p = self.inode(&st, p)?.parent;
             }
@@ -1563,7 +1586,7 @@ impl Vault {
         st.changed = false;
         // Settings and counters come back from disk.
         if st.key_written
-            && let Some(r) = read_root(&self.objs, &self.keys, &self.k_loc)?
+            && let Some(r) = read_root(&self.objs, &self.keys, &self.k_loc)?.0
         {
             st.tree = Tree::at(r.tree.as_deref().map(parse_id).transpose()?);
             st.base_gen = r.generation;
@@ -1588,9 +1611,10 @@ impl Vault {
         }
         let tree_root = st.tree.flush(&self.pages, generation)?;
         st.root.stats.physical += self.pages.written.swap(0, Ordering::Relaxed);
-        // 2. The key record, the first time.
-        if !st.key_written {
-            self.write_key_record()?;
+        // 2. The key record, the first time; later, a copy that an
+        // interrupted first commit (or anything else) left absent.
+        if st.key_missing.contains(&true) {
+            self.write_key_record(&mut st)?;
         }
         // 3. Every new object durable before the root names it.
         self.objs.sync()?;
@@ -1615,7 +1639,7 @@ impl Vault {
             .expect("root fits a bucket");
         // 4. Conflict check and publication behind the session gate.
         if st.key_written {
-            let on_disk = read_root(&self.objs, &self.keys, &self.k_loc)?.map(|r| r.generation).unwrap_or(0);
+            let on_disk = read_root(&self.objs, &self.keys, &self.k_loc)?.0.map_or(0, |r| r.generation);
             if on_disk != st.base_gen {
                 return Err(err(Kind::Conflict, "another process changed this vault; changes were not saved"));
             }
@@ -1637,30 +1661,50 @@ impl Vault {
         Ok(generation)
     }
 
-    fn write_key_record(&self) -> Result<()> {
-        let mut plain = SecretVec::with_capacity(KEY_MAGIC.len() + 40);
-        plain.extend_within_capacity(KEY_MAGIC);
-        plain.extend_within_capacity(self.k_id.expose());
-        plain.extend_within_capacity(&now_ns().to_le_bytes());
-        let mut rng = crate::rng::os();
-        let mut ct = Vec::new();
-        fury::encrypt_to(&mut ct, &self.recipient, plain.expose(), &mut rng);
-        let mut file = vec![0u8; KEY_RECORD];
-        rng.fill(&mut file);
-        if ct.len() + 4 > KEY_RECORD {
-            return Err(Error::new("key record too large"));
-        }
-        file[..4].copy_from_slice(&(ct.len() as u32).to_le_bytes());
-        file[4..4 + ct.len()].copy_from_slice(&ct);
+    /// Writes the key record copies that are absent. Both copies hold the
+    /// same bytes: when one exists (the one this view was opened with, or
+    /// one an earlier attempt of this commit wrote), the other is made
+    /// from it.
+    fn write_key_record(&self, st: &mut State) -> Result<()> {
+        let id = |i: usize| crypto::locator(&self.k_loc, &key_label(i as u8));
+        let file = match st.key_missing.iter().position(|missing| !missing) {
+            Some(have) => {
+                let file = self.objs.read(&id(have))?;
+                if file.len() != KEY_RECORD {
+                    return Err(err(Kind::Corrupt, "this identity's key record is damaged (vault recover can help)"));
+                }
+                file
+            }
+            None => {
+                let mut plain = SecretVec::with_capacity(KEY_MAGIC.len() + 40);
+                plain.extend_within_capacity(KEY_MAGIC);
+                plain.extend_within_capacity(self.k_id.expose());
+                plain.extend_within_capacity(&now_ns().to_le_bytes());
+                let mut rng = crate::rng::os();
+                let mut ct = Vec::new();
+                fury::encrypt_to(&mut ct, &self.recipient, plain.expose(), &mut rng);
+                let mut file = vec![0u8; KEY_RECORD];
+                rng.fill(&mut file);
+                if ct.len() + 4 > KEY_RECORD {
+                    return Err(Error::new("key record too large"));
+                }
+                file[..4].copy_from_slice(&(ct.len() as u32).to_le_bytes());
+                file[4..4 + ct.len()].copy_from_slice(&ct);
+                file
+            }
+        };
         for i in 0..2 {
-            self.objs.create(&crypto::locator(&self.k_loc, &key_label(i)), &file)?;
+            if st.key_missing[i] {
+                self.objs.create(&id(i), &file)?;
+                st.key_missing[i] = false;
+            }
         }
         Ok(())
     }
 
     /// Every object this identity's committed state references: key
     /// records, root slots, pages and chunks, from the live tree,
-    /// versions, the recycle bin and every snapshot.
+    /// versions, the recycle bin and every snapshot that still exists.
     pub fn reachable(&self) -> Result<HashSet<Id>> {
         let (mut pages, mut chunks) = (HashSet::new(), HashSet::new());
         self.walk(&mut pages, &mut chunks)?;
@@ -1680,10 +1724,14 @@ impl Vault {
 
     fn walk(&self, seen: &mut HashSet<Id>, chunks: &mut HashSet<Id>) -> Result<()> {
         let st = self.lock()?;
-        let mut trees = vec![st.root.tree.clone()];
+        // Snapshots are followed from the committed tree only. A
+        // snapshot's own tree also lists the snapshots that existed when
+        // it was taken; following those would keep a deleted snapshot's
+        // data for as long as any later snapshot exists.
+        let mut trees = vec![(st.root.tree.clone(), true)];
         drop(st);
         let mut done_trees = HashSet::new();
-        while let Some(t) = trees.pop() {
+        while let Some((t, live)) = trees.pop() {
             let Some(t) = t else { continue };
             if !done_trees.insert(t.clone()) {
                 continue;
@@ -1703,11 +1751,10 @@ impl Vault {
                             .map
                     }
                     Some(b's') => {
-                        trees.push(
-                            serde_json::from_slice::<Snapshot>(&v)
-                                .map_err(|_| err(Kind::Corrupt, "a snapshot is malformed"))?
-                                .tree,
-                        );
+                        if live {
+                            let s: Snapshot = serde_json::from_slice(&v).map_err(|_| err(Kind::Corrupt, "a snapshot is malformed"))?;
+                            trees.push((s.tree, false));
+                        }
                         continue;
                     }
                     _ => continue,
@@ -1784,15 +1831,21 @@ pub(crate) fn read_key_record(objs: &Objects, k_loc: &SecretArray<32>, identity:
     Ok(None)
 }
 
-/// The newer valid root slot.
-pub(crate) fn read_root(objs: &Objects, keys: &Keys, k_loc: &SecretArray<32>) -> Result<Option<Root>> {
+/// The newer valid root slot, and whether the other slot is damaged (it
+/// does not authenticate or decode, or it is missing although two commits
+/// have been made). Which root is chosen does not depend on that.
+pub(crate) fn read_root(objs: &Objects, keys: &Keys, k_loc: &SecretArray<32>) -> Result<(Option<Root>, bool)> {
     let mut best: Option<Root> = None;
     let mut damaged = false;
+    let mut absent = false;
     for slot in 0..2u64 {
         let id = crypto::locator(k_loc, &root_label(slot));
         let file = match objs.read(&id) {
             Ok(f) => f,
-            Err(_) if !objs.exists(&id) => continue,
+            Err(_) if !objs.exists(&id) => {
+                absent = true;
+                continue;
+            }
             Err(e) => return Err(e),
         };
         let mut out = SecretVec::with_capacity(file.len().min(MAX_OBJECT));
@@ -1819,7 +1872,9 @@ pub(crate) fn read_root(objs: &Objects, keys: &Keys, k_loc: &SecretArray<32>) ->
     if best.is_none() && damaged {
         return Err(err(Kind::Corrupt, "both root slots are damaged (vault recover can help)"));
     }
-    Ok(best)
+    // From the second commit on both slots exist.
+    damaged |= absent && best.as_ref().is_some_and(|r| r.generation >= 2);
+    Ok((best, damaged))
 }
 
 #[cfg(test)]

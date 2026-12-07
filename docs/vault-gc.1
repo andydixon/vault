@@ -11,6 +11,12 @@ versions, the bin, snapshots) and deletes the objects that carry this
 key's ownership tag but are not referenced, plus leftover temporary
 files. Objects of other keys, filler and the legacy layer are never
 touched. Safe to interrupt; a later run finishes the job.
+.PP
+If one of the key's two root slots is damaged or missing, nothing is
+removed and the command fails: the newest commit may be lost, and its
+data, which would look unreferenced, is what
+.B vault recover
+rebuilds from. The next change to the vault rewrites the slot.
 .B \-\-dry\-run
 reports without deleting. This command needs a VAULT 3 vault; on VAULT 2 it fails and suggests
 .BR "vault upgrade" .

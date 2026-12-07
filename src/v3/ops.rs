@@ -449,11 +449,21 @@ pub struct GcReport {
 /// ownership tag and that nothing (live tree, versions, bin, snapshots)
 /// references. Other identities' objects, filler and `legacy/` are never
 /// touched. Safe to interrupt: an unreferenced object is never needed.
+///
+/// Refuses while a root slot is damaged: the vault then runs from the
+/// other slot, the lost commit's pages and chunks look unreferenced, and
+/// they are all `vault recover` could rebuild that commit from.
 pub fn gc(v: &Vault, dry_run: bool, batch: usize, cancel: &AtomicBool, progress: &mut dyn FnMut(&GcReport)) -> Result<GcReport> {
     let mut rep = GcReport {
         dry_run,
         ..GcReport::default()
     };
+    if v.root_slot_damaged() {
+        return Err(err(
+            Kind::Corrupt,
+            format!("{ROOT_SLOT_DAMAGED}; nothing was removed: {ROOT_SLOT_ADVICE}"),
+        ));
+    }
     v.commit()?;
     let st = v.settings()?;
     let now = now_ns();
@@ -526,6 +536,15 @@ pub fn gc(v: &Vault, dry_run: bool, batch: usize, cancel: &AtomicBool, progress:
         }
         pending.push((id, size));
     }
+    // One more commit before anything is removed: it puts the tree just
+    // marked into the other root slot too. Until now that slot held the
+    // previous commit, whose pages are about to go; were the newer slot
+    // lost during or after the sweep, the vault would fall back to a root
+    // naming deleted pages. (The tree is unchanged, so `reachable` holds.)
+    if !dry_run && !pending.is_empty() {
+        v.adjust_stats(|_| {})?;
+        v.commit()?;
+    }
     for group in pending.chunks(batch.max(1)) {
         if cancel.load(Ordering::SeqCst) {
             rep.cancelled = true;
@@ -550,6 +569,11 @@ pub fn gc(v: &Vault, dry_run: bool, batch: usize, cancel: &AtomicBool, progress:
     }
     Ok(rep)
 }
+
+/// What `verify`, `scrub` and `gc` say about a damaged root slot.
+pub const ROOT_SLOT_DAMAGED: &str = "a root slot is damaged or missing, so the newest commit may be lost";
+pub const ROOT_SLOT_ADVICE: &str =
+    "vault recover can rebuild from what is left of it, and vault gc would delete that (the next change to the vault overwrites the slot)";
 
 // ---------------------------------------------------------------- scrubbing
 
@@ -604,6 +628,14 @@ pub fn scrub(
 ) -> Result<ScrubReport> {
     let mut rep = ScrubReport::default();
     let start = std::time::Instant::now();
+    if v.root_slot_damaged() {
+        rep.problems.push(Problem {
+            class: Damage::Corrupt,
+            object: String::new(),
+            what: format!("{ROOT_SLOT_DAMAGED}; {ROOT_SLOT_ADVICE}"),
+            paths: vec![],
+        });
+    }
     let mut pages = HashSet::new();
     if let Err(e) = v.pages_of(&mut pages) {
         rep.problems.push(Problem {

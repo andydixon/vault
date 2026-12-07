@@ -396,3 +396,148 @@ fn storage_host_sees_only_padded_epoch_ciphertext() {
     top.sort();
     assert_eq!(top, [".vault", "objects"]);
 }
+
+/// O-09(a): the fallback itself is unchanged, but it is no longer silent.
+#[test]
+fn a_damaged_or_missing_root_slot_is_reported() {
+    let (_d, dir, vid) = fresh("v3-slot-report");
+    let me = ident();
+    let v = Vault::open(&dir, vid, &me, None).unwrap();
+    v.mkdir(ROOT_INO, "one", 0o700).unwrap();
+    v.commit().unwrap();
+    // After one commit the other slot has never existed: not damage.
+    assert!(!Vault::open(&dir, vid, &me, None).unwrap().root_slot_damaged());
+    v.mkdir(ROOT_INO, "two", 0o700).unwrap();
+    v.commit().unwrap();
+    v.mkdir(ROOT_INO, "three", 0o700).unwrap();
+    assert_eq!(v.commit().unwrap(), 3);
+    assert!(!v.root_slot_damaged());
+    assert!(!Vault::open(&dir, vid, &me, None).unwrap().root_slot_damaged());
+    let k_loc = crypto::locator_key(&vid, me.seed());
+    let newer = v.objs.path(&crypto::locator(&k_loc, "root/1"));
+    let good = std::fs::read(&newer).unwrap();
+    let mut bad = good.clone();
+    bad[200] ^= 1;
+    std::fs::write(&newer, &bad).unwrap();
+    let w = Vault::open(&dir, vid, &me, None).unwrap();
+    assert_eq!(w.root().unwrap().generation, 2, "the choice of root is as before");
+    assert!(w.root_slot_damaged());
+    std::fs::remove_file(&newer).unwrap();
+    let w = Vault::open(&dir, vid, &me, None).unwrap();
+    assert_eq!(w.root().unwrap().generation, 2);
+    assert!(w.root_slot_damaged(), "a slot that must exist is missing");
+    // The older slot damaged instead: the newest commit is in use, and the
+    // loss of the fallback is still worth saying.
+    std::fs::write(&newer, &good).unwrap();
+    let older = v.objs.path(&crypto::locator(&k_loc, "root/0"));
+    let mut b = std::fs::read(&older).unwrap();
+    b[200] ^= 1;
+    std::fs::write(&older, &b).unwrap();
+    let w = Vault::open(&dir, vid, &me, None).unwrap();
+    assert_eq!(w.root().unwrap().generation, 3);
+    assert!(w.root_slot_damaged());
+    // The next commit rewrites the damaged slot.
+    w.mkdir(ROOT_INO, "four", 0o700).unwrap();
+    assert_eq!(w.commit().unwrap(), 4);
+    assert!(!Vault::open(&dir, vid, &me, None).unwrap().root_slot_damaged());
+}
+
+/// O-09(e): a key record left with one copy (a first commit interrupted
+/// between the two, or a copy lost later) gets its second copy back at
+/// the next commit, byte for byte.
+#[test]
+fn a_missing_key_record_copy_is_written_again() {
+    let (_d, dir, vid) = fresh("v3-keycopy");
+    let me = ident();
+    let k_loc = crypto::locator_key(&vid, me.seed());
+    let v = Vault::open(&dir, vid, &me, None).unwrap();
+    let key = |i: u8| v.objs.path(&crypto::locator(&k_loc, &key_label(i)));
+    v.mkdir(ROOT_INO, "one", 0o700).unwrap();
+    v.commit().unwrap();
+    assert_eq!(std::fs::read(key(0)).unwrap(), std::fs::read(key(1)).unwrap());
+    // As an interrupted first commit leaves it: one copy, no root.
+    std::fs::remove_file(key(1)).unwrap();
+    for slot in 0..2 {
+        let _ = std::fs::remove_file(v.objs.path(&crypto::locator(&k_loc, &root_label(slot))));
+    }
+    let w = Vault::open(&dir, vid, &me, None).unwrap();
+    assert!(w.exists() && w.resolve("one").is_err(), "the key record alone: an empty vault");
+    assert!(!key(1).exists(), "opening writes nothing");
+    w.mkdir(ROOT_INO, "again", 0o700).unwrap();
+    w.commit().unwrap();
+    assert_eq!(std::fs::read(key(0)).unwrap(), std::fs::read(key(1)).unwrap());
+    // Either copy alone opens the vault, and the other comes back.
+    for lost in [0, 1] {
+        std::fs::remove_file(key(lost)).unwrap();
+        let w = Vault::open(&dir, vid, &me, None).unwrap();
+        assert!(w.resolve("again").is_ok());
+        w.mkdir(ROOT_INO, &format!("after-{lost}"), 0o700).unwrap();
+        w.commit().unwrap();
+        assert_eq!(std::fs::read(key(0)).unwrap(), std::fs::read(key(1)).unwrap());
+    }
+    // A commit that changes nothing else does not touch them.
+    let w = Vault::open(&dir, vid, &me, None).unwrap();
+    assert_eq!(w.commit().unwrap(), w.root().unwrap().generation);
+}
+
+/// O-09(f): beyond the depth the loop check can walk, a directory move
+/// is refused; it used to be allowed unchecked, which could make a loop.
+#[test]
+fn rename_refuses_what_it_cannot_prove_loop_free() {
+    let (_d, dir, vid) = fresh("v3-deep");
+    let me = ident();
+    let v = Vault::open(&dir, vid, &me, None).unwrap();
+    let top = v.mkdir(ROOT_INO, "top", 0o700).unwrap();
+    let mut deepest = top;
+    let mut at_limit = top;
+    for level in 1..MAX_DEPTH + 4 {
+        deepest = v.mkdir(deepest, "d", 0o700).unwrap();
+        if level == MAX_DEPTH - 1 {
+            at_limit = deepest;
+        }
+    }
+    // `top` into its own descendant, more than 4096 levels down.
+    let e = v.rename(ROOT_INO, "top", deepest, "loop", false).unwrap_err();
+    assert_eq!(e.kind, Kind::Invalid);
+    assert!(e.msg.contains("4096 levels"), "{e}");
+    assert_eq!(v.lookup(ROOT_INO, "top").unwrap(), Some(top), "nothing moved");
+    // An unrelated directory is refused there too, and allowed at the limit.
+    v.mkdir(ROOT_INO, "other", 0o700).unwrap();
+    assert_eq!(v.rename(ROOT_INO, "other", deepest, "o", false).unwrap_err().kind, Kind::Invalid);
+    v.rename(ROOT_INO, "other", at_limit, "o", false).unwrap();
+    // Files cannot make a loop and still move anywhere.
+    v.create(ROOT_INO, "f", 0o600).unwrap();
+    v.rename(ROOT_INO, "f", deepest, "f", false).unwrap();
+}
+
+/// O-09(g): a symlink or FIFO planted where an object belongs is refused,
+/// at once, instead of being followed or waited on.
+#[cfg(unix)]
+#[test]
+fn planted_objects_are_refused() {
+    let (d, dir, vid) = fresh("v3-planted");
+    let me = ident();
+    let v = Vault::open(&dir, vid, &me, None).unwrap();
+    let f = v.create(ROOT_INO, "f", 0o600).unwrap();
+    v.write(f, 0, b"content").unwrap();
+    v.commit().unwrap();
+    let chunk = v.map_entries(&v.inode_of(f).unwrap().map).unwrap()[0].1.clone();
+    let path = v.objs.path(&parse_id(&chunk.o).unwrap());
+    let moved = d.0.join("moved");
+    std::fs::rename(&path, &moved).unwrap();
+    let mut buf = SecretVec::with_capacity(v.settings().unwrap().chunk_data());
+    std::os::unix::fs::symlink(&moved, &path).unwrap();
+    let e = v.load_chunk(&chunk, &mut buf).unwrap_err();
+    assert!(e.msg.contains("not a regular file"), "{e}");
+    std::fs::remove_file(&path).unwrap();
+    crate::testutil::fifo(&path);
+    let e = v.load_chunk(&chunk, &mut buf).unwrap_err();
+    assert!(e.msg.contains("not a regular file"), "{e}");
+    assert!(v.objs.read_prefix(&parse_id(&chunk.o).unwrap(), 8).is_err());
+    // A FIFO as a root slot: opening fails, it does not hang.
+    let k_loc = crypto::locator_key(&vid, me.seed());
+    let slot = v.objs.path(&crypto::locator(&k_loc, "root/1"));
+    std::fs::remove_file(&slot).unwrap();
+    crate::testutil::fifo(&slot);
+    assert!(Vault::open(&dir, vid, &me, None).is_err());
+}
