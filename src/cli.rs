@@ -1220,21 +1220,18 @@ mod mounts {
 
     pub fn unmount(mnt: Option<&Path>, emergency: bool) -> Result<()> {
         let req = if emergency { "emergency" } else { "lock" };
-        let targets: Vec<PathBuf> = match mnt {
-            Some(m) => vec![m.to_path_buf()],
-            None => mount::list()?.into_iter().map(|s| s.mountpoint).collect(),
-        };
-        if mnt.is_some() {
-            answer(mount::control(&targets[0], req)?)?;
-            say!("unmounted {}", targets[0].display());
+        if let Some(m) = mnt {
+            answer(mount::control(m, req)?)?;
+            say!("unmounted {}", m.display());
             return Ok(());
         }
+        // Every live worker, including one that cannot describe itself.
         let mut ok = true;
-        for m in targets {
-            match mount::control(&m, req).and_then(answer) {
-                Ok(_) => say!("unmounted {}", m.display()),
+        for (name, r) in mount::lock_all(emergency)? {
+            match r {
+                Ok(()) => say!("unmounted {name}"),
                 Err(e) => {
-                    say!("vault: {}: {e}", m.display());
+                    say!("vault: {name}: {e}");
                     ok = false;
                 }
             }
