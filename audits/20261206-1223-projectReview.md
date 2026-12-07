@@ -22,10 +22,11 @@ Most important issues found and fixed:
   process holding the key, on Macs without `libfuse3`.
 
 Twenty-five findings were fixed in nine commits on branch `review/20261206-hardening`; all checks pass.
-Twenty-one findings remain open (section 6). The most important open ones are the mount worker not
-noticing an external unmount (O-01), `lock --all` able to skip a mount and still report success
-(O-02, O-04), desktop operations hanging invisibly on a mounted vault (O-03), and CI never building the
-desktop crate (O-12).
+In a follow-up on 2026-12-07 three of the open findings were addressed in two further commits: the
+mount worker not noticing an external unmount (O-01), and `lock --all` and the desktop's "Lock all"
+able to skip a mount and still report success (O-02, O-04). O-01 has a test that only runs on Linux
+and has not been run. Eighteen findings remain open (section 6). The most important are desktop
+operations hanging invisibly on a mounted vault (O-03) and CI never building the desktop crate (O-12).
 
 Residual risk is concentrated in code that could not be exercised here: real FUSE mounts (the macOS
 mount test fails in this environment before and after the changes; Linux was not available), all
@@ -120,10 +121,10 @@ reproduced or proved by a test; high = full path read; medium = plausible, not e
 | F-23 | build script | Low | P3 | confirmed | `build.sh`, `.gitignore` | fixed `9b1369f` |
 | F-24 | hardening | Low | P3 | measured | `Cargo.toml` | fixed `81d9fca` |
 | F-25 | documentation | n/a | P3 | high | `docs/` | fixed `ba6730e` |
-| O-01 | mount lifecycle | Medium | P1 | high | `src/mount.rs` | open |
-| O-02 | lock reliability | Medium | P1 | high | `src/mount.rs`, `src/platform/ipc.rs` | open |
+| O-01 | mount lifecycle | Medium | P1 | high | `src/mount.rs` | changed `9183d22`, not verified (needs Linux) |
+| O-02 | lock reliability | Medium | P1 | high | `src/mount.rs`, `src/cli.rs` | fixed `9183d22` |
 | O-03 | desktop UX | n/a | P1 | high | `desktop/src/data.rs` | open |
-| O-04 | desktop lock feedback | Medium | P1 | high | `desktop/src/main.rs` | open |
+| O-04 | desktop lock feedback | Medium | P1 | high | `desktop/src/main.rs` | fixed `ffd0466` (one part kept, see text) |
 | O-05 | denial of service | Low | P2 | high | `src/absorb.rs` | open |
 | O-06 | monitors fail open | Low–Medium | P2 | high / medium | `src/sentinel/` | open |
 | O-07 | backup concurrency | n/a | P2 | high | `src/backup.rs` | open |
@@ -282,11 +283,28 @@ eject, the worker keeps the root key and plaintext cache in memory, holds the va
 then fails with "files are open in the mount". Fix: at the top of the loop, if the thread is finished,
 run the clean-lock tail. Not fixed because it cannot be tested here.
 
+*Follow-up, 2026-12-07 (`9183d22`): changed, not verified.* The loop now checks the filesystem thread
+each pass (at most a second apart) and, if it has ended, revokes the session, clears the cache, removes
+the endpoint, disarms the watchdog, releases the vault lock and logs "mount ended: unmounted from
+outside". A new test, `outside_unmount_ends_the_worker` in `tests/mount.rs`, covers it through
+`fusermount3 -u`, but that file is Linux-only: it was neither compiled nor run here. The change itself
+compiles and the rest of the suite passes on macOS. Treat as open until the Linux run.
+
 **O-02 `status` reply truncated at 512 bytes.** `mount.rs:1051-1063`, `platform/ipc.rs:178`. Fixed
 fields come to about 370 bytes, so a mount path over roughly 130 bytes makes the reply unparsable;
 `mount::list()` then drops the mount and `vault lock --all [--emergency]` skips it while exiting 0.
 Fix: a larger limit for status replies on both sides, and have `lock --all` treat an unparsable live
 endpoint as an error. Protocol change: needs the Linux mount tests.
+
+*Follow-up, 2026-12-07 (`9183d22`): fixed.* Clients now read up to 16 KiB of reply (`mount::REPLY`);
+requests stay at 512 bytes and the worker's side is unchanged, so no wire format changed. A new worker
+with an old client still truncates as before. `vault unmount --all` goes through the new
+`mount::lock_all`, which asks every control endpoint itself: a stale socket is skipped, a worker that
+cannot describe itself is still locked and named by its endpoint, and one that refuses or does not
+answer makes the command fail. Verified with two unit tests against stand-in workers on real sockets
+(`a_long_mount_point_still_reports_its_status`, `lock_all_asks_every_worker_and_reports_failures`); not
+run against a real mount. A stuck worker now costs up to 12 seconds before the next one is locked
+(2 for its name, 10 for the lock), where before it cost 10 and was then ignored.
 
 **O-03 Desktop operations on a mounted vault hang without explanation.** `data.rs` uses the blocking
 lock; a writable mount holds it exclusively. The operation shows "Working…" with the unlocked identity
@@ -299,6 +317,14 @@ iterates `mount::list()`, which drops unresponsive helpers and swallows errors; 
 (`main.rs:754-762`), losing its result, and clicking Lock clears the operations list before the lock
 is known to have worked (`main.rs:1142-1147`). Fix: iterate control endpoints directly, count
 failures, and give these two actions their own channel.
+
+*Follow-up, 2026-12-07 (`ffd0466`): fixed, except one part kept on purpose.* "Lock all" and the
+shortcut and tray locks use `mount::lock_all` (see O-02), and failing to enumerate workers counts as a
+failure. Emergency lock and Lock all report on their own channel, so they do not replace a running
+task, and a failed lock stays on screen until the next action. Not changed: Lock still clears the
+operations list and typed fields before the lock is known to have worked. That stops work and wipes
+typed secrets even if the lock then fails, which is the safer order; the cost is a lost list when the
+lock is refused. Compiled, linted and reviewed from source only: the GUI was not run.
 
 **O-05 `absorb` buffers tar extension headers without limit.** tar 0.4.46 reads GNU long-name and PAX
 bodies with `read_to_end` bounded only by the declared size; a small gzip can make the process
@@ -442,6 +468,9 @@ gave add 0.44 – 0.51 s both ways and get 0.19 – 0.29 s both ways.
 - `cargo test --locked --workspace --no-fail-fast`: 210 passed, 0 failed, 2 ignored (library 177,
   CLI 25 including Go-oracle interop, interop crypto 1, desktop 6, one doc test). Baseline: library 171 passed and
   3 failed (F-22), CLI 23, desktop 5.
+- Follow-up, 2026-12-07 (`9183d22`, `ffd0466`; O-01, O-02, O-04): format and lint clean; the same test
+  command gives 212 passed, 0 failed, 2 ignored (library 179). `tests/mount.rs` is Linux-only and was
+  not compiled here. No release build or measurement was repeated.
 - `cargo build --release --locked`: ok. The earlier reproductions re-run against it all give the new
   behaviour; a 256 MiB add/get round trip compares equal; `vault verify` reports ok.
 - `cargo test --locked --test mount_macos -- --ignored`: **fails** with "macOS did not attach the
@@ -463,8 +492,9 @@ In priority order:
 
 1. **Run the Linux suites on this branch** (`cargo test --locked`, `--test mount`, and the libfuse3
    backend). They are the only check on F-01 through a real mount, F-04, F-09 and F-22's Linux claim.
-2. **O-01, O-02, O-04**: locking that can silently not happen. Each needs the Linux mount tests; O-02
-   touches control protocol v1 reply limits.
+2. **O-01**: changed on 2026-12-07 but unverified; `cargo test --locked --test mount` on Linux decides
+   it. O-02 and O-04 are fixed (see their follow-up notes), short of a run against a real mount and
+   the GUI.
 3. **O-03**: non-blocking lock with a clear message in the desktop app.
 4. **O-12**: add `--workspace` to CI so the desktop crate is built and tested on every platform, then
    the release-chain items.
