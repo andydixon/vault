@@ -6,7 +6,7 @@
 //! - Linux and FreeBSD: libfuse 3 (`libfuse3.so.4` or `.so.3`); on Linux
 //!   this is the alternative to the `fuser` backend, chosen with
 //!   `VAULT_MOUNT_BACKEND=libfuse3`;
-//! - macOS: macFUSE's libfuse 3, or FUSE-T (`libfuse-t.dylib`);
+//! - macOS: macFUSE's libfuse 3, or FUSE-T (its `libfuse3` library, not the libfuse 2 `libfuse-t.dylib`);
 //! - Windows: WinFsp's FUSE 3 layer (`winfsp-x64.dll`), whose functions
 //!   take an extra environment argument and whose `stat` has its own
 //!   layout.
@@ -479,8 +479,15 @@ unsafe extern "C" fn op_write(_: P, buf: *const c_char, size: usize, off: t::Off
         let fh = unsafe { handle(fi) }.ok_or(Fail::BadHandle)?;
         let off = u64::try_from(off).map_err(|_| Fail::Invalid)?;
         let size = size.min(c_int::MAX as usize);
-        // SAFETY: `buf` holds `size` readable bytes for the call.
-        let data = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), size) };
+        let data = if size == 0 || buf.is_null() {
+            // An empty write may come with a null buffer, which a slice
+            // must never be built from.
+            &[][..]
+        } else {
+            // SAFETY: `buf` is not null and holds `size` readable bytes for
+            // the call.
+            unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), size) }
+        };
         fs.write(fh, off, data).map(|n| n as c_int)
     })
 }
@@ -730,8 +737,8 @@ fn candidates() -> Vec<std::ffi::OsString> {
     let names = [
         "/usr/local/lib/libfuse3.4.dylib",
         "/usr/local/lib/libfuse3.dylib",
-        "/usr/local/lib/libfuse-t.dylib",
-        "/opt/homebrew/lib/libfuse-t.dylib",
+        // Not libfuse-t.dylib: that is FUSE-T's libfuse 2 library, whose
+        // `fuse_new` and `fuse_mount` take different arguments.
     ];
     #[cfg(windows)]
     return {
@@ -819,7 +826,14 @@ fn bind(lib: libloading::Library) -> Result<Api, libloading::Error> {
     unsafe {
         #[cfg(unix)]
         let api = Api {
-            new: get(&lib, &["fuse_new_31", "fuse_new"])?,
+            // A library that also exports `fuse_new_compat25` is libfuse 2,
+            // where plain `fuse_new` has another signature: calling it
+            // through this one would be undefined behaviour.
+            new: if get::<unsafe extern "C" fn()>(&lib, &["fuse_new_compat25"]).is_ok() {
+                get(&lib, &["fuse_new_31"])?
+            } else {
+                get(&lib, &["fuse_new_31", "fuse_new"])?
+            },
             mount: get(&lib, &["fuse_mount"])?,
             looped: get(&lib, &["fuse_loop"])?,
             // Only the 3.0 signature, by its own name: plain `fuse_loop_mt`

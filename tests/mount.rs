@@ -329,6 +329,36 @@ fn countdown_unmounts_by_itself() {
     assert!(wait_unmounted(&e.m(), Duration::from_secs(6)));
 }
 
+/// Unmounting from outside ends the worker as a lock does: it stops
+/// answering, the changes are saved and the vault is free again.
+#[test]
+fn outside_unmount_ends_the_worker() {
+    if !fuse_available() {
+        return common::skip("FUSE is not available");
+    }
+    let e = Env::new("outside");
+    let o = e.vault(&["mount", "m", "--for", "10m"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    std::fs::write(e.m().join("new.txt"), b"written in the mount\n").unwrap();
+    assert!(Command::new("fusermount3").arg("-u").arg(e.m()).status().unwrap().success());
+    assert!(wait_unmounted(&e.m(), Duration::from_secs(5)));
+    let start = Instant::now();
+    let gone = loop {
+        let list = String::from_utf8(e.vault(&["mounts"]).stdout).unwrap();
+        if !list.contains(e.m().to_str().unwrap()) {
+            break true;
+        }
+        if start.elapsed() > Duration::from_secs(5) {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(gone, "the worker still answers after the mount is gone");
+    // The vault lock is released, and what was written is in the vault.
+    assert!(!blocked(&e, &["list"]));
+    assert_eq!(get(&e, "new.txt"), b"written in the mount\n");
+}
+
 #[test]
 fn refuses_bad_mount_points() {
     let e = Env::new("bad");

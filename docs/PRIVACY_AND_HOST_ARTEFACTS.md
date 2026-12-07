@@ -1,9 +1,10 @@
 # Privacy and host artefacts
 
 What using vault leaves on the computer outside the vault directory.
-Vault itself never writes plaintext file contents or names to disk; the
-rest of this page is what it, the operating system and other programs do
-leave.
+Vault itself writes plaintext file contents to disk in two cases only:
+files you extract with `get`, and the staging file of a download (below).
+It never writes plaintext names. The rest of this page is what it, the
+operating system and other programs do leave.
 
 ## Written by vault
 
@@ -13,6 +14,7 @@ leave.
 | Activity log | `$XDG_STATE_HOME/vault/activity.log` (`~/.local/state/…`), 0600, at most 256 KiB | times mounts started and ended, profile, why they ended, unavailable protections, watchdog actions; never names, paths, keys or anything identity-specific | off by default under hardened and maximum; `--log=false` |
 | Device registry | `$XDG_CONFIG_HOME/vault/devices.json`, 0600 | names you gave devices and their USB identifiers | `vault devices remove` |
 | Runtime sockets | `$XDG_RUNTIME_DIR/vault-UID/` (RAM on most systems) | sockets named by a hash of the mount point | removed on lock |
+| Download staging file | the temp directory (`$TMPDIR`), 0600; unlinked as soon as it is created on Unix, removed on every normal path elsewhere | the plaintext of one `vault add URL` or `vault mirror` download while it is being stored (its size must be known first) | point `TMPDIR` at a RAM disk; download inside a mount instead |
 | Support bundle | only where you save it, after showing it to you | versions, platform, checks, recent activity log | do not create one |
 
 ## Visible to other local users while mounted

@@ -119,6 +119,10 @@ impl Objects {
             let _ = std::fs::remove_file(&tmp);
             return Err(Error::io("publish", &dst, &e));
         }
+        // Pinned at once, not only in `sync`: a run that fails or is
+        // interrupted before it commits must not leave the shard showing
+        // when it was written.
+        pfs::set_epoch(&shard).map_err(|e| Error::io("chtimes", &shard, &e))?;
         self.unsynced.lock().unwrap_or_else(|e| e.into_inner()).insert(id.0[0]);
         Ok(())
     }
@@ -160,6 +164,9 @@ impl Objects {
         let p = self.path(id);
         match std::fs::remove_file(&p) {
             Ok(()) => {
+                if let Some(shard) = p.parent() {
+                    pfs::set_epoch(shard).map_err(|e| Error::io("chtimes", shard, &e))?;
+                }
                 self.unsynced.lock().unwrap_or_else(|e| e.into_inner()).insert(id.0[0]);
                 Ok(())
             }

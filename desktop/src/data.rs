@@ -65,7 +65,6 @@ enum HistoryTab {
     Snapshots,
 }
 
-#[derive(Default)]
 pub struct Data {
     pass: Zeroizing<String>,
     history_tab: HistoryTab,
@@ -78,6 +77,26 @@ pub struct Data {
     recovery_dir: String,
     upgrade_dir: String,
     ops: Vec<Op>,
+}
+
+impl Default for Data {
+    fn default() -> Self {
+        Data {
+            // At full capacity from the start: a passphrase buffer that
+            // grows as it is typed leaves unwiped copies behind.
+            pass: Zeroizing::new(String::with_capacity(PASS_CAPACITY)),
+            history_tab: HistoryTab::default(),
+            path: String::new(),
+            version: String::new(),
+            item: String::new(),
+            name: String::new(),
+            snapshot_path: String::new(),
+            backup_dir: String::new(),
+            recovery_dir: String::new(),
+            upgrade_dir: String::new(),
+            ops: Vec::new(),
+        }
+    }
 }
 
 /// What an operation gets: the vault, the unlocked key (when it needs
@@ -118,10 +137,53 @@ fn vault_id(dir: &Path) -> Result<[u8; 16], String> {
     }
 }
 
+/// The vault directories an operation of this process holds the lock of.
+static HELD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The vault lock, held by at most one operation of this process per
+/// vault. POSIX record locks belong to the process: two operations on one
+/// vault would not exclude each other, and the first to finish would
+/// release the lock for both, letting another program change the vault
+/// under the one still running.
+struct Held {
+    lock: Option<vault::platform::lock::Lock>,
+    dir: PathBuf,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // The lock first: the directory is free for the next operation
+        // only once its lock file is closed.
+        self.lock.take();
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).retain(|d| d != &self.dir);
+    }
+}
+
+const RUNNING: &str = "Another operation on this vault is still running. Wait for it to finish, then try again.";
+const BUSY: &str = "The vault is in use: it is mounted for writing, or another vault program is changing it. Lock the mount (see Sessions) or wait, then try again.";
+
+fn hold(dir: &Path, exclusive: bool) -> Result<Held, String> {
+    let key = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if held.contains(&key) {
+            return Err(RUNNING.into());
+        }
+        held.push(key.clone());
+    }
+    // From here `Held` gives the directory back, also when locking fails.
+    let mut h = Held { lock: None, dir: key };
+    // Never waited for: a writable mount holds the lock until it is locked,
+    // and an operation that waited would sit at "Working…" with the key in
+    // memory, could not be stopped, and would run whenever the mount ended.
+    h.lock = Some(vault::platform::lock::try_lock_vault(dir, exclusive)?.ok_or(BUSY)?);
+    Ok(h)
+}
+
 /// Opens with the vault lock (exclusive for changes), as the CLI does.
-fn open(dir: &Path, me: &Identity, exclusive: bool) -> Result<(Vault, vault::platform::lock::Lock), String> {
+fn open(dir: &Path, me: &Identity, exclusive: bool) -> Result<(Vault, Held), String> {
     let id = vault_id(dir)?;
-    let l = vault::platform::lock::lock_vault(dir, exclusive)?;
+    let l = hold(dir, exclusive)?;
     let v = Vault::open(dir, id, me, None).map_err(s)?;
     if exclusive && upgrade::importing(&v).map_err(s)? {
         return Err("An upgrade import for this key is in progress; finish it first (see Upgrade).".into());
@@ -179,7 +241,9 @@ impl Data {
         };
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let r = (|| {
+            // A panic must still end the operation in the list, not leave
+            // it "running" for the life of the window.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 if action.keyed {
                     if pass.is_empty() {
                         return Err("Enter the passphrase first.".to_string());
@@ -193,7 +257,8 @@ impl Data {
                 }
                 job.say("Working…".into());
                 (action.work)(&mut job)
-            })();
+            }))
+            .unwrap_or_else(|_| Err("The operation stopped unexpectedly.".into()));
             if let Some(me) = job.me.take() {
                 me.close();
             }
@@ -663,7 +728,7 @@ fn dest(d: &str) -> Result<PathBuf, String> {
 
 fn backup(j: &mut Job, d: &str) -> R {
     let d = dest(d)?;
-    let _l = vault::platform::lock::lock_vault(&j.dir, false)?;
+    let _l = hold(&j.dir, false)?;
     let progress = Arc::clone(&j.progress);
     let r = vault::backup::create(&j.dir, &d, None, false, &mut |p| {
         progress.lock().unwrap_or_else(|e| e.into_inner()).0 = p.to_string();
@@ -709,8 +774,13 @@ fn backup_verify(_j: &mut Job, d: &str) -> R {
 fn recover(j: &mut Job, out: Option<&str>) -> R {
     let me = j.me()?;
     let id = vault_id(&j.dir)?;
-    // A shared lock where possible; read-only media have none.
-    let _l = vault::platform::lock::lock_vault(&j.dir, false).ok();
+    // A shared lock where possible; media that cannot be locked have none.
+    // A vault in use is still refused: nothing is read while it changes.
+    let _l = match hold(&j.dir, false) {
+        Ok(l) => Some(l),
+        Err(e) if e == RUNNING || e == BUSY => return Err(e),
+        Err(_) => None,
+    };
     let progress = Arc::clone(&j.progress);
     let scan = v3::lifeboat::scan(&j.dir, id, &me, &mut |n| {
         progress.lock().unwrap_or_else(|e| e.into_inner()).0 = format!("{n} objects read");
@@ -751,7 +821,7 @@ fn upgrade_step(j: &mut Job, d: &str, step: u8) -> R {
         if v3::detect(&src).map_err(s)? != Format::V2 {
             return Err(format!("{} is not a VAULT 2 vault.", src.display()));
         }
-        let _l = vault::platform::lock::lock_vault(&src, false)?;
+        let _l = hold(&src, false)?;
         let progress = Arc::clone(&j.progress);
         let mut copied = 0;
         upgrade::start(&src, &d, &mut |_| {
@@ -770,7 +840,7 @@ fn upgrade_step(j: &mut Job, d: &str, step: u8) -> R {
     let Format::V3 { id } = v3::detect(&d).map_err(s)? else {
         return Err(format!("{} is not an upgraded vault; run step 2 first.", d.display()));
     };
-    let _l = vault::platform::lock::lock_vault(&d, step != 4)?;
+    let _l = hold(&d, step != 4)?;
     let v = Vault::open(&d, id, &me, None).map_err(s)?;
     match step {
         1 => {
@@ -866,6 +936,70 @@ mod tests {
         assert!(cancel.load(Ordering::Relaxed));
         assert!(data.path.is_empty());
         assert!(data.ops.is_empty());
+    }
+
+    /// Stands in for a mount worker: run as a child by the test below, it
+    /// holds the vault lock until its standard input closes.
+    #[test]
+    fn lock_holder() {
+        let Some(d) = std::env::var_os("VAULT_DESKTOP_TEST_HOLD") else {
+            return;
+        };
+        let _l = vault::platform::lock::lock_vault(Path::new(&d), true).unwrap();
+        println!("lock held");
+        let _ = std::io::Read::read(&mut std::io::stdin(), &mut [0u8; 1]);
+    }
+
+    /// A vault locked by another process (a writable mount) is refused at
+    /// once with an explanation, never waited for.
+    #[test]
+    fn a_vault_in_use_elsewhere_is_refused_at_once() {
+        use std::io::BufRead;
+        let d = std::env::temp_dir().join(format!("vault-desktop-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "data::tests::lock_holder", "--nocapture", "--test-threads=1"])
+            .env("VAULT_DESKTOP_TEST_HOLD", &d)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("lock held") {
+            line.clear();
+            assert!(out.read_line(&mut line).unwrap() > 0, "the holder ended early");
+        }
+        let start = std::time::Instant::now();
+        for exclusive in [false, true] {
+            let e = hold(&d, exclusive).err().expect("refused");
+            assert!(e.contains("in use"), "{e}");
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        // Nothing was left claimed: once the holder ends, it works.
+        drop(child.stdin.take());
+        assert!(child.wait().unwrap().success());
+        drop(hold(&d, true).unwrap());
+        std::fs::remove_file(d.join(vault::platform::lock::LOCK_NAME)).ok();
+        std::fs::remove_dir(&d).ok();
+    }
+
+    /// Two operations of this process never hold one vault's lock file
+    /// at once, and a new passphrase buffer never has to grow.
+    #[test]
+    fn one_operation_per_vault_holds_the_lock() {
+        let d = std::env::temp_dir().join(format!("vault-desktop-held-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let first = hold(&d, true).unwrap();
+        let again = hold(&d, false).err().expect("refused while the first runs");
+        assert!(again.contains("still running"), "{again}");
+        // The refused attempt must not have released the first one's claim.
+        assert!(hold(&d, true).is_err());
+        drop(first);
+        drop(hold(&d, true).unwrap());
+        std::fs::remove_file(d.join(vault::platform::lock::LOCK_NAME)).ok();
+        std::fs::remove_dir(&d).ok();
+        assert!(Data::default().pass.capacity() >= PASS_CAPACITY);
     }
 
     /// The page's operations on a real VAULT 3 vault, end to end.

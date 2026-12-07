@@ -107,7 +107,15 @@ Either format
 .BR vault\-upgrade (1).
 .TP
 .B help
-Print usage.
+Print usage. So does
+.B \-\-help
+(or
+.BR \-h )
+after any command, on standard output with exit status 0. Everything after
+.B \-\-
+is taken as a name, never as an option.
+.B \-\-dry\-run
+is refused by commands that have no rehearsal mode, rather than ignored.
 .SH OPTIONS
 These apply to every command.
 .TP
@@ -163,7 +171,10 @@ and
 fills each vault with unreadable filler, so hidden files look like filler to
 anyone holding only the decoy passphrase.
 .SH EXIT STATUS
-0 on success; 1 on error (diagnostics on standard error); 2 when run with no
+0 on success; 1 on error (diagnostics on standard error; a usage error is
+followed by a pointer to
+.BR "vault help" ,
+not the whole usage); 2 when run with no
 command; 3 when
 .BR vault\-mirror (1)
 stored some resources but had to skip others.

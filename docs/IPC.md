@@ -25,7 +25,8 @@ hold up enforcement.
 
 One request per connection: a single line of at most 512 bytes, ending
 in `\n`, starting with the protocol version `v1 `. One reply line: `ok`
-with an optional payload, or `error MESSAGE`. A request without the
+with an optional payload, or `error MESSAGE`. A client reads up to 16 KiB
+of reply: `status` carries the mount point, which may be a long path. A request without the
 version prefix is answered `error unsupported protocol version`. Reads and
 writes time out after a few seconds.
 

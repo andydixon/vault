@@ -209,7 +209,10 @@ pub fn parse_manifest(b: &[u8], generation: u64) -> std::result::Result<Manifest
         let bad_path = e.path.is_empty()
             || e.path.starts_with('/')
             || e.path.split('/').any(|c| c.is_empty() || c == "." || c == "..")
-            || e.path.contains('\\');
+            || e.path.contains('\\')
+            // "C:/x" would replace the output directory on Windows, where a
+            // joined path with a drive prefix is taken as absolute.
+            || e.path.contains(':');
         if bad_path || e.sha256.len() != 64 || !e.sha256.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) {
             return Err("an entry is invalid");
         }
@@ -516,7 +519,17 @@ mod tests {
             )
         };
         assert!(parse_manifest(m("objects/ab/x").as_bytes(), 1).is_ok());
-        for bad in ["", "/etc/passwd", "../x", "a/../b", "a//b", "a/./b", "a\\\\b"] {
+        for bad in [
+            "C:/Users/x/Startup/a.bat",
+            "objects/a:b",
+            "",
+            "/etc/passwd",
+            "../x",
+            "a/../b",
+            "a//b",
+            "a/./b",
+            "a\\\\b",
+        ] {
             assert!(parse_manifest(m(bad).as_bytes(), 1).is_err(), "{bad}");
         }
         assert!(parse_manifest(m("x").as_bytes(), 2).is_err(), "other generation");

@@ -59,8 +59,11 @@ mod pathfs;
 
 pub const MOUNT_CMD: &str = "__mount";
 pub const PROTOCOL: &str = "v1";
-/// Longest request or reply line, in bytes.
+/// Longest request line, in bytes.
 pub const LINE: usize = 512;
+/// Longest reply line a client reads. A `status` reply carries the mount
+/// point, which alone may be a whole path with every byte escaped.
+pub const REPLY: usize = 16 << 10;
 const TIMEOUT: Duration = Duration::from_secs(2);
 /// A normal unmount that takes longer than this becomes an emergency one.
 const GRACE: Duration = Duration::from_secs(20);
@@ -240,12 +243,12 @@ fn control_socket(sock: &Path, req: &str) -> std::io::Result<String> {
     } else {
         Duration::from_secs(10)
     };
-    ipc::request(sock, &format!("{PROTOCOL} {req}"), deadline, LINE)
+    ipc::request(sock, &format!("{PROTOCOL} {req}"), deadline, REPLY)
 }
 
 /// Whether a worker answers on `sock` within a few seconds.
 pub fn ping(sock: &Path) -> bool {
-    ipc::request(sock, &format!("{PROTOCOL} ping"), Duration::from_secs(3), LINE).is_ok_and(|r| r == "ok pong")
+    ipc::request(sock, &format!("{PROTOCOL} ping"), Duration::from_secs(3), REPLY).is_ok_and(|r| r == "ok pong")
 }
 
 /// Extends the mount at `mnt` by `secs`, proving the key when `key` is
@@ -343,6 +346,52 @@ impl Status {
     }
 }
 
+/// Locks every mount of this user (`emergency` for at once), asking each
+/// control endpoint itself rather than only the mounts `list` could
+/// describe: a worker that is alive but does not answer, or answers with
+/// something unreadable, is reported as a failure instead of being passed
+/// over. One entry per live worker: its mount point (or its endpoint, if
+/// it would not say) and the outcome.
+pub fn lock_all(emergency: bool) -> Result<Vec<(String, Result<()>)>> {
+    Ok(lock_endpoints(endpoints()?, emergency))
+}
+
+fn lock_endpoints(mut socks: Vec<PathBuf>, emergency: bool) -> Vec<(String, Result<()>)> {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    socks.sort();
+    let mut out = Vec::new();
+    for sock in socks {
+        // Only for the name, so briefly: the lock itself must not wait.
+        let status = ipc::request(&sock, &format!("{PROTOCOL} status"), TIMEOUT, REPLY);
+        if matches!(&status, Err(e) if matches!(e.kind(), ConnectionRefused | NotFound)) {
+            // Nobody is listening: a socket left by a worker that is gone.
+            continue;
+        }
+        let name = status.ok().and_then(|r| r.strip_prefix("ok ").and_then(Status::parse)).map_or_else(
+            || format!("the mount worker at {}", sock.display()),
+            |s| s.mountpoint.display().to_string(),
+        );
+        let result = match control_socket(&sock, if emergency { "emergency" } else { "lock" }) {
+            Ok(r) if r == "ok" || r.starts_with("ok ") => Ok(()),
+            Ok(r) if r.is_empty() => {
+                // Closed without a reply: fine only if the worker has ended.
+                match ipc::request(&sock, &format!("{PROTOCOL} ping"), TIMEOUT, REPLY) {
+                    Err(e) if matches!(e.kind(), ConnectionRefused | NotFound) => Ok(()),
+                    _ => Err(Error::new("the mount worker did not answer")),
+                }
+            }
+            Ok(r) => Err(Error::new(r.strip_prefix("error ").unwrap_or(&r).to_string())),
+            Err(e) if matches!(e.kind(), ConnectionRefused | NotFound) => Ok(()),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                Err(Error::new("the mount worker did not answer in time"))
+            }
+            Err(e) => Err(Error::new(format!("cannot reach the mount worker: {}", crate::util::io_reason(&e)))),
+        };
+        out.push((name, result));
+    }
+    out
+}
+
 /// Every live mount of this user, sorted by mount point.
 pub fn list() -> Result<Vec<Status>> {
     let mut out = Vec::new();
@@ -420,6 +469,10 @@ fn unmount(_: &Path, _: bool) -> bool {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn quiet(mut c: std::process::Command) -> bool {
+    // System helpers have no use for the passphrase variables.
+    for v in SECRETS {
+        c.env_remove(v);
+    }
     c.stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
@@ -972,6 +1025,19 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
             revoke(Reason::WatchdogFailed);
             continue;
         }
+        // Unmounted from outside (fusermount3 -u, umount, an eject): the
+        // filesystem thread has saved and ended, so nothing can be served
+        // any more. End as a normal lock does, rather than keep the keys,
+        // the cache and the vault lock until the countdown.
+        if bg.as_ref().is_some_and(|b| b.is_finished()) {
+            session.revoke(Reason::Locked);
+            clear(&vfs);
+            let _ = std::fs::remove_file(sock);
+            watchdog::disarm(&mut dog_pipe);
+            drop(vault_lock);
+            log("mount ended: unmounted from outside");
+            return Ok(());
+        }
         #[cfg(target_os = "macos")]
         if let Some(pending) = &pending_lock {
             use std::sync::mpsc::TryRecvError;
@@ -1209,6 +1275,106 @@ mod tests {
             assert!(!esc(p).contains('\t') && !esc(p).contains('\n'));
         }
         assert_eq!(unesc_octal("/home/a/My\\040Vault"), "/home/a/My Vault");
+    }
+
+    /// A stand-in worker: answers each request with what `on` returns.
+    #[cfg(unix)]
+    fn fake_worker(sock: &Path, on: impl Fn(&str) -> String + Send + Sync + 'static) {
+        let l = ipc::Listener::bind(sock).unwrap();
+        ipc::serve(l, LINE, TIMEOUT, move |req, mut c| {
+            let _ = c.write_all(format!("{}\n", on(&req)).as_bytes());
+        })
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn status_line(mnt: &str) -> String {
+        let mut line = format!(
+            "ok mnt={}\tleft=-\tidle=-\tsleep=1\trw=1\tforensic=0\tprofile=standard\tphase=mounted\textend=click",
+            esc(mnt)
+        );
+        for k in [
+            "key-memory",
+            "buffers-locked",
+            "no-core-dumps",
+            "not-debuggable",
+            "guard-pages",
+            "sleep-on-resume",
+        ] {
+            line.push_str(&format!("\tp.{k}=active"));
+        }
+        line
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_long_mount_point_still_reports_its_status() {
+        let dir = std::env::temp_dir().join(format!("vault-mnt-long-{}", std::process::id()));
+        let _ = std::fs::create_dir(&dir);
+        let sock = dir.join("mount-a");
+        // As long as a path may be, and every byte needing an escape.
+        let mnt = format!("/{}", "\t".repeat(4095));
+        let line = status_line(&mnt);
+        assert!(line.len() > LINE && line.len() < REPLY, "{}", line.len());
+        fake_worker(&sock, move |_| line.clone());
+        let r = control_socket(&sock, "status").unwrap();
+        let s = r.strip_prefix("ok ").and_then(Status::parse).expect("parsed");
+        assert_eq!(s.mountpoint, PathBuf::from(mnt));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lock_all_asks_every_worker_and_reports_failures() {
+        let dir = std::env::temp_dir().join(format!("vault-mnt-all-{}", std::process::id()));
+        let _ = std::fs::create_dir(&dir);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = |name: &'static str, seen: &Arc<Mutex<Vec<String>>>, req: &str| {
+            seen.lock().unwrap().push(format!("{name} {req}"));
+        };
+        // Describes itself and locks.
+        let (a, s) = (dir.join("mount-a"), Arc::clone(&seen));
+        fake_worker(&a, move |req| {
+            record("a", &s, req);
+            if req == "v1 status" { status_line("/mnt/a") } else { "ok".into() }
+        });
+        // Cannot describe itself (as an old worker with a long mount
+        // point): it must be locked all the same.
+        let (b, s) = (dir.join("mount-b"), Arc::clone(&seen));
+        fake_worker(&b, move |req| {
+            record("b", &s, req);
+            if req == "v1 status" { "ok mnt=/trunca".into() } else { "ok".into() }
+        });
+        // Refuses.
+        let (c, s) = (dir.join("mount-c"), Arc::clone(&seen));
+        fake_worker(&c, move |req| {
+            record("c", &s, req);
+            if req == "v1 status" {
+                status_line("/mnt/c")
+            } else {
+                "error files are open in the mount".into()
+            }
+        });
+        // Left behind by a worker that is gone: not a mount.
+        let d = dir.join("mount-d");
+        drop(std::os::unix::net::UnixListener::bind(&d).unwrap());
+        assert!(d.exists());
+
+        let got = lock_endpoints(vec![d, c, b.clone(), a], true);
+        let text: Vec<(String, Option<String>)> = got.into_iter().map(|(n, r)| (n, r.err().map(|e| e.to_string()))).collect();
+        assert_eq!(
+            text,
+            [
+                ("/mnt/a".to_string(), None),
+                (format!("the mount worker at {}", b.display()), None),
+                ("/mnt/c".to_string(), Some("files are open in the mount".to_string())),
+            ]
+        );
+        let seen = seen.lock().unwrap();
+        for w in ["a", "b", "c"] {
+            assert!(seen.contains(&format!("{w} v1 emergency")), "{w}: {seen:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
