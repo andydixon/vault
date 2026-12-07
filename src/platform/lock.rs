@@ -47,7 +47,11 @@ fn acquire_with(path: &Path, exclusive: bool, wait: &mut dyn FnMut() -> bool) ->
         .create(true)
         .truncate(false)
         .mode(0o600)
+        // A planted symlink is not followed and a planted FIFO cannot
+        // block the open; neither is a lock file.
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(path)?;
+    super::fs::require_regular(&f)?;
     let (try_op, wait_op) = if exclusive {
         (FlockOperation::NonBlockingLockExclusive, FlockOperation::LockExclusive)
     } else {
@@ -79,7 +83,7 @@ fn acquire_with(path: &Path, exclusive: bool, wait: &mut dyn FnMut() -> bool) ->
 #[cfg(unix)]
 pub fn acquire_read_only(path: &Path) -> io::Result<Option<Lock>> {
     use rustix::fs::{FlockOperation, Mode, OFlags, fcntl_lock, open};
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let fd = open(path, flags | OFlags::NOATIME, Mode::empty()).or_else(|_| open(path, flags, Mode::empty()));
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -89,10 +93,10 @@ pub fn acquire_read_only(path: &Path) -> io::Result<Option<Lock>> {
         Err(rustix::io::Errno::NOENT) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    fcntl_lock(&fd, FlockOperation::NonBlockingLockShared)?;
-    Ok(Some(Lock {
-        _file: Some(File::from(fd)),
-    }))
+    let f = File::from(fd);
+    super::fs::require_regular(&f)?;
+    fcntl_lock(&f, FlockOperation::NonBlockingLockShared)?;
+    Ok(Some(Lock { _file: Some(f) }))
 }
 
 /// Windows: the lock file opened for reading only, never created, and a
@@ -217,5 +221,31 @@ pub fn lock_vault(root: &Path, exclusive: bool) -> Result<Lock, String> {
             remove: None,
         }),
         Err(e) => Err(format!("cannot lock the vault: {}", crate::util::io_msg("lock", &path, &e))),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A symlink or FIFO planted as `.lock` is refused without waiting
+    /// and without creating anything through the link.
+    #[test]
+    fn planted_lock_files_are_refused() {
+        let d = crate::testutil::TempDir::new("lock-planted");
+        let lock = d.0.join(LOCK_NAME);
+        std::os::unix::fs::symlink(d.0.join("elsewhere"), &lock).unwrap();
+        assert!(try_lock_vault(&d.0, true).is_err());
+        assert!(acquire_read_only(&lock).is_err());
+        assert!(!d.0.join("elsewhere").exists(), "created a file through the symlink");
+        std::fs::remove_file(&lock).unwrap();
+        crate::testutil::fifo(&lock);
+        for exclusive in [false, true] {
+            let e = try_lock_vault(&d.0, exclusive).err().expect("a FIFO is not a lock file");
+            assert!(e.contains("not a regular file"), "{e}");
+        }
+        assert!(acquire_read_only(&lock).is_err());
+        std::fs::remove_file(&lock).unwrap();
+        assert!(try_lock_vault(&d.0, true).unwrap().is_some());
     }
 }

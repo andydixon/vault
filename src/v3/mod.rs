@@ -23,6 +23,9 @@ pub use vault::Vault;
 
 pub const MARKER_HEAD: &[u8] = b"VAULT 3\n";
 pub const MARKER_LEN: usize = 44;
+/// The most of a marker file that is ever read (a future format's marker
+/// is recognised by its first line).
+const MARKER_LIMIT: usize = 4096;
 /// Where an upgraded vault keeps the complete VAULT 2 tree.
 pub const LEGACY: &str = "legacy";
 
@@ -63,7 +66,9 @@ pub fn marker(id: &[u8; 16]) -> Vec<u8> {
 /// Which format `dir` holds; an error if it is not a vault.
 pub fn detect(dir: &Path) -> Result<Format> {
     let p = dir.join(MARKER_NAME);
-    let m = match std::fs::read(&p) {
+    // No valid marker is longer than a VAULT 3 one; a longer file (or a
+    // planted FIFO, which is refused) must not be read to its end.
+    let m = match pfs::read_limited(&p, MARKER_LIMIT) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             crate::bail!("{} is not a vault; run vault init", dir.display())
@@ -166,5 +171,28 @@ mod tests {
         assert!(n >= 8 + 4, "{n}");
         std::fs::write(dir.join(MARKER_NAME), b"VAULT 9\nx").unwrap();
         assert!(detect(&dir).unwrap_err().to_string().contains("newer"));
+        // A huge marker is not read whole, and is not this format.
+        let mut huge = marker(&id);
+        huge.resize(1 << 20, b'x');
+        std::fs::write(dir.join(MARKER_NAME), &huge).unwrap();
+        assert!(detect(&dir).unwrap_err().to_string().contains("newer"));
+        assert_eq!(
+            pfs::read_limited(&dir.join(MARKER_NAME), MARKER_LIMIT).unwrap().len(),
+            MARKER_LIMIT + 1
+        );
+    }
+
+    /// A FIFO planted as the marker is refused at once instead of
+    /// blocking the command that looks for the vault.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_marker_cannot_hang_detection() {
+        let d = crate::testutil::TempDir::new("v3-marker-fifo");
+        let p = d.0.join(MARKER_NAME);
+        crate::testutil::fifo(&p);
+        assert!(detect(&d.0).unwrap_err().to_string().contains("not a regular file"));
+        let me = crate::crypto::kem::Identity::generate(&mut crate::rng::os());
+        let pool = std::sync::Arc::new(crate::pipeline::Pool::new(1));
+        assert!(crate::store::Store::open(&d.0, me, pool).is_err());
     }
 }

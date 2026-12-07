@@ -50,10 +50,11 @@ impl Objects {
         pfs::sync_dir(&self.dir).map_err(|e| Error::io("sync", &self.dir, &e))
     }
 
-    /// The whole object file, refusing anything larger than an object.
+    /// The whole object file, refusing anything larger than an object and
+    /// anything that is not a regular file (a planted symlink or FIFO).
     pub fn read(&self, id: &Id) -> Result<Vec<u8>> {
         let p = self.path(id);
-        let f = std::fs::File::open(&p).map_err(|e| {
+        let f = pfs::open_regular(&p, false).map_err(|e| {
             let k = e.kind();
             let e = Error::io("open", &p, &e);
             if k == std::io::ErrorKind::NotFound {
@@ -75,7 +76,7 @@ impl Objects {
     /// The first `n` bytes (for ownership checks), or fewer.
     pub fn read_prefix(&self, id: &Id, n: usize) -> Result<Vec<u8>> {
         let p = self.path(id);
-        let f = std::fs::File::open(&p).map_err(|e| Error::io("open", &p, &e))?;
+        let f = pfs::open_regular(&p, false).map_err(|e| Error::io("open", &p, &e))?;
         let mut b = Vec::with_capacity(n);
         f.take(n as u64).read_to_end(&mut b).map_err(|e| Error::io("read", &p, &e))?;
         Ok(b)

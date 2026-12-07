@@ -414,3 +414,31 @@ fn fetch_after_clear_is_dropped() {
     // Still not cached: the next plan fetches again.
     assert!(matches!(v.plan(i, 0, 10).unwrap(), Plan::Fetch(_)));
 }
+
+/// O-09(i): a copy shares its objects with the original. Removing the
+/// copy while the original is deleted but still open must not take the
+/// objects from under the open handle; they go at its last close.
+#[test]
+fn reclaim_spares_objects_an_open_unlinked_file_still_reads() {
+    let v = V::new("vfs-shared-orphan");
+    let before = v.objects();
+    let body = pattern(CHUNK_DATA as usize + 999, 7);
+    v.add("f", &body);
+    {
+        let s = v.store();
+        let mut cat = s.catalogue().unwrap();
+        s.copy_all(&mut cat, &[("f".into(), VaultName::new("copy").unwrap())], false, &mut |_, _| {})
+            .unwrap();
+    }
+    assert_eq!(v.objects(), before + 2);
+    let mut fs = v.fs(true);
+    let f = ino(&fs, "f");
+    let h = fs.open(f, false, false).unwrap();
+    fs.unlink(ROOT, "f").unwrap();
+    fs.unlink(ROOT, "copy").unwrap();
+    assert_eq!(v.objects(), before + 2, "the open file still needs them");
+    assert_eq!(fs.read(f, 0, body.len() as u32 + 10).unwrap().to_vec(), body);
+    fs.release(h, &yes).unwrap();
+    assert_eq!(v.objects(), before, "reclaimed at the last close");
+    assert!(v.store().catalogue().unwrap().is_empty());
+}
