@@ -300,22 +300,16 @@ fn add(pos: &[String], ctx: &mut Ctx, id: [u8; 16], migrate: bool) -> Result<i32
     let src = PathBuf::from(&pos[0]);
     let meta = std::fs::metadata(&src).map_err(|e| Error::io("stat", &src, &e))?;
     let base = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    // A directory goes under DEST/its-name; a file to DEST (a directory
-    // there, or the new name).
-    let top = if meta.is_dir() {
-        if dest.is_empty() { base.clone() } else { format!("{dest}/{base}") }
-    } else if dest.is_empty() {
-        base.clone()
-    } else if v
-        .resolve(&dest)
-        .ok()
-        .and_then(|i| v.stat(i).ok())
-        .is_some_and(|a| a.kind == NodeKind::Dir)
+    // Under the folder DEST, keeping its own name, as the usage says and
+    // as in a VAULT 2 vault: DEST is created if it is not there yet, and
+    // is never taken as a new name for the file.
+    let top = if dest.is_empty() { base.clone() } else { format!("{dest}/{base}") };
+    if !meta.is_dir()
+        && let Some(i) = v.resolve(&dest).ok().filter(|_| !dest.is_empty())
+        && v.stat(i)?.kind != NodeKind::Dir
     {
-        format!("{dest}/{base}")
-    } else {
-        dest.clone()
-    };
+        return Err(err(Kind::Invalid, format!("{dest}: is a file, not a folder")));
+    }
     let mut todo: Vec<(PathBuf, String)> = Vec::new();
     let mut dirs: Vec<String> = Vec::new();
     if meta.is_dir() {
@@ -475,8 +469,15 @@ fn extract(v: &Vault, ino: u64, dir: &pfs::Dir, name: &std::ffi::OsStr) -> Resul
         pfs::set_mode(&f, a.mode).map_err(|e| Error::io("chmod", dir.path(), &e))?;
         f.sync_all().map_err(|e| Error::io("sync", dir.path(), &e))?;
         drop(f);
-        dir.publish(&tmp, name)
-            .map_err(|e| Error::io("publish", &dir.path().join(name), &e))?;
+        dir.publish(&tmp, name).map_err(|e| {
+            let to = dir.path().join(name);
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                // Never replaced: say so plainly, as for a VAULT 2 vault.
+                Error::new(format!("{} already exists", to.strip_prefix(".").unwrap_or(&to).display())).with_kind(Kind::Exists)
+            } else {
+                Error::io("publish", &to, &e)
+            }
+        })?;
         dir.sync().map_err(|e| Error::io("sync", dir.path(), &e))
     })();
     if r.is_err() {
@@ -535,10 +536,14 @@ fn transfer(pos: &[String], ctx: &mut Ctx, id: [u8; 16], copy: bool) -> Result<i
     let a = v.stat(src)?;
     let (sdir, sname) = pos[0].trim_matches('/').rsplit_once('/').unwrap_or(("", pos[0].trim_matches('/')));
     let sparent = v.resolve(sdir)?;
-    // Into an existing directory, as mv(1) and cp(1) do.
+    // Into an existing directory, as mv(1) and cp(1) do, and into NEW/
+    // when it ends in a slash, created if need be.
     let dst = pos[1].trim_matches('/').to_string();
+    let into = pos[1].ends_with('/') && !dst.is_empty();
     let (dparent, dname) = match v.resolve(&dst).ok().map(|i| (i, v.stat(i))) {
         Some((i, Ok(t))) if t.kind == NodeKind::Dir => (i, sname.to_string()),
+        Some((_, Ok(_))) if into => return Err(err(Kind::Invalid, format!("{dst}: is a file, not a folder"))),
+        None if into => (v.mkdir_all(&dst)?, sname.to_string()),
         _ => {
             let (d, n) = dst.rsplit_once('/').unwrap_or(("", &dst));
             (v.mkdir_all(d)?, n.to_string())

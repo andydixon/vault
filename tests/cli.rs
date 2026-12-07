@@ -1089,3 +1089,35 @@ fn init_defaults_to_vault3() {
     let o = e.run(RUST, Some(REAL), &["init"]);
     assert!(!o.status.success(), "a second init must refuse");
 }
+
+/// In a VAULT 3 vault `add FILE FOLDER` and `mv OLD NEW/` mean what the
+/// usage says: into the folder, created if need be, never a new file name.
+#[test]
+fn v3_add_and_mv_into_folders() {
+    let e = Env::new("v3-folders");
+    genkey(&e, RUST, false);
+    e.ok(RUST, Some(REAL), &["init"]);
+    e.write("scan.jpg", b"scan");
+    e.write("notes.md", b"notes");
+    let o = e.run(RUST, Some(REAL), &["add", "scan.jpg", "id"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("added id/scan.jpg"), "{o:?}");
+    e.ok(RUST, Some(REAL), &["add", "notes.md"]);
+    // A file where the folder should be is refused, and nothing changes.
+    let o = e.run(RUST, Some(REAL), &["add", "scan.jpg", "notes.md"]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("notes.md: is a file, not a folder"));
+    let o = e.run(RUST, Some(REAL), &["mv", "notes.md", "ideas/"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("moved notes.md -> ideas/notes.md"),
+        "{o:?}"
+    );
+    let o = e.run(RUST, Some(REAL), &["mv", "ideas/notes.md", "id/scan.jpg/"]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("is a file, not a folder"));
+    // Without the slash a name that is free is a new name, as with mv(1).
+    e.ok(RUST, Some(REAL), &["mv", "ideas/notes.md", "ideas/thoughts.md"]);
+    assert_eq!(e.ok(RUST, Some(REAL), &["ls", "ideas"]), "thoughts.md\n");
+    assert_eq!(e.ok(RUST, Some(REAL), &["ls"]), "id/\nideas/\n");
+    // get never replaces, and says so plainly.
+    e.ok(RUST, Some(REAL), &["get", "id/scan.jpg", "-o", "out.jpg"]);
+    let o = e.run(RUST, Some(REAL), &["get", "id/scan.jpg", "-o", "out.jpg"]);
+    assert_eq!(String::from_utf8_lossy(&o.stderr), "vault: out.jpg already exists\n");
+}
