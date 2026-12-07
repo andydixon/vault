@@ -211,6 +211,12 @@ stays readable to it. The key is locked in the helper's memory; plaintext
 buffers are locked when the locked-memory limit allows (\fBvault doctor\fR
 says whether it does). Anything running as you can read the mount while it
 is mounted.
+.PP
+A writable mount needs a filesystem under the vault that can publish a file
+without ever replacing one (an atomic no-replace rename, or hard links).
+exFAT and FAT volumes on macOS have neither; a vault there is refused for
+writing before the passphrase is used, and can be mounted with
+.BR \-\-read\-only .
 .SH SECURITY KEYS
 With
 .B \-\-require\-device

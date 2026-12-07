@@ -180,6 +180,38 @@ pub fn create_temp(dir: &Path, prefix: &str) -> io::Result<(File, PathBuf)> {
     }
 }
 
+/// What [`can_publish`] found a directory's filesystem unable to do.
+pub const NO_PUBLISH: &str = "this filesystem cannot store changes safely: it has neither an atomic no-replace rename nor hard links (exFAT and FAT volumes on macOS are like this)";
+
+/// Whether a file can be published in `dir` without ever replacing one:
+/// tries it with an empty temporary file, which is removed again. `false`
+/// only when the filesystem lacks both primitives; any other failure
+/// (permissions, a full disk) is the caller's error to report.
+pub fn can_publish(dir: &Path) -> io::Result<bool> {
+    let (f, tmp) = create_temp(dir, ".probe-")?;
+    drop(f);
+    let dst = dir.join(format!(".probe-{}", random_suffix()));
+    let r = publish_inner(&tmp, &dst);
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&dst);
+    match r {
+        Ok(()) => Ok(true),
+        Err(e) if unsupported(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `e` is [`no_atomic`]'s: the rename flag is unsupported and the
+/// hard link failed too.
+fn unsupported(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::Unsupported || e.to_string().starts_with(NO_ATOMIC)
+}
+
+#[cfg(not(windows))]
+const NO_ATOMIC: &str = "this filesystem offers no atomic no-replace rename or hard link";
+#[cfg(windows)]
+const NO_ATOMIC: &str = "\0";
+
 fn exists_error(dst: &Path) -> io::Error {
     io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists", dst.display()))
 }
@@ -240,13 +272,7 @@ fn no_atomic(e: io::Error) -> io::Error {
     if e.kind() == io::ErrorKind::AlreadyExists {
         return e;
     }
-    io::Error::new(
-        e.kind(),
-        format!(
-            "this filesystem offers no atomic no-replace rename or hard link ({})",
-            crate::util::io_reason(&e)
-        ),
-    )
+    io::Error::new(e.kind(), format!("{NO_ATOMIC} ({})", crate::util::io_reason(&e)))
 }
 
 #[cfg(windows)]
@@ -588,6 +614,16 @@ mod tests {
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
         std::fs::remove_dir_all(d).unwrap();
         std::fs::remove_dir_all(outside).unwrap();
+    }
+
+    /// An ordinary filesystem can publish, and the probe leaves nothing.
+    #[test]
+    fn the_publish_probe_leaves_nothing_behind() {
+        let t = crate::testutil::TempDir::new("probe");
+        assert!(can_publish(&t.0).unwrap());
+        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 0);
+        assert!(unsupported(&no_atomic(io::Error::from(io::ErrorKind::Unsupported))));
+        assert!(!unsupported(&io::Error::from(io::ErrorKind::PermissionDenied)));
     }
 
     /// A planted symlink, FIFO or directory is refused at once; a FIFO

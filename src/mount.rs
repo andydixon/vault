@@ -809,6 +809,18 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
             .map_err(|e| Error::io("lock", &lock_path, &e))?,
         )
     };
+    // Before the key, too: a filesystem that cannot publish would fail
+    // every change after showing it, and lose it at the lock.
+    if o.writable {
+        let objects = vault.join("objects");
+        let probe = if objects.is_dir() { objects.as_path() } else { vault };
+        if !crate::platform::fs::can_publish(probe).map_err(|e| Error::io("write", probe, &e))? {
+            crate::bail!(
+                "{}; mount with --read-only, or move the vault to another filesystem",
+                crate::platform::fs::NO_PUBLISH
+            );
+        }
+    }
     harden_process()?;
     let mut secret = LockedBuf::new(2 + crate::crypto::kem::SEED_SIZE)?;
     ipc::read_stdin_exact(secret.as_mut_slice()).map_err(|_| Error::new("no key received"))?;
