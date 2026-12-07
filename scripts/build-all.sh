@@ -79,6 +79,19 @@ missing() {
 
 sha256() { if have sha256sum; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
 
+# Prints the rustc flag that replaces the build path $1 with $2 in the binaries, as build.sh
+# does, so they neither depend on nor reveal where they were built. rustc needs the path in
+# the host's own form (cygpath on Windows). RUSTFLAGS is split at white space, so a path
+# containing any is left as it is, with a warning.
+remap() {
+    from=$1
+    if [ "$host_os" = Windows ] && have cygpath; then from=$(cygpath -w "$from"); fi
+    case "$from" in
+        *[[:space:]]*) echo "warning: build path not remapped (it contains white space): $from" >&2 ;;
+        *) printf ' --remap-path-prefix=%s=%s' "$from" "$2" ;;
+    esac
+}
+
 # Writes the macOS application bundle for the desktop binary $1 into $2/Vault.app.
 bundle_app() {
     app="$2/Vault.app"
@@ -182,6 +195,8 @@ main() {
         case " $ALL " in *" $p "*) ;; *) echo "unknown platform: $p (one of: $ALL)" >&2; exit 2 ;; esac
     done
     cd "$root" || exit 1
+    RUSTFLAGS="${RUSTFLAGS:-}$(remap "$root" vault)$(remap "${CARGO_HOME:-$HOME/.cargo}" cargo)"
+    export RUSTFLAGS
     summary="" failed=0
     for p in $ALL; do
         case " $platforms " in *" $p "*) ;; *) continue ;; esac

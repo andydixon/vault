@@ -65,6 +65,13 @@ NFPM="go run github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.41.1"
 say() { echo "package: $*" >&2; }
 die() { say "$*"; exit 1; }
 
+# remap_flags SRC: rustc flags that replace the source tree's and cargo
+# home's paths in the binaries (as build.sh does), so a package neither
+# depends on nor reveals where it was built.
+remap_flags() {
+	echo "--remap-path-prefix=$1=vault --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=cargo"
+}
+
 # build_packages SRC OUTDIR VERSION: binaries, then one .deb, .rpm and
 # .pkg.tar.zst per architecture, into OUTDIR.
 build_packages() {
@@ -83,7 +90,7 @@ build_packages() {
 		nfarch=$arch
 		[[ $arch == arm ]] && nfarch=arm7
 		say "building $NAME for $arch ($t)"
-		flags="--remap-path-prefix=$src=vault"
+		flags=$(remap_flags "$src")
 		# zig's musl getrandom() never reaches the kernel on riscv64; have
 		# the getrandom crate issue the system call itself.
 		[[ $t == riscv64*-musl ]] && flags+=' --cfg getrandom_backend="linux_raw"'
@@ -151,7 +158,7 @@ desktop_package() {
 	t=$(desktop_triple "$arch") || die "no desktop target for $arch"
 	[[ $arch == amd64 || $arch == arm64 ]] && lib64="(64bit)"
 	say "building $DESKTOP_PACKAGE for $arch ($t, glibc $GLIBC)"
-	(cd "$src" && RUSTFLAGS="--remap-path-prefix=$src=vault" cargo zigbuild --quiet --release --locked \
+	(cd "$src" && RUSTFLAGS=$(remap_flags "$src") cargo zigbuild --quiet --release --locked \
 		-p vault-desktop --target "$t.$GLIBC") || die "desktop build for $arch failed"
 	install -D -m 0755 "$src/target/$t/release/vault-desktop" "$work/desktop-$arch/vault-desktop"
 	{

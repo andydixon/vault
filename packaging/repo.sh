@@ -32,6 +32,15 @@ REPO_GNUPGHOME=${REPO_GNUPGHOME:-$HOME/.config/repo.dixon.cx/gnupg}
 SUITE=stable
 COMPONENT=main
 ARCH_REPO=dixon # the pacman repository name: [dixon]
+# The container images that index the dnf and pacman repositories, pinned by
+# the digest of their multi-architecture index (looked up on 2026-12-07; a
+# tag can be moved, a digest cannot). To update: docker buildx imagetools
+# inspect fedora:42 (or archlinux:latest) and copy the new digest here.
+FEDORA_IMAGE=fedora:42@sha256:99e203b80b1c3d8f7e161ec10a68fd02b081ef83a3963553e513c82846b97814
+ARCH_IMAGE=archlinux@sha256:2c5ac1ad1892a11f26b77c0de62d15556ab4b11e97c166db9706f13e35ab77a7
+# The local image built from FEDORA_IMAGE, named after its digest so a new pin
+# builds a new image.
+REPO_TOOLS=repo-tools:fedora-${FEDORA_IMAGE:(-12)}
 
 say() { echo "repo: $*" >&2; }
 die() { say "$*"; exit 1; }
@@ -46,19 +55,27 @@ KEY=$(gpg --list-secret-keys --with-colons 2>/dev/null | awk -F: '/^fpr/{print $
 
 cd "$(git rev-parse --show-toplevel)"
 TAG=${1:-$(git describe --tags --abbrev=0)}
-git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || die "no tag $TAG"
+# The tag is resolved once, as a tag (not a branch of the same name), and that
+# commit is what gets built. Nothing checks who made the tag.
+COMMIT=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}") || die "no tag $TAG"
 VERSION=${TAG#v}
 export VERSION
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/src"
-git archive "$TAG" | tar -x -C "$WORK/src"
-gpg --batch --armor --export-secret-keys "$KEY" >"$WORK/signing.asc"
+git archive "$COMMIT" | tar -x -C "$WORK/src"
 
 # ---- build ----------------------------------------------------------------
-say "building $PACKAGE $VERSION for $ARCHS"
-RPM_SIGNING_KEY=$WORK/signing.asc build_packages "$WORK/src" "$WORK/out" "$VERSION"
+say "building $PACKAGE $VERSION (tag $TAG, commit $COMMIT) for $ARCHS"
+# nfpm signs each .rpm as it writes it and takes the key from a file, so the
+# private key is on disk for the build: readable by this user only, and
+# removed as soon as the build ends, however it ends, not when the script does.
+(
+	trap 'rm -f "$WORK/signing.asc"' EXIT
+	(umask 077 && gpg --batch --armor --export-secret-keys "$KEY" >"$WORK/signing.asc")
+	RPM_SIGNING_KEY=$WORK/signing.asc build_packages "$WORK/src" "$WORK/out" "$VERSION"
+)
 
 # ---- publish ---------------------------------------------------------------
 # One publisher at a time: the indexes cover every project's packages.
@@ -105,12 +122,12 @@ cp "$WORK"/out/*.deb "$pool/"
 # dnf: every architecture in one directory; dnf picks its own.
 mkdir -p "$REPO_DIR/rpm"
 cp "$WORK"/out/*.rpm "$REPO_DIR/rpm/"
-docker image inspect repo-tools:fedora >/dev/null 2>&1 ||
-	docker build -q -t repo-tools:fedora - >/dev/null <<-'EOF'
-	FROM fedora:42
+docker image inspect "$REPO_TOOLS" >/dev/null 2>&1 ||
+	docker build -q -t "$REPO_TOOLS" - >/dev/null <<-EOF
+	FROM $FEDORA_IMAGE
 	RUN dnf -y install createrepo_c && dnf clean all
 	EOF
-docker run --rm --user "$(id -u):$(id -g)" -v "$REPO_DIR/rpm:/repo" repo-tools:fedora \
+docker run --rm --user "$(id -u):$(id -g)" -v "$REPO_DIR/rpm:/repo" "$REPO_TOOLS" \
 	createrepo_c --quiet --update --general-compress-type=gz /repo
 sign --armor --detach-sign -o "$REPO_DIR/rpm/repodata/repomd.xml.asc" "$REPO_DIR/rpm/repodata/repomd.xml"
 cat >"$REPO_DIR/rpm/dixon.repo" <<EOF
@@ -138,7 +155,7 @@ for a in $(tr ' ' '\n' <<<"$added" | sort -u); do
 	dir=$REPO_DIR/arch/$a
 	# A fresh database of every package here; -p keeps the newest version.
 	rm -f "$dir/$ARCH_REPO".{db,files}{,.tar.gz}{,.sig}
-	docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$dir:/repo" -w /repo archlinux:latest \
+	docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$dir:/repo" -w /repo "$ARCH_IMAGE" \
 		sh -c "repo-add --quiet --prevent-downgrade $ARCH_REPO.db.tar.gz *.pkg.tar.zst" 2>&1 |
 		{ grep -v "newer version\|^$" >&2 || true; }
 	for db in $ARCH_REPO.db $ARCH_REPO.files; do
