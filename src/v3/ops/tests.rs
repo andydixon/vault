@@ -243,3 +243,150 @@ fn sink_adds_replaces_and_rolls_back() {
         .unwrap_err();
     assert_eq!(e.kind, Kind::IsDir);
 }
+
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().flatten() {
+        if e.file_type().unwrap().is_dir() {
+            copy_dir(&e.path(), &to.join(e.file_name()));
+        } else {
+            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+        }
+    }
+}
+
+fn root_slot(v: &Vault, vid: &[u8; 16], me: &crate::crypto::kem::Identity, slot: u64) -> std::path::PathBuf {
+    let k_loc = crate::v3::crypto::locator_key(vid, me.seed());
+    v.objs.path(&crate::v3::crypto::locator(&k_loc, &format!("root/{slot}")))
+}
+
+fn flip(p: &std::path::Path) {
+    let mut b = std::fs::read(p).unwrap();
+    b[200] ^= 1;
+    std::fs::write(p, &b).unwrap();
+}
+
+fn no_history() -> Settings {
+    let mut s = Settings::default();
+    s.history.keep = 0;
+    s.trash.enabled = false;
+    s
+}
+
+/// O-09(a): with the newer root slot damaged the vault runs one commit
+/// back, and that commit's data looks unreferenced. The scrub says so and
+/// collection refuses, so `vault recover` still has it to rebuild from.
+#[test]
+fn a_damaged_root_slot_is_reported_and_stops_collection() {
+    let (_d, dir, vid) = fresh("v3-gc-slot");
+    let me = ident();
+    let v = Vault::open(&dir, vid, &me, Some(no_history())).unwrap();
+    put(&v, "old", &random(300_000));
+    v.commit().unwrap();
+    put(&v, "new", &random(300_000));
+    assert_eq!(v.commit().unwrap(), 2);
+    let cancel = AtomicBool::new(false);
+    assert!(scrub(&v, false, None, 0, None, &cancel, &mut |_| {}).unwrap().problems.is_empty());
+    flip(&root_slot(&v, &vid, &me, 0));
+    let v = Vault::open(&dir, vid, &me, None).unwrap();
+    assert!(v.resolve("old").is_ok() && v.resolve("new").is_err(), "one commit back, as before");
+    let rep = scrub(&v, false, None, 0, None, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(rep.problems.len(), 1, "{rep:?}");
+    assert!(rep.problems[0].what.contains("root slot") && rep.problems[0].what.contains("vault recover"));
+    let before = v.objs.list().unwrap();
+    for dry in [true, false] {
+        let e = gc(&v, dry, 4, &cancel, &mut |_| {}).unwrap_err();
+        assert_eq!(e.kind, Kind::Corrupt);
+        assert!(e.msg.contains("vault recover") && e.msg.contains("nothing was removed"), "{e}");
+    }
+    assert_eq!(v.objs.list().unwrap(), before);
+    // What collection would have deleted is what Lifeboat needs: the lost
+    // commit is still whole.
+    let s = crate::v3::lifeboat::scan(&dir, vid, &me, &mut |_| {}).unwrap();
+    assert_eq!(s.intact, Some(1));
+    assert_eq!(s.chunks, 2, "both files' chunks are still there");
+    // Once the vault is changed again the slot is rewritten and
+    // collection works.
+    put(&v, "newer", b"x");
+    v.commit().unwrap();
+    let v = Vault::open(&dir, vid, &me, None).unwrap();
+    assert!(scrub(&v, false, None, 0, None, &cancel, &mut |_| {}).unwrap().problems.is_empty());
+    assert!(gc(&v, false, 4, &cancel, &mut |_| {}).unwrap().removed.objects > 0);
+}
+
+/// O-09(b): while collection deletes, and after, the fallback root slot
+/// names only pages that still exist.
+#[test]
+fn gc_never_leaves_the_fallback_root_naming_deleted_pages() {
+    let (d, dir, vid) = fresh("v3-gc-fallback");
+    let me = ident();
+    let v = Vault::open(&dir, vid, &me, Some(no_history())).unwrap();
+    put(&v, "a", &random(300_000));
+    v.commit().unwrap();
+    put(&v, "a", &random(300_000));
+    put(&v, "b", b"bee");
+    v.commit().unwrap();
+    // The vault as a crash would leave it once the sweep has deleted.
+    let mid = d.0.join("mid");
+    let cancel = AtomicBool::new(false);
+    let mut swept = 0;
+    let r = gc(&v, false, usize::MAX, &cancel, &mut |_| {
+        swept += 1;
+        copy_dir(&dir, &mid);
+    })
+    .unwrap();
+    assert_eq!(swept, 1);
+    assert!(r.removed.objects > 0);
+    drop(v);
+    for at in [&mid, &dir] {
+        let w = Vault::open(at, vid, &me, None).unwrap();
+        let newer = w.root().unwrap().generation;
+        flip(&root_slot(&w, &vid, &me, newer % 2));
+        let w = Vault::open(at, vid, &me, None).unwrap();
+        assert_eq!(w.root().unwrap().generation, newer - 1, "the fallback slot");
+        let rep = scrub(&w, false, None, 0, None, &cancel, &mut |_| {}).unwrap();
+        assert_eq!(rep.problems.len(), 1, "only the damaged slot itself: {rep:?}");
+        assert_eq!(text(&w, "b"), "bee");
+        assert_eq!(w.read(w.resolve("a").unwrap(), 0, 1 << 20).unwrap().len(), 300_000);
+    }
+}
+
+/// O-09(c): a deleted snapshot's data goes at the next collection even
+/// though a later snapshot's tree still lists it.
+#[test]
+fn a_deleted_snapshot_is_reclaimed_despite_later_snapshots() {
+    let (_d, dir, vid) = fresh("v3-snap-gc");
+    let me = ident();
+    let v = Vault::open(&dir, vid, &me, Some(no_history())).unwrap();
+    let a = put(&v, "a", &random(300_000));
+    v.commit().unwrap();
+    let chunk = v.map_entries(&v.inode_of(a).unwrap().map).unwrap()[0].1.clone();
+    let chunk = v.objs.path(&Id::parse(&chunk.o).unwrap());
+    snapshot_create(&v, "first", "").unwrap();
+    v.unlink(1, "a", true).unwrap();
+    put(&v, "b", &random(300_000));
+    snapshot_create(&v, "second", "").unwrap();
+    snapshot_create(&v, "third", "").unwrap();
+    let cancel = AtomicBool::new(false);
+    gc(&v, false, 64, &cancel, &mut |_| {}).unwrap();
+    assert!(chunk.exists(), "held by the first snapshot");
+    snapshot_delete(&v, "first").unwrap();
+    let r = gc(&v, false, 64, &cancel, &mut |_| {}).unwrap();
+    assert!(r.removed.bytes >= 300_000, "{r:?}");
+    assert!(!chunk.exists(), "the deleted snapshot's data is reclaimed");
+    // The later snapshots and the live tree are whole.
+    let v = Vault::open(&dir, vid, &me, None).unwrap();
+    let rep = scrub(&v, false, None, 0, None, &cancel, &mut |_| {}).unwrap();
+    assert!(rep.problems.is_empty(), "{rep:?}");
+    for name in ["second", "third"] {
+        let (_, s) = snapshot(&v, name).unwrap();
+        let held = files(&v, s.tree.as_deref()).unwrap();
+        assert_eq!(held.keys().collect::<Vec<_>>(), ["/b"]);
+        for (_, i) in held.values() {
+            assert_eq!(v.read_inode(i, 0, 1 << 20).unwrap().len() as u64, i.size);
+        }
+    }
+    assert_eq!(storage(&v).unwrap().unreferenced.objects, 0);
+    snapshot_restore(&v, "second", "", Some("back")).unwrap();
+    assert_eq!(v.stat(v.resolve("back/b").unwrap()).unwrap().size, 300_000);
+}

@@ -13,6 +13,7 @@ use super::tree::Tree;
 use super::vault::{Inode, NodeKind, Root, Settings, Vault, keys, read_key_record};
 use crate::crypto::kem::Identity;
 use crate::error::{Error, Kind, Result};
+use crate::platform::fs as pfs;
 use crate::secret::SecretVec;
 use crate::store::Id;
 use serde::Serialize;
@@ -155,6 +156,25 @@ pub fn scan(dir: &Path, vid: [u8; 16], me: &Identity, progress: &mut dyn FnMut(u
     Ok(s)
 }
 
+/// The directory `rel` (slash-separated) inside the plain output `out`,
+/// created as needed. As with `get -r`, every component must be a plain
+/// name and is opened without following symlinks, so no recovered name
+/// (they come from the vault's metadata, here perhaps from stray pages)
+/// can place a file outside `out`.
+fn plain_dir(out: &Path, rel: &str) -> Result<pfs::Dir> {
+    let mut dir = pfs::Dir::open(out).map_err(|e| Error::io("open", out, &e))?;
+    for part in rel.split('/').filter(|p| !p.is_empty()) {
+        dir = dir.subdir(std::ffi::OsStr::new(part)).map_err(|e| {
+            Error::new(format!(
+                "{}: {}",
+                crate::util::printable(&dir.path().join(part).to_string_lossy()),
+                crate::util::io_reason(&e)
+            ))
+        })?;
+    }
+    Ok(dir)
+}
+
 /// The files to recover: from a root, or rebuilt from leaf pages.
 /// How, from which generation, with which settings, and what.
 type Plan = (String, Option<u64>, Settings, BTreeMap<String, Inode>);
@@ -270,8 +290,7 @@ pub fn recover(dir: &Path, vid: [u8; 16], me: &Identity, s: &Scan, out: &Path, p
             if let Some(d) = &dst {
                 d.mkdir_all(path)?;
             } else if plain && !dry_run {
-                let p = out.join(path.trim_start_matches('/'));
-                crate::platform::fs::create_private_dir_all(&p).map_err(|e| Error::io("mkdir", &p, &e))?;
+                plain_dir(out, path)?;
             }
             continue;
         }
@@ -282,7 +301,7 @@ pub fn recover(dir: &Path, vid: [u8; 16], me: &Identity, s: &Scan, out: &Path, p
             missing.push((0, i.size));
         }
         let (ddir, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let mut sink: Option<(u64, std::fs::File)> = None;
+        let mut sink: Option<(pfs::Dir, std::fs::File, std::ffi::OsString)> = None;
         if let Some(d) = &dst {
             let parent = d.mkdir_all(ddir)?;
             let ino = d.create(parent, name, i.mode)?;
@@ -299,13 +318,11 @@ pub fn recover(dir: &Path, vid: [u8; 16], me: &Identity, s: &Scan, out: &Path, p
             d.set_attr(ino, None, Some(i.mtime))?;
             d.commit()?;
         } else if plain && !dry_run {
-            let p = out.join(path.trim_start_matches('/'));
-            if let Some(parent) = p.parent() {
-                crate::platform::fs::create_private_dir_all(parent).map_err(|e| Error::io("mkdir", parent, &e))?;
-            }
-            let f = crate::platform::fs::create_new_private(&p).map_err(|e| Error::io("open", &p, &e))?;
-            f.set_len(i.size).map_err(|e| Error::io("truncate", &p, &e))?;
-            sink = Some((0, f));
+            let pdir = plain_dir(out, ddir)?;
+            let (f, tmp) = pdir
+                .create_temp(".vault-recover-")
+                .map_err(|e| Error::io("open", pdir.path(), &e))?;
+            sink = Some((pdir, f, tmp));
         } else {
             for (idx, c) in &entries {
                 if !src.objs.exists(&Id::parse(&c.o).unwrap_or(Id([0; 16])))
@@ -315,21 +332,33 @@ pub fn recover(dir: &Path, vid: [u8; 16], me: &Identity, s: &Scan, out: &Path, p
                 }
             }
         }
-        if let Some((_, mut f)) = sink {
+        if let Some((pdir, mut f, tmp)) = sink {
             use std::io::{Seek, SeekFrom, Write};
-            for (idx, c) in &entries {
-                let at = idx * cs;
-                match src.load_chunk(c, &mut buf) {
-                    Ok(()) => {
-                        f.seek(SeekFrom::Start(at))
-                            .and_then(|_| f.write_all(buf.expose()))
-                            .map_err(|e| Error::io("write", &out.join(path.trim_start_matches('/')), &e))?;
+            let p = pdir.path().join(name);
+            // Published under its name (a checked component, replacing
+            // nothing) once written; never left under the temporary one.
+            let r = (|| -> Result<()> {
+                f.set_len(i.size).map_err(|e| Error::io("truncate", &p, &e))?;
+                for (idx, c) in &entries {
+                    let at = idx * cs;
+                    match src.load_chunk(c, &mut buf) {
+                        Ok(()) => {
+                            f.seek(SeekFrom::Start(at))
+                                .and_then(|_| f.write_all(buf.expose()))
+                                .map_err(|e| Error::io("write", &p, &e))?;
+                        }
+                        Err(_) => missing.push((at, c.n as u64)),
                     }
-                    Err(_) => missing.push((at, c.n as u64)),
+                    rep.bytes += c.n as u64;
                 }
-                rep.bytes += c.n as u64;
+                f.sync_all().map_err(|e| Error::io("sync", &p, &e))?;
+                pdir.publish(&tmp, std::ffi::OsStr::new(name))
+                    .map_err(|e| Error::io("publish", &p, &e))
+            })();
+            if r.is_err() {
+                let _ = pdir.remove(&tmp);
             }
-            f.sync_all().map_err(|e| Error::io("sync", out, &e))?;
+            r?;
         }
         if missing.is_empty() {
             rep.complete += 1;
@@ -434,5 +463,51 @@ mod tests {
         assert_eq!(r.method, "rebuilt from pages");
         assert_eq!(r.files, 2);
         assert_eq!(r.partial.len(), 1);
+    }
+
+    /// O-19: names come from authenticated metadata, but `--plain` writes
+    /// them to an ordinary directory, so each component is checked as
+    /// `get -r` checks it. A directory entry named `../escaped` (which
+    /// nothing in this program creates) must not leave the output.
+    #[test]
+    fn plain_recovery_stays_inside_the_output() {
+        let (d, dir, vid) = fresh("v3-lifeboat-plain");
+        let me = ident();
+        let v = Vault::open(&dir, vid, &me, None).unwrap();
+        let ok = v.create(1, "ok", 0o600).unwrap();
+        v.write(ok, 0, b"fine").unwrap();
+        // The entry's value is the inode number, big-endian; these eight
+        // bytes are also what `put_entry` writes for a six-letter string.
+        let ino = u64::from_be_bytes(*b"\"aaaaaa\"");
+        let mut i = v.inode_of(ok).unwrap();
+        i.name = "../escaped".into();
+        i.map = Default::default();
+        i.size = 0;
+        v.put_inode_raw(ino, &i).unwrap();
+        v.put_entry(&keys::dirent(1, "../escaped"), &"aaaaaa").unwrap();
+        v.commit().unwrap();
+        let listed = crate::v3::ops::files(&v, v.tree_root().unwrap().as_deref()).unwrap();
+        assert!(listed.contains_key("/../escaped"), "{:?}", listed.keys());
+
+        let s = scan(&dir, vid, &me, &mut |_| {}).unwrap();
+        let out = d.0.join("out");
+        let e = recover(&dir, vid, &me, &s, &out, true, false).unwrap_err();
+        assert!(e.msg.contains("invalid path component"), "{e}");
+        assert!(!d.0.join("escaped").exists(), "wrote outside the output directory");
+        let left: Vec<_> = std::fs::read_dir(&out).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(left.iter().all(|n| n == "ok"), "no temporary file is left: {left:?}");
+
+        // Nor through a symlink planted inside the output.
+        #[cfg(unix)]
+        {
+            let outside = d.0.join("outside");
+            std::fs::create_dir(&outside).unwrap();
+            let out = d.0.join("out2");
+            std::fs::create_dir(&out).unwrap();
+            std::os::unix::fs::symlink(&outside, out.join("docs")).unwrap();
+            assert!(plain_dir(&out, "/docs/sub").is_err());
+            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+            assert!(plain_dir(&out, "/real/sub").unwrap().path().ends_with("real/sub"));
+        }
     }
 }

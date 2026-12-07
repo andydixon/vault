@@ -27,7 +27,8 @@ vault upgrade --to 2 -o OUT         VAULT 3 → a new VAULT 2 vault (the way bac
    names are done), so an interruption resumes exactly. Writes by that
    key are refused until its import finishes. Names VAULT 3 cannot hold at
    their own path (VAULT 2 allows a file `a` and a file `a/b`) get a
-   suffix and are listed in the state.
+   suffix and are listed in the state; so are names with a component over
+   255 bytes, which is cut and ends in a hash of the whole component.
 3. **Verify**: plaintext SHA-256 of every imported file against the
    legacy original.
 4. **Activate**: recorded per key; then point `VAULT_DIR` at DEST.

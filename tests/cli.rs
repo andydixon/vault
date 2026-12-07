@@ -1182,3 +1182,121 @@ fn v3_add_and_mv_into_folders() {
     let o = e.run(RUST, Some(REAL), &["get", "id/scan.jpg", "-o", "out.jpg"]);
     assert_eq!(String::from_utf8_lossy(&o.stderr), "vault: out.jpg already exists\n");
 }
+
+/// Every object file of the vault with its content.
+fn v3_objects(e: &Env) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    for shard in std::fs::read_dir(e.dir.join("store/objects")).unwrap().flatten() {
+        for f in std::fs::read_dir(shard.path()).unwrap().flatten() {
+            out.insert(f.path(), std::fs::read(f.path()).unwrap());
+        }
+    }
+    out
+}
+
+/// A damaged newer root slot still falls back one commit, but not
+/// silently: every command warns, `verify` fails and names it, and `gc`
+/// and `verify --repair` refuse to delete what `vault recover` could
+/// rebuild the lost commit from.
+#[test]
+fn v3_damaged_root_slot_is_reported_and_nothing_is_collected() {
+    let e = Env::new("v3-slot");
+    genkey(&e, RUST, false);
+    e.ok(RUST, None, &["init", "--format", "3"]);
+    for name in ["a.txt", "b.txt"] {
+        e.write(name, name.as_bytes());
+        e.ok(RUST, Some(REAL), &["add", name]);
+    }
+    let before = v3_objects(&e);
+    e.write("c.txt", b"c.txt");
+    e.ok(RUST, Some(REAL), &["add", "c.txt"]);
+    assert!(e.ok(RUST, Some(REAL), &["verify"]).ends_with("ok\n"));
+    // Root slots are the only objects ever replaced: the one this commit
+    // rewrote is the newer slot.
+    let after = v3_objects(&e);
+    let rewritten: Vec<&PathBuf> = after
+        .iter()
+        .filter(|(p, b)| before.get(*p).is_some_and(|old| old != *b))
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(rewritten.len(), 1, "{rewritten:?}");
+    let mut b = after[rewritten[0]].clone();
+    b[200] ^= 1;
+    std::fs::write(rewritten[0], &b).unwrap();
+    let damaged = v3_objects(&e);
+
+    let o = e.run(RUST, Some(REAL), &["ls"]);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "a.txt\nb.txt\n", "one commit back, as before");
+    assert!(
+        stderr(&o).starts_with("warning: a root slot is damaged or missing"),
+        "{}",
+        stderr(&o)
+    );
+    let o = e.run(RUST, Some(REAL), &["verify"]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(
+        out.contains("a root slot is damaged") && out.contains("vault recover") && !out.ends_with("ok\n"),
+        "{out}"
+    );
+    for args in [&["gc"][..], &["gc", "--dry-run"], &["verify", "--repair", "-f"]] {
+        let o = e.run(RUST, Some(REAL), args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        let err = stderr(&o);
+        assert!(err.lines().last().unwrap().starts_with("vault: "), "{err}");
+        assert!(err.contains("vault recover") && err.contains("nothing was re"), "{args:?}: {err}");
+    }
+    assert!(v3_objects(&e) == damaged, "nothing was removed or rewritten");
+    // The lost commit is still there for Lifeboat to see.
+    let o = e.run(RUST, Some(REAL), &["recover", "--scan"]);
+    let scan = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(scan.contains("1 damaged"), "{scan}");
+    // The next change rewrites the slot; then collection works again.
+    e.ok(RUST, Some(REAL), &["mkdir", "after"]);
+    let o = e.run(RUST, Some(REAL), &["verify"]);
+    assert!(o.status.success() && stderr(&o).is_empty(), "{}", stderr(&o));
+    e.ok(RUST, Some(REAL), &["gc"]);
+}
+
+/// VAULT 3 names may hold control characters; listings, the recycle bin
+/// and confirmation prompts show them escaped, so a name cannot drive the
+/// terminal. The stored name is unchanged.
+#[test]
+#[cfg(unix)]
+fn v3_names_with_control_characters_are_shown_escaped() {
+    let e = Env::new("v3-names");
+    genkey(&e, RUST, false);
+    e.ok(RUST, None, &["init", "--format", "3"]);
+    let bad = "bad\x1b[2Jname\u{202e}";
+    let shown = "bad\\u{1b}[2Jname\\u{202e}";
+    e.write(&format!("in/{bad}"), b"x");
+    e.write("in/fine", b"y");
+    e.ok(RUST, Some(REAL), &["add", "in"]);
+    assert_eq!(e.ok(RUST, Some(REAL), &["ls", "in"]), format!("{shown}\nfine\n"));
+    let clean = |s: &str| !s.contains('\x1b') && !s.contains('\u{202e}');
+    let list = e.ok(RUST, Some(REAL), &["list"]);
+    assert!(clean(&list) && list.contains(&format!("in/{shown}\n")), "{list}");
+    assert_eq!(e.ok(RUST, Some(REAL), &["ls", &format!("in/{bad}")]), format!("in/{shown}\n"));
+    e.ok(RUST, Some(REAL), &["snapshot", "create", "s"]);
+    let snap = e.ok(RUST, Some(REAL), &["snapshot", "show", "s"]);
+    assert!(clean(&snap) && snap.contains(shown), "{snap}");
+    // No terminal: the question cannot be asked, but the names were shown.
+    let o = e.run(RUST, Some(REAL), &["rm", "-r", "in"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        clean(&stderr(&o)) && stderr(&o).contains(&format!("    in/{shown}\n")),
+        "{}",
+        stderr(&o)
+    );
+    e.ok(RUST, Some(REAL), &["rm", &format!("in/{bad}")]);
+    let diff = e.ok(RUST, Some(REAL), &["snapshot", "diff", "s"]);
+    assert_eq!(diff, format!("- in/{shown}\n"));
+    let bin = e.ok(RUST, Some(REAL), &["trash", "list"]);
+    assert!(clean(&bin) && bin.ends_with(&format!("in/{shown}\n")), "{bin}");
+    // The name itself is as it was stored.
+    let item = bin.split_whitespace().next().unwrap().to_string();
+    let o = e.run(RUST, Some(REAL), &["trash", "restore", &item]);
+    assert!(o.status.success() && clean(&stderr(&o)), "{}", stderr(&o));
+    e.ok(RUST, Some(REAL), &["get", "-r", "in", "-o", "back"]);
+    assert_eq!(std::fs::read(e.dir.join("back").join(bad)).unwrap(), b"x");
+}

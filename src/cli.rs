@@ -1624,7 +1624,7 @@ fn confirm(intro: &str, names: &[String], question: &str) -> bool {
             say!("    … and {} more", names.len() - i);
             break;
         }
-        say!("    {n}");
+        say!("    {}", util::printable(n));
     }
     match term::confirm(question) {
         Ok(b) => b,

@@ -55,11 +55,13 @@ emergency lock or a crash they stay, unreferenced, as in the table above.
 | writing chunks or pages | unreachable objects with this key's tag | none; the last commit is current | `vault gc` |
 | writing the root's temporary file | `.pending-*` in a shard | none | `vault gc` removes temporaries |
 | the root rename itself | old or new slot, never a mix | that commit or the one before | none |
-| a damaged newer root slot | – | the older slot is used | none; the next commit rewrites it |
+| a damaged or missing root slot | – | the other slot is used; every command warns, `vault verify` fails, `vault gc` and `verify --repair` refuse | `vault recover` if the newest commit matters; otherwise the next commit rewrites the slot |
+| the first commit, between its two key records | one key record | none | the next commit writes the other copy |
 | both slots or pages damaged | – | `vault` reports corruption | `vault recover` |
 | `vault gc` | some unreachable objects remain | none | run it again |
 | `vault upgrade` | see MIGRATION_RECOVERY.md | | |
 
-Tested: `src/v3/vault/tests.rs` (damaged newer root falls back,
-conflicting writers, revocation before commit), `tests/mount.rs`
+Tested: `src/v3/vault/tests.rs` (damaged newer root falls back and is
+reported, a lost key record copy is written again, conflicting writers,
+revocation before commit), `tests/mount.rs`
 (`vault3_mount`: emergency revoke keeps committed data only).

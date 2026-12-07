@@ -64,7 +64,8 @@ One commit point per transaction: the durable rename of a root slot.
    existing name); chunk maps and the metadata tree are written as new
    pages, bottom up.
 2. Every shard directory that received an entry is synced.
-3. On the first commit of a key, its two key records are written.
+3. On the first commit of a key, its two key records are written (a later
+   commit writes a copy that is absent, from the one that exists).
 4. The root (generation g+1, tree root, counters, settings) is written to
    a temporary file, synced, renamed over slot (g+1) mod 2, and the shard
    is synced. Before the rename, the slots are re-read: if the newest
@@ -79,7 +80,10 @@ A crash before step 4's rename leaves the previous root current and some
 unreachable objects (reclaimed by `vault gc`); after it, the new root.
 Recovery needs no replay: opening reads both slots and takes the valid
 one with the higher generation, so a torn or damaged newer slot falls back
-to the previous commit.
+to the previous commit. The fallback is reported: commands warn, `vault
+verify` fails, and `vault gc` refuses to run until the slot has been
+rewritten, because the lost commit's data is what `vault recover` works
+from.
 
 **Why there is no separate write-ahead journal.** Everything a commit
 needs is written before the one rename that makes it visible, so there is

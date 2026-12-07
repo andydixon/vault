@@ -179,10 +179,14 @@ pub fn start(src: &Path, dest: &Path, progress: &mut dyn FnMut(&str)) -> Result<
     }
     let m = dest.join(MANIFEST);
     let tmp = dest.join(".legacy.manifest.tmp");
-    std::fs::write(&tmp, manifest).map_err(|e| Error::io("write", &tmp, &e))?;
-    std::fs::File::open(&tmp)
-        .and_then(|f| f.sync_all())
-        .map_err(|e| Error::io("sync", &tmp, &e))?;
+    // Synced through the handle it was written with: Windows refuses to
+    // flush a file opened only for reading.
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp).map_err(|e| Error::io("open", &tmp, &e))?;
+        f.write_all(manifest.as_bytes()).map_err(|e| Error::io("write", &tmp, &e))?;
+        f.sync_all().map_err(|e| Error::io("sync", &tmp, &e))?;
+    }
     std::fs::rename(&tmp, &m).map_err(|e| Error::io("rename", &m, &e))?;
     crate::platform::fs::sync_dir(dest).map_err(|e| Error::io("sync", dest, &e))?;
     Ok(id)
@@ -300,11 +304,29 @@ pub fn import(
     Ok(rep)
 }
 
+/// A path component VAULT 3 can hold. VAULT 2 limits only the whole name
+/// (1024 bytes); a component over 255 bytes is cut at a character boundary
+/// and ends in a hash of the whole of it, so different long names stay
+/// different and the same name always gets the same place.
+fn fit(part: &str) -> String {
+    use super::vault::MAX_NAME;
+    if part.len() <= MAX_NAME {
+        return part.to_string();
+    }
+    let tag = format!("~{}", &crate::store::hex(&Sha256::digest(part.as_bytes()))[..16]);
+    let mut cut = MAX_NAME - tag.len();
+    while !part.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{tag}", &part[..cut])
+}
+
 /// A free VAULT 3 path for a VAULT 2 name: its own, unless a file sits
-/// where a directory must be (VAULT 2 allows `a` and `a/b` together).
+/// where a directory must be (VAULT 2 allows `a` and `a/b` together) or a
+/// component is longer than VAULT 3 allows (see [`fit`]).
 fn place(v: &Vault, name: &str) -> Result<String> {
-    let want = format!("/{name}");
-    let parts: Vec<&str> = name.split('/').collect();
+    let parts: Vec<String> = name.split('/').map(fit).collect();
+    let want = format!("/{}", parts.join("/"));
     let mut ino = ROOT_INO;
     let mut clash = false;
     for p in &parts[..parts.len() - 1] {
@@ -320,17 +342,12 @@ fn place(v: &Vault, name: &str) -> Result<String> {
     if !clash && v.resolve(&want).is_err() {
         return Ok(want);
     }
+    let (last, dirs) = parts.split_last().expect("a name has a component");
     for n in 1.. {
-        let alt = format!(
-            "/{}",
-            parts
-                .iter()
-                .map(|p| p.to_string())
-                .collect::<Vec<_>>()
-                .join(" (from VAULT 2)/")
-                .replace("//", "/")
-        );
-        let alt = if n == 1 { alt } else { format!("{alt} {n}") };
+        // The marks can push a component over the limit again.
+        let mut alt: Vec<String> = dirs.iter().map(|p| fit(&format!("{p} (from VAULT 2)"))).collect();
+        alt.push(if n == 1 { last.clone() } else { fit(&format!("{last} {n}")) });
+        let alt = format!("/{}", alt.join("/"));
         if v.resolve(&alt).is_err() {
             return Ok(alt);
         }

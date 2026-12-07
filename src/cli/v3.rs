@@ -99,6 +99,9 @@ fn open(ctx: &mut Ctx, id: [u8; 16], exclusive: bool) -> Result<(Vault, lock::Lo
     let me = super::key_identity(&ctx.key()?)?;
     let l = lock::lock_vault(&dir, exclusive)?;
     let v = Vault::open(&dir, id, &me, None)?;
+    if v.root_slot_damaged() {
+        say!("warning: {}; {}", ops::ROOT_SLOT_DAMAGED, ops::ROOT_SLOT_ADVICE);
+    }
     if exclusive && upgrade::importing(&v)? {
         crate::bail!(
             "an upgrade import for this key is in progress; finish it with vault upgrade --resume -o {}",
@@ -444,7 +447,7 @@ fn list(pos: &[String], ctx: &mut Ctx, id: [u8; 16], recursive: bool) -> Result<
             if !base.is_empty() && p != base && !p.starts_with(&format!("{base}/")) {
                 continue;
             }
-            let shown = p.trim_start_matches('/');
+            let shown = util::printable(p.trim_start_matches('/'));
             match i.k {
                 NodeKind::File => out(&format!("{:>10}  {}  {shown}\n", human_size(i.size), when(i.mtime))),
                 NodeKind::Dir => out(&format!("{:>10}  {}  {shown}/\n", "-", when(i.mtime))),
@@ -454,12 +457,16 @@ fn list(pos: &[String], ctx: &mut Ctx, id: [u8; 16], recursive: bool) -> Result<
     }
     let a = v.stat(ino)?;
     if a.kind == NodeKind::File {
-        out(&format!("{}\n", start.trim_matches('/')));
+        out(&format!("{}\n", util::printable(start.trim_matches('/'))));
         return Ok(0);
     }
     for (name, c) in v.readdir(ino)? {
         let a: Attr = v.stat(c)?;
-        out(&format!("{name}{}\n", if a.kind == NodeKind::Dir { "/" } else { "" }));
+        out(&format!(
+            "{}{}\n",
+            util::printable(&name),
+            if a.kind == NodeKind::Dir { "/" } else { "" }
+        ));
     }
     Ok(0)
 }
@@ -528,7 +535,7 @@ fn get(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
                 }
                 NodeKind::File => {
                     extract(v, c, dir, &n)?;
-                    say!("extracted {}", shown.join(&name).display());
+                    say!("extracted {}", util::printable(&shown.join(&name).to_string_lossy()));
                 }
             }
         }
@@ -569,7 +576,11 @@ fn transfer(pos: &[String], ctx: &mut Ctx, id: [u8; 16], copy: bool) -> Result<i
                 e
             }
         })?;
-        say!("moved {} -> {}", pos[0], v.path_of(src)?.trim_start_matches('/'));
+        say!(
+            "moved {} -> {}",
+            util::printable(&pos[0]),
+            util::printable(v.path_of(src)?.trim_start_matches('/'))
+        );
     } else {
         if a.kind == NodeKind::Dir && !ctx.flags.r {
             crate::bail!("{}: is a directory (cp -r copies a directory)", pos[0]);
@@ -712,11 +723,11 @@ fn snapshot(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
                 out(&format!(
                     "{seq:>5}  {}  {}{}\n",
                     when(s.time),
-                    s.name,
+                    util::printable(&s.name),
                     if s.desc.is_empty() {
                         String::new()
                     } else {
-                        format!("  ({})", s.desc)
+                        format!("  ({})", util::printable(&s.desc))
                     }
                 ));
             }
@@ -725,7 +736,7 @@ fn snapshot(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
             want(rest, 1, 1)?;
             let (_, s) = ops::snapshot(&v, &rest[0])?;
             for (p, (_, i)) in ops::files(&v, s.tree.as_deref())? {
-                let shown = p.trim_start_matches('/');
+                let shown = util::printable(p.trim_start_matches('/'));
                 if i.k == NodeKind::Dir {
                     out(&format!("{:>10}  {}  {shown}/\n", "-", when(i.mtime)));
                 } else {
@@ -743,7 +754,7 @@ fn snapshot(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
                     ops::Change::Removed => '-',
                     ops::Change::Modified => 'M',
                 };
-                out(&format!("{mark} {}\n", p.trim_start_matches('/')));
+                out(&format!("{mark} {}\n", util::printable(p.trim_start_matches('/'))));
             }
         }
         "restore" => {
@@ -788,12 +799,12 @@ fn history(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
                     "{seq:>5}  {}  {:>10}  {}{}{}\n",
                     when(ver.time),
                     human_size(ver.size),
-                    ver.why,
+                    util::printable(&ver.why),
                     if ver.pinned { "  pinned" } else { "" },
                     if ver.label.is_empty() {
                         String::new()
                     } else {
-                        format!("  {}", ver.label)
+                        format!("  {}", util::printable(&ver.label))
                     }
                 ));
             }
@@ -836,9 +847,9 @@ fn history(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
                         when(ver.time),
                         ver.size,
                         ver.mode,
-                        ver.why,
+                        util::printable(&ver.why),
                         ver.pinned,
-                        ver.label
+                        util::printable(&ver.label)
                     ));
                 }
                 None => crate::bail!("export needs -o FILE"),
@@ -880,7 +891,7 @@ fn trash(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
                     "{seq:>5}  {}  {:>10}  {}\n",
                     when(t.time),
                     human_size(size),
-                    t.path.trim_start_matches('/')
+                    util::printable(t.path.trim_start_matches('/'))
                 ));
             }
         }
@@ -890,7 +901,7 @@ fn trash(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
                 .parse()
                 .map_err(|_| err(Kind::Invalid, "give the item number (vault trash lists them)"))?;
             let p = ops::trash_restore(&v, seq, rest.get(1).map(String::as_str))?;
-            say!("restored {}", p.trim_start_matches('/'));
+            say!("restored {}", util::printable(p.trim_start_matches('/')));
         }
         "remove" | "empty" => {
             let seqs: Vec<u64> = if sub == "empty" {
@@ -1009,6 +1020,9 @@ fn verify(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
     }
     let plan = {
         let (v, _l) = open(ctx, id, false)?;
+        if v.root_slot_damaged() {
+            crate::bail!("nothing was repaired: {}; {}", ops::ROOT_SLOT_DAMAGED, ops::ROOT_SLOT_ADVICE);
+        }
         let r = ops::gc(&v, true, 256, &AtomicBool::new(false), &mut |_| {})?;
         if r.removed.objects == 0 && r.expired_trash == 0 && r.expired_versions == 0 {
             say!("nothing to repair");
@@ -1039,7 +1053,9 @@ fn scrub(pos: &[String], ctx: &mut Ctx, id: [u8; 16], verify: bool) -> Result<i3
     let from = if resume { v.get_entry::<u64>(b"x")?.unwrap_or(0) } else { 0 };
     let cancel = AtomicBool::new(false);
     let r = ops::scrub(&v, ctx.flags.metadata, rate, from, budget, &cancel, &mut |_| {})?;
-    if budget.is_some() || resume {
+    // The cursor is not saved while a root slot is damaged: that commit
+    // would overwrite the slot, and with it the evidence.
+    if (budget.is_some() || resume) && !v.root_slot_damaged() {
         match r.cursor {
             Some(c) => v.put_entry(b"x", &c)?,
             None => {
@@ -1058,7 +1074,8 @@ fn scrub(pos: &[String], ctx: &mut Ctx, id: [u8; 16], verify: bool) -> Result<i3
             human_size(r.bytes)
         ));
         for p in &r.problems {
-            out(&format!("{:?}: {} {} ({})\n", p.class, p.object, p.what, p.paths.join(", ")));
+            let paths: Vec<_> = p.paths.iter().map(|p| util::printable(p)).collect();
+            out(&format!("{:?}: {} {} ({})\n", p.class, p.object, p.what, paths.join(", ")));
         }
         if let Some(c) = r.cursor {
             out(&format!("stopped at inode {c}; vault scrub --resume continues\n"));

@@ -30,7 +30,9 @@ taking for each inode the copy from the page with the highest generation
 Partial files keep their size; missing ranges read as zeros and are listed
 ("missing OFFSET+LENGTH") in the output and in `LIFEBOAT-REPORT.txt` in
 the new vault. Output is encrypted (a new VAULT 3 vault for the same key)
-unless `--plain`, which writes plaintext — on a disk you trust.
+unless `--plain`, which writes plaintext — on a disk you trust. Plain
+output is confined to OUT as `get -r` is: every name must be a plain path
+component and no symlink below OUT is followed.
 
 Tests: `src/v3/lifeboat.rs` (intact, lost chunk, both roots lost),
 `tests/cli.rs` (the separate program).
