@@ -178,7 +178,8 @@ mod imp {
     }
 
     fn data(hwnd: HWND) -> NOTIFYICONDATAW {
-        // SAFETY: a plain C struct for which all-zero is valid.
+        // SAFETY: NOTIFYICONDATAW is a plain C struct of integers, handles,
+        // arrays and a GUID, for which all-zero bytes are a valid value.
         let mut n: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
         n.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
         n.hWnd = hwnd;
@@ -186,12 +187,19 @@ mod imp {
         n
     }
 
-    /// An icon from 64×64 RGBA pixels.
+    /// An icon from 64×64 RGBA pixels; none (null) from anything else.
     fn icon(rgba: &[u8]) -> HICON {
         let bgra: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
         let mask = vec![0u8; 64 * 64 / 8];
-        // SAFETY: bitmaps of the given sizes from local buffers; they are
-        // copied into the icon and then deleted.
+        if bgra.len() != 64 * 64 * 4 {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: CreateBitmap reads 64×64 pixels of 32 bits from `bgra`
+        // and of 1 bit from `mask`, the lengths checked and allocated just
+        // above, and copies them. `info` is a live local during
+        // CreateIconIndirect, which copies both bitmaps into the icon, so
+        // they are deleted here and not used again; DeleteObject and
+        // CreateIconIndirect accept a null handle if a bitmap failed.
         unsafe {
             let color = CreateBitmap(64, 64, 1, 32, bgra.as_ptr().cast());
             let mono = CreateBitmap(64, 64, 1, 1, mask.as_ptr().cast());
@@ -210,8 +218,13 @@ mod imp {
     }
 
     fn menu(hwnd: HWND) {
-        // SAFETY: a popup menu we create, show and destroy here; strings
-        // live until each AppendMenuW returns.
+        // SAFETY: `hwnd` is the tray window, passed by its own window
+        // procedure on the thread that owns it. The popup menu is created,
+        // null-checked, shown and destroyed here and its handle goes
+        // nowhere else. Each label's wide string is a temporary that lives
+        // until its AppendMenuW returns, and the call copies it; `p` is a
+        // live local for GetCursorPos; the null pointers are for arguments
+        // documented as optional.
         unsafe {
             let m = CreatePopupMenu();
             if m.is_null() {
@@ -239,6 +252,12 @@ mod imp {
         }
     }
 
+    /// The tray window's procedure.
+    ///
+    /// # Safety
+    ///
+    /// For the system to call, as the window procedure of a window of the
+    /// class registered in `start`.
     unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         if msg == CALLBACK {
             match (l & 0xffff) as u32 {
@@ -252,7 +271,8 @@ mod imp {
             }
             return 0;
         }
-        // SAFETY: the default handling for everything else.
+        // SAFETY: the system's default handling, with the arguments of
+        // this very call to the window procedure, unchanged.
         unsafe { DefWindowProcW(hwnd, msg, w, l) }
     }
 
@@ -262,8 +282,16 @@ mod imp {
         std::thread::Builder::new()
             .name("tray".into())
             .spawn(move || {
-                // SAFETY: a window class and message-only window owned by
-                // this thread, which runs their message loop until exit.
+                // SAFETY: a window class and a message-only window created
+                // and owned by this thread, which runs their message loop
+                // until the process exits, so `proc` and the window stay
+                // valid for every message. WNDCLASSW and MSG are plain C
+                // structs for which all-zero is valid (a null handle, no
+                // procedure); `class` and `title` are NUL-terminated and
+                // outlive the calls given their pointers; `hwnd` is checked
+                // before use; `n` comes from `data` and only the `uVersion`
+                // member of its union is written, the one NIM_SETVERSION
+                // reads; `msg` is a live local for the message calls.
                 unsafe {
                     let inst = GetModuleHandleW(std::ptr::null());
                     let class = wide("VaultTray");
@@ -320,8 +348,10 @@ mod imp {
         std::thread::Builder::new()
             .name("shortcut".into())
             .spawn(move || {
-                // SAFETY: a thread hot key (no window) and this thread's
-                // own message loop, which receives WM_HOTKEY.
+                // SAFETY: a hot key registered to this thread (a null
+                // window), whose own message loop below receives its
+                // WM_HOTKEY. MSG is a plain C struct for which all-zero is
+                // valid, and `msg` is a live local for GetMessageW.
                 unsafe {
                     if RegisterHotKey(
                         std::ptr::null_mut(),
@@ -352,7 +382,10 @@ mod imp {
         n.uFlags = NIF_INFO;
         copy(&mut n.szInfoTitle, summary);
         copy(&mut n.szInfo, body);
-        // SAFETY: modifies our own icon with a filled-in struct.
+        // SAFETY: `n` is a live, fully initialised NOTIFYICONDATAW with its
+        // size set (see `data`) and NUL-terminated texts (see `copy`); the
+        // call only reads it. A window handle that is no longer valid makes
+        // the call fail, nothing worse.
         if unsafe { Shell_NotifyIconW(NIM_MODIFY, &n) } == 0 {
             return Err("the notification was refused".into());
         }
@@ -380,6 +413,9 @@ mod imp {
         struct Target;
 
         impl Target {
+            // SAFETY: `menuAction:` takes one object and returns nothing,
+            // as this method does. It is sent only by the menu items made
+            // in `rebuild_if_changed`, so the sender is an NSMenuItem.
             #[unsafe(method(menuAction:))]
             fn menu_action(&self, sender: &NSMenuItem) {
                 if let (Some(a), Some(s)) = (action(sender.tag() as usize), shared()) {
@@ -415,7 +451,9 @@ mod imp {
         }
         let menu = NSMenu::new(mtm);
         item.setMenu(Some(&menu));
-        // SAFETY: plain init of our NSObject subclass.
+        // SAFETY: `init` on a freshly allocated instance of our NSObject
+        // subclass, which has no instance variables to set up; it returns
+        // the initialised object, as the `Retained<Target>` type says.
         let target: Retained<Target> = unsafe { msg_send![Target::alloc(mtm), init] };
         UI.with(|u| *u.borrow_mut() = Some(Ui { item, menu, target }));
         rebuild_if_changed();
@@ -456,8 +494,11 @@ mod imp {
                 let it = if id == 0 {
                     NSMenuItem::separatorItem(mtm)
                 } else {
-                    // SAFETY: a fresh item with our action selector, which
-                    // Target implements; Target outlives the menu (both in UI).
+                    // SAFETY: a freshly allocated item is initialised once,
+                    // on the main thread (`mtm`), with the selector Target
+                    // implements for exactly this sender. An item does not
+                    // retain its target: `ui.target` is kept in `UI` beside
+                    // the menu and never removed, so it outlives the item.
                     unsafe {
                         let it = NSMenuItem::initWithTitle_action_keyEquivalent(
                             NSMenuItem::alloc(mtm),
@@ -487,6 +528,10 @@ mod imp {
         id: u32,
     }
 
+    // SAFETY: the declarations match Carbon's CarbonEvents.h: EventTargetRef,
+    // EventHandlerRef and EventHotKeyRef are pointers, OSStatus is an i32,
+    // EventTypeSpec and EventHotKeyID are the two-u32 structs above (the
+    // latter passed by value), and the handler has the C calling convention.
     #[link(name = "Carbon", kind = "framework")]
     unsafe extern "C" {
         fn GetApplicationEventTarget() -> *mut c_void;
@@ -503,6 +548,11 @@ mod imp {
 
     static HOTKEY: OnceLock<Arc<dyn Fn() + Send + Sync>> = OnceLock::new();
 
+    /// The hot key's event handler: it uses none of its arguments.
+    ///
+    /// # Safety
+    ///
+    /// For Carbon to call, as the handler installed in `hotkey`.
     unsafe extern "C" fn pressed(_: *mut c_void, _: *mut c_void, _: *mut c_void) -> i32 {
         if let Some(f) = HOTKEY.get() {
             f();
@@ -525,8 +575,12 @@ mod imp {
             kind: PRESSED,
         };
         let (mut handler, mut key) = (std::ptr::null_mut(), std::ptr::null_mut());
-        // SAFETY: the application's event target, a static handler and
-        // locals for the returned references, which live for the process.
+        // SAFETY: the application's own event target; `pressed` is a
+        // function, valid for the life of the process, and is given no user
+        // data; `spec` is a live local, one entry as the count says, which
+        // InstallEventHandler copies; `handler` and `key` are live locals
+        // that receive references we never release, so the handler and the
+        // hot key stay installed until the process exits.
         let r = unsafe {
             let t = GetApplicationEventTarget();
             match InstallEventHandler(t, pressed, 1, &spec, std::ptr::null_mut(), &mut handler) {
