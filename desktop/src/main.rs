@@ -486,10 +486,13 @@ static SHOW: AtomicBool = AtomicBool::new(false);
 
 /// Emergency-locks every mount; the number that could not be locked.
 fn lock_all_now() -> usize {
-    backend::mounts()
-        .iter()
-        .filter(|r| backend::control(&r.mountpoint, "emergency").is_err())
-        .count()
+    // Each control endpoint is asked itself: a worker that cannot report
+    // its status is still locked, or counted as a failure. Not being able
+    // to look for workers at all is a failure too.
+    match vault::mount::lock_all(true) {
+        Ok(all) => all.iter().filter(|(_, r)| r.is_err()).count(),
+        Err(_) => 1,
+    }
 }
 
 #[derive(Default)]
@@ -540,6 +543,11 @@ struct App {
     cache: usize,
     mounts: Arc<Mutex<Option<Vec<Row>>>>,
     task: Option<mpsc::Receiver<Result<String, String>>>,
+    /// An emergency lock in progress. Apart from `task`, so that it neither
+    /// waits for a running task nor discards that task's result.
+    locking: Option<mpsc::Receiver<Result<String, String>>>,
+    /// The message is a failed lock: a finishing task does not replace it.
+    lock_failed: bool,
     message: Option<Result<String, String>>,
     devices: Refresh<Result<Vec<Device>, String>>,
     new_device_name: String,
@@ -679,6 +687,8 @@ impl App {
             cache: 0,
             mounts,
             task: None,
+            locking: None,
+            lock_failed: false,
             message: None,
             devices: Refresh::Empty,
             new_device_name: String::new(),
@@ -760,6 +770,18 @@ impl App {
         });
         self.task = Some(rx);
         self.message = None;
+        self.lock_failed = false;
+    }
+
+    /// As `run`, for an emergency lock: on its own channel.
+    fn run_lock(&mut self, ctx: &egui::Context, f: impl FnOnce() -> Result<String, String> + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+            ctx.request_repaint();
+        });
+        self.locking = Some(rx);
     }
 
     fn poll(&mut self) {
@@ -773,8 +795,24 @@ impl App {
             },
             None => None,
         };
-        if let Some(r) = done {
+        let locked = match &self.locking {
+            Some(rx) => match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("The lock stopped unexpectedly. See Sessions.".into())),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            },
+            None => None,
+        };
+        if let Some(r) = locked {
+            self.lock_failed = r.is_err();
             self.message = Some(r);
+            self.locking = None;
+        }
+        if let Some(r) = done {
+            // A lock that failed stays on screen until the next action.
+            if !self.lock_failed {
+                self.message = Some(r);
+            }
             self.task = None;
             // Whatever it was may have changed the device list.
             self.devices = Refresh::Empty;
@@ -1158,7 +1196,7 @@ impl App {
                 if ui.add(theme::danger(ui, "Emergency lock")).clicked() {
                     let m = row.mountpoint.clone();
                     self.data.clear();
-                    self.run(ui.ctx(), move || {
+                    self.run_lock(ui.ctx(), move || {
                         backend::control(&m, "emergency").map(|_| format!("{} was locked; open files can no longer be read.", m.display()))
                     });
                 }
@@ -1312,6 +1350,7 @@ impl App {
                 self.discreet.store(d, Ordering::Relaxed);
                 if let Err(e) = self.settings.save() {
                     self.message = Some(Err(format!("Settings were not saved: {e}")));
+                    self.lock_failed = false;
                 }
             }
             ui.add_space(theme::SP[1]);
@@ -1469,7 +1508,7 @@ impl App {
                         )
                     };
                     theme::indicator(ui, &label, active);
-                    if self.task.is_some() {
+                    if self.task.is_some() || self.locking.is_some() {
                         ui.spinner().on_hover_text("Working…");
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1480,7 +1519,7 @@ impl App {
                         {
                             self.data.clear();
                             self.extend_pass.zeroize();
-                            self.run(ui.ctx(), move || match lock_all_now() {
+                            self.run_lock(ui.ctx(), move || match lock_all_now() {
                                 0 => Ok("Lock requested for all vaults.".into()),
                                 n => Err(format!("{n} vaults could not be locked. See Sessions.")),
                             });
@@ -1596,6 +1635,7 @@ impl eframe::App for App {
                         if let Some(m) = &self.message {
                             if theme::banner(ui, m) {
                                 self.message = None;
+                                self.lock_failed = false;
                             }
                             ui.add_space(theme::SP[1]);
                         }
