@@ -5,7 +5,8 @@
 //! Every request goes through one explicit client: TLS certificates are
 //! always verified against the platform's roots, redirects are followed by
 //! hand (http and https only, at most [`Limits::max_redirects`], and for
-//! `mirror` only within the starting host), and every body is counted
+//! `mirror` only within the starting host, and never from an `https://`
+//! start to plain http), and every body is counted
 //! after decompression against a byte budget — `Content-Length` is never
 //! trusted. Proxies follow Go's `ProxyFromEnvironment`: `HTTPS_PROXY` for
 //! https, `HTTP_PROXY` for http (ignored under CGI, when `REQUEST_METHOD`
@@ -115,6 +116,42 @@ impl From<String> for FetchError {
 
 type Response = ureq::http::Response<ureq::Body>;
 
+/// Where a mirror may go: its starting host, and https only if it started
+/// there (a link or redirect must not move the crawl to plain http).
+struct Scope {
+    host: String,
+    secure: bool,
+}
+
+impl Scope {
+    fn of(start: &Url) -> Scope {
+        Scope {
+            host: start.host.to_lowercase(),
+            secure: start.scheme == "https",
+        }
+    }
+
+    /// Whether a link to `u` is followed.
+    fn allows(&self, u: &Url) -> bool {
+        (u.scheme == "https" || (u.scheme == "http" && !self.secure)) && u.host.to_lowercase() == self.host
+    }
+}
+
+/// The next hop of a redirect from `cur` to `location`, if `scope` (when
+/// there is one) lets the request go there.
+fn redirect_target(cur: &Url, location: &str, scope: Option<&Scope>) -> std::result::Result<Url, String> {
+    let next = cur.join(location).map_err(|e| format!("bad redirect location {location:?}: {e}"))?;
+    if let Some(s) = scope {
+        if next.host.to_lowercase() != s.host {
+            return Err(format!("redirected to another host: {}", next.redacted()));
+        }
+        if s.secure && next.scheme != "https" {
+            return Err(format!("redirected from https to {}: {}", next.scheme, next.redacted()));
+        }
+    }
+    Ok(next)
+}
+
 struct Client {
     limits: Limits,
     agents: HashMap<Option<String>, ureq::Agent>,
@@ -159,9 +196,9 @@ impl Client {
         Ok(&self.agents[&proxy])
     }
 
-    /// GETs `u`, following redirects; with `host`, every hop must stay on
+    /// GETs `u`, following redirects; with `scope`, every hop must stay in
     /// it. Returns the final URL and its response, whatever the status.
-    fn get(&mut self, u: &Url, host: Option<&str>) -> std::result::Result<(Url, Response), String> {
+    fn get(&mut self, u: &Url, scope: Option<&Scope>) -> std::result::Result<(Url, Response), String> {
         let mut cur = u.clone();
         for hop in 0..=self.limits.max_redirects {
             if cur.scheme != "http" && cur.scheme != "https" {
@@ -176,10 +213,7 @@ impl Client {
                     if hop == self.limits.max_redirects {
                         return Err(format!("stopped after {} redirects", self.limits.max_redirects));
                     }
-                    cur = cur.join(&loc).map_err(|e| format!("bad redirect location {loc:?}: {e}"))?;
-                    if host.is_some_and(|h| cur.host.to_lowercase() != h) {
-                        return Err(format!("redirected to another host: {}", cur.redacted()));
-                    }
+                    cur = redirect_target(&cur, &loc, scope)?;
                 }
                 _ => return Ok((cur, resp)),
             }
@@ -267,7 +301,7 @@ impl TempFile {
     }
 
     /// Stores the `n` bytes written so far as `name`.
-    fn store(mut self, sink: &mut dyn Sink, n: u64, mtime: Instant, name: &VaultName) -> Result<crate::store::Added> {
+    fn store(mut self, sink: &mut (impl Sink + ?Sized), n: u64, mtime: Instant, name: &VaultName) -> Result<crate::store::Added> {
         let f = self.file.as_mut().expect("open");
         f.rewind().map_err(|e| Error::io("seek", &self.path, &e))?;
         sink.add_reader(f, n, 0o600, mtime, name)
@@ -287,21 +321,59 @@ fn vault_name(dest: &str, name: &str) -> Result<VaultName> {
     VaultName::new(&joined).ok_or_else(|| Error::new(format!("invalid vault path {joined:?}")))
 }
 
+/// The name a download from `u` is stored under: the last element of its
+/// path, or its host name.
+fn download_name(u: &Url) -> String {
+    let name = crate::util::base(&u.path);
+    // A path ending in "." or ".." (say from a redirect to /%2e%2e) must
+    // not climb out of dest.
+    if matches!(name.as_str(), "/" | "." | ".." | "") {
+        return u.hostname().to_string();
+    }
+    name
+}
+
 /// Downloads `url` and stores it beneath `dest`, named after the last
 /// element of the final (post-redirect) URL's path, or its host name.
+///
+/// If that name is already in the vault, `replace` decides, before the
+/// body is downloaded, whether it may be replaced; its second argument
+/// says whether a redirect chose the name (so the caller could not have
+/// known it). A refusal fails without changing anything.
 pub fn add_url(
     store: &Store,
     cat: &mut Catalogue,
     url: &str,
     dest: &str,
     limits: &Limits,
+    replace: &mut dyn FnMut(&VaultName, bool) -> bool,
     report: &mut dyn FnMut(&VaultName, bool),
 ) -> Result<()> {
-    add_url_into(&mut StoreSink { store, cat }, url, dest, limits, report)
+    let mut proceed = |s: &StoreSink, n: &VaultName, redirected: bool| !s.cat.contains(n.as_str()) || replace(n, redirected);
+    add_url_with(&mut StoreSink { store, cat }, url, dest, limits, &mut proceed, report)
 }
 
-/// [`add_url`] into either vault format.
-pub fn add_url_into(sink: &mut dyn Sink, url: &str, dest: &str, limits: &Limits, report: &mut dyn FnMut(&VaultName, bool)) -> Result<()> {
+/// [`add_url`] into either vault format. `proceed` is asked about every
+/// name, existing or not, since only the caller can look it up.
+pub fn add_url_into(
+    sink: &mut dyn Sink,
+    url: &str,
+    dest: &str,
+    limits: &Limits,
+    proceed: &mut dyn FnMut(&VaultName, bool) -> bool,
+    report: &mut dyn FnMut(&VaultName, bool),
+) -> Result<()> {
+    add_url_with(sink, url, dest, limits, &mut |_, n, redirected| proceed(n, redirected), report)
+}
+
+fn add_url_with<S: Sink + ?Sized>(
+    sink: &mut S,
+    url: &str,
+    dest: &str,
+    limits: &Limits,
+    proceed: &mut dyn FnMut(&S, &VaultName, bool) -> bool,
+    report: &mut dyn FnMut(&VaultName, bool),
+) -> Result<()> {
     let u = Url::parse(url).map_err(|e| Error::new(format!("{url}: {e}")))?;
     let shown = u.redacted();
     let mut client = Client::new(limits);
@@ -309,15 +381,13 @@ pub fn add_url_into(sink: &mut dyn Sink, url: &str, dest: &str, limits: &Limits,
     if let Some(e) = status_error(&resp) {
         crate::bail!("{shown}: {e}");
     }
-    let mut name = crate::util::base(&fin.path);
-    // A path ending in "." or ".." (say from a redirect to /%2e%2e) must
-    // not climb out of dest.
-    if matches!(name.as_str(), "/" | "." | ".." | "") {
-        name = fin.hostname().to_string();
-    }
+    let name = download_name(&fin);
     let vn = vault_name(dest, &name)?;
     if !dest.is_empty() && !vn.as_str().starts_with(&format!("{dest}/")) {
         crate::bail!("{shown}: unsafe name {name:?}");
+    }
+    if !proceed(sink, &vn, name != download_name(&u)) {
+        crate::bail!("add cancelled; nothing changed (--yes skips the question)");
     }
     let mut tmp = TempFile::new("vault-download-")?;
     let (n, r) = copy_body(&mut resp, tmp.file(), limits.max_bytes.min(FILE_LIMIT));
@@ -380,13 +450,23 @@ pub(crate) fn relative(from: &str, to: &str) -> String {
     format!("{}{}", "../".repeat(f.len()), t.join("/"))
 }
 
+/// [`relative`] as a URL reference: percent-escaped, and never mistaken
+/// for a scheme when its first segment holds a colon.
+fn reference(from: &str, to: &str) -> String {
+    let mut r = url::escape_path(&relative(from, to));
+    if r.split('/').next().is_some_and(|s| s.contains(':')) {
+        r.insert_str(0, "./");
+    }
+    r
+}
+
 /// The longest link or base reference the mirror resolves, in bytes.
 const MAX_REFERENCE: usize = 8 << 10;
 
 struct Crawl<'a> {
     sink: &'a mut dyn Sink,
     client: Client,
-    host: String,
+    scope: Scope,
     root: String,
     seen: HashSet<String>,
     queue: VecDeque<Url>,
@@ -399,8 +479,8 @@ struct Crawl<'a> {
     max_text: u64,
 }
 
-/// Crawls the site at `url`, one request at a time, staying on its host,
-/// and stores every page and asset beneath `dest/HOST`. Links in HTML and
+/// Crawls the site at `url`, one request at a time, staying on its host
+/// (and on https, if it starts there), and stores every page and asset beneath `dest/HOST`. Links in HTML and
 /// CSS that point into the mirror are rewritten to relative paths. A
 /// resource that fails is reported and skipped.
 pub fn mirror(
@@ -430,12 +510,12 @@ pub fn mirror_into(
         // The same page as a link to "/" would name.
         start = start.join("/").expect("valid reference");
     }
-    let host = start.host.to_lowercase();
+    let scope = Scope::of(&start);
     let mut c = Crawl {
         sink,
         client: Client::new(limits),
-        root: crate::util::join(&[dest, &host]),
-        host,
+        root: crate::util::join(&[dest, &scope.host]),
+        scope,
         seen: HashSet::new(),
         queue: VecDeque::new(),
         owners: HashMap::new(),
@@ -517,7 +597,7 @@ impl Crawl<'_> {
         if !name.as_str().starts_with(&format!("{}/", self.root)) {
             return Err(format!("unsafe local name {local:?}").into());
         }
-        let (fin, mut resp) = self.client.get(u, Some(&self.host))?;
+        let (fin, mut resp) = self.client.get(u, Some(&self.scope))?;
         if let Some(e) = status_error(&resp) {
             return Err(e.into());
         }
@@ -563,7 +643,7 @@ impl Crawl<'_> {
         let found = std::cell::RefCell::new((Vec::new(), HashSet::new()));
         let added = std::cell::Cell::new(0u64);
         let cap = self.max_text.saturating_mul(4);
-        let host = self.host.clone();
+        let scope = &self.scope;
         // One page cannot queue more than the crawl could still fetch, and
         // an over-long reference (or base) is not a link worth following:
         // together they bound what a hostile page makes this hold.
@@ -574,10 +654,11 @@ impl Crawl<'_> {
                 return None;
             }
             let mut l = base.borrow().join(v).ok()?;
-            if (l.scheme != "http" && l.scheme != "https") || l.host.to_lowercase() != host {
+            if !scope.allows(&l) {
                 return None;
             }
-            let frag = l.fragment.clone();
+            // Escaped, as it goes back into a link.
+            let frag = l.escaped_fragment();
             l.clear_fragment();
             if l.path.is_empty() && l.raw_query.is_empty() {
                 l = l.join("/").ok()?;
@@ -594,10 +675,7 @@ impl Crawl<'_> {
             if !safe_local(&target) {
                 return None;
             }
-            let mut r = url::escape_path(&relative(local, &target));
-            if r.split('/').next().is_some_and(|s| s.contains(':')) {
-                r.insert_str(0, "./");
-            }
+            let mut r = reference(local, &target);
             if !frag.is_empty() {
                 r.push('#');
                 r.push_str(&frag);
@@ -615,7 +693,7 @@ impl Crawl<'_> {
                 }
                 // Point the copy's base at the page itself, whatever host it
                 // named, so the relative links written here resolve offline.
-                Some(relative(local, local))
+                Some(reference(local, local))
             };
             html::rewrite_html(body, &mut on_base, &mut link)
         } else {

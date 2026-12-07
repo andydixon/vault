@@ -475,6 +475,67 @@ fn lock_go_waits_for_rust() {
     lock_contention(RUST, go.to_str().unwrap());
 }
 
+/// `backup create` and `backup prune` wait while another process holds
+/// the backup directory's lock, change nothing meanwhile, and finish once
+/// it is released.
+#[cfg(unix)]
+#[test]
+fn backup_waits_for_destination_lock() {
+    use rustix::fs::{FlockOperation, fcntl_lock};
+    let e = Env::new("backup-lock");
+    genkey(&e, RUST, false);
+    e.ok(RUST, Some(REAL), &["init"]);
+    e.ok(RUST, None, &["backup", "create", "bk"]);
+    let generations = || {
+        let mut g: Vec<_> = std::fs::read_dir(e.dir.join("bk/generations"))
+            .unwrap()
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        g.sort();
+        g
+    };
+    // This process is the other writer: fcntl locks exclude per process.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(e.dir.join("bk/.lock"))
+        .unwrap();
+    let steps: [(&[&str], &[&str]); 2] = [
+        (&["backup", "create", "bk"], &["1.json", "2.json"]),
+        (&["backup", "prune", "bk", "--keep", "1"], &["2.json"]),
+    ];
+    for (args, after) in steps {
+        let before = generations();
+        fcntl_lock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let mut w = e.cmd(RUST, None).args(args).stderr(Stdio::piped()).spawn().unwrap();
+        let mut err = w.stderr.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut all = Vec::new();
+            let mut buf = [0u8; 256];
+            while let Ok(n) = err.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&buf[..n]);
+                if String::from_utf8_lossy(&all).contains("waiting for another backup process to finish") {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(120))
+            .unwrap_or_else(|_| panic!("{args:?} never reported waiting for the lock"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(w.try_wait().unwrap().is_none(), "{args:?} did not wait");
+        assert_eq!(generations(), before, "{args:?} changed the backup while it was locked");
+        fcntl_lock(&lock, FlockOperation::Unlock).unwrap();
+        assert!(w.wait().unwrap().success(), "{args:?} failed after the lock was released");
+        assert_eq!(generations(), after, "{args:?}");
+    }
+    e.ok(RUST, None, &["backup", "verify", "bk"]);
+}
+
 #[cfg(unix)]
 #[test]
 fn lock_rust_waits_for_rust() {

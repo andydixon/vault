@@ -38,7 +38,13 @@ writes it into a new or empty directory
 .B prune
 keeps the newest
 .I N
-generations and always the newest verified one. See
+generations and always the newest verified one.
+.B create
+and
+.B prune
+lock
+.I DEST
+and wait for another of them to finish. See
 docs/BACKUP_AND_RESTORE.md.
 .SH EXIT STATUS
 0 on success, 1 on any failure.

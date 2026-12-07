@@ -731,7 +731,11 @@ fn run(cmd: &str, args: &[String]) -> Result<i32> {
                 let limits = ctx.net_limits(false)?;
                 let (s, _lock) = ctx.open(true)?;
                 let mut cat = s.catalogue()?;
-                crate::net::add_url(&s, &mut cat, &pos[0], &dest, &limits, &mut report("added"))?;
+                // As for a file, a name already stored is replaced: unless
+                // a redirect chose that name, which nobody asked for.
+                let yes = ctx.flags.yes;
+                let mut replace = |n: &VaultName, redirected: bool| !redirected || yes || confirm_overwrite(&[n.to_string()]);
+                crate::net::add_url(&s, &mut cat, &pos[0], &dest, &limits, &mut replace, &mut report("added"))?;
                 return Ok(0);
             }
             let (s, _lock) = ctx.open(true)?;

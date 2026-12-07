@@ -71,7 +71,12 @@ Network (`add URL`, `mirror`):
   pages, 16 MiB per HTML or CSS page. Bytes are counted after decompression.
   New flags `--max-bytes`, `--timeout`, `--max-pages`. Go had no limits.
 - Redirects go to http or https only; a `mirror` redirect to another host is
-  skipped (Go followed it).
+  skipped (Go followed it). A `mirror` started at an https address neither
+  follows http links nor accepts a redirect to http (Go did both).
+- `add URL` asks before replacing a stored name that a redirect chose
+  (`--yes` skips the question); Go replaced it. Rewritten `mirror` links
+  keep their fragment percent-escaped, and the rewritten `<base href>` is
+  escaped like any other link.
 - `mirror` resolves links against the final address after redirects and the
   page's `<base href>`; it parses HTML instead of matching a pattern, so it
   rewrites only `href`, `src`, `action` and `poster` on real tags, plus

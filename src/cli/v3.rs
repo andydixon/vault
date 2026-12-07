@@ -284,7 +284,18 @@ fn add(pos: &[String], ctx: &mut Ctx, id: [u8; 16], migrate: bool) -> Result<i32
         let dest = pos.get(1).map(|d| d.trim_matches('/').to_string()).unwrap_or_default();
         let limits = ctx.net_limits(false)?;
         let (v, _l) = open(ctx, id, true)?;
-        crate::net::add_url_into(&mut ops::VaultSink(&v), &pos[0], &dest, &limits, &mut super::report("added"))?;
+        // As for a file: an existing name is replaced only once confirmed.
+        let yes = ctx.flags.yes;
+        let mut proceed =
+            |n: &crate::store::VaultName, _: bool| yes || v.resolve(n.as_str()).is_err() || confirm_overwrite(&[n.to_string()]);
+        crate::net::add_url_into(
+            &mut ops::VaultSink(&v),
+            &pos[0],
+            &dest,
+            &limits,
+            &mut proceed,
+            &mut super::report("added"),
+        )?;
         commit(&v)?;
         return Ok(0);
     }

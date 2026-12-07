@@ -256,7 +256,7 @@ impl Url {
         escape(&self.path, Mode::Path)
     }
 
-    fn escaped_fragment(&self) -> String {
+    pub fn escaped_fragment(&self) -> String {
         if !self.raw_fragment.is_empty()
             && valid_encoded(&self.raw_fragment, Mode::Fragment)
             && unescape(&self.raw_fragment, Mode::Fragment).ok().as_deref() == Some(&self.fragment)
