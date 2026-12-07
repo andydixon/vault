@@ -716,7 +716,10 @@ unsafe impl Send for Api {}
 unsafe impl Sync for Api {}
 
 static API: OnceLock<Api> = OnceLock::new();
-static MOUNTED: OnceLock<Handle> = OnceLock::new();
+/// The mounted filesystem, for [`exit`], while its handle is alive:
+/// [`Mount::run`] takes it out before destroying the handle, and `exit`
+/// calls the library with the lock held, so it never uses a freed one.
+static MOUNTED: std::sync::Mutex<Option<Handle>> = std::sync::Mutex::new(None);
 
 #[derive(Clone, Copy)]
 struct Handle(F);
@@ -928,7 +931,7 @@ pub fn mount(mnt: &Path, opts: &str, fs: Box<dyn Ops>) -> io::Result<Mount> {
         unsafe { api!(api, destroy, f) };
         return Err(io::Error::other(format!("cannot mount {}", mnt.display())));
     }
-    let _ = MOUNTED.set(Handle(f));
+    *MOUNTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Handle(f));
     Ok(Mount { api, f: Handle(f) })
 }
 
@@ -951,6 +954,14 @@ impl Mount {
                 }
                 None => api!(api, looped, f),
             };
+        }
+        // Before the handle is freed: an `exit` in progress finishes
+        // first, and a later one finds nothing to use.
+        MOUNTED.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // SAFETY: the loop has returned and this thread is the only user
+        // of `f` left (`exit` can no longer reach it); unmounted, then
+        // destroyed, once.
+        unsafe {
             api!(api, unmount, f);
             api!(api, destroy, f);
         }
@@ -958,12 +969,19 @@ impl Mount {
 }
 
 /// Asks the running loop to stop (WinFsp stops at once; libfuse at its
-/// next request, so on Unix the caller unmounts as well).
+/// next request, so on Unix the caller unmounts as well). False when
+/// nothing is mounted, or the loop has already ended and the filesystem
+/// is being torn down.
 pub fn exit() -> bool {
-    match (API.get(), MOUNTED.get()) {
+    // Held across the call: `Mount::run` cannot destroy the handle
+    // meanwhile.
+    let mounted = MOUNTED.lock().unwrap_or_else(|e| e.into_inner());
+    match (API.get(), *mounted) {
         (Some(api), Some(f)) => {
             // SAFETY: fuse_exit only sets a flag (or, on WinFsp, signals the
-            // dispatcher) and may be called from any thread.
+            // dispatcher) and may be called from any thread; the handle is
+            // alive, since `run` takes it from MOUNTED, under the lock held
+            // here, before destroying it.
             unsafe { api!(api, exit, f.0) };
             true
         }
@@ -985,6 +1003,11 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Config, kernel_cache), 76);
         // getattr … utimens: 33 pointers.
         assert_eq!(std::mem::size_of::<Operations>(), 33 * std::mem::size_of::<usize>());
+    }
+
+    #[test]
+    fn exit_without_a_mount_does_nothing() {
+        assert!(!exit());
     }
 
     #[test]

@@ -484,18 +484,38 @@ pub fn detach(mnt: &Path) -> bool {
     unmount(mnt, true)
 }
 
-/// Whether a vault FUSE filesystem is mounted at exactly `mnt`.
+/// Whether a vault FUSE filesystem is mounted at exactly `mnt`. The mount
+/// table names the resolved path, so `mnt` is resolved the same way first.
 #[cfg(target_os = "linux")]
 pub fn is_vault_mount(mnt: &Path) -> bool {
     let Ok(info) = std::fs::read_to_string("/proc/self/mountinfo") else {
         return false;
     };
+    mountinfo_has_vault(&info, &resolved(mnt))
+}
+
+/// Whether `info` (the text of `mountinfo`) lists a vault FUSE filesystem
+/// mounted at exactly `mnt`, which must be a resolved path.
+#[cfg(any(target_os = "linux", test))]
+fn mountinfo_has_vault(info: &str, mnt: &Path) -> bool {
     let want = mnt.to_string_lossy();
     info.lines().any(|l| {
         let f: Vec<&str> = l.split(' ').collect();
         let sep = f.iter().position(|x| *x == "-");
         f.get(4).is_some_and(|m| unesc_octal(m) == want) && sep.and_then(|i| f.get(i + 1)).is_some_and(|t| *t == "fuse.vault")
     })
+}
+
+/// `mnt` with its symbolic links resolved, as the mount table names it. A
+/// dead FUSE mount cannot be examined ("transport endpoint is not
+/// connected"), so when the whole path does not resolve only its parent
+/// is; failing that too, the path as given.
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn resolved(mnt: &Path) -> PathBuf {
+    std::fs::canonicalize(mnt)
+        .ok()
+        .or_else(|| Some(std::fs::canonicalize(mnt.parent()?).ok()?.join(mnt.file_name()?)))
+        .unwrap_or_else(|| mnt.to_path_buf())
 }
 
 #[cfg(target_os = "macos")]
@@ -654,8 +674,8 @@ impl Core {
 
 #[cfg(target_os = "macos")]
 enum LockOutcome {
-    Refused(std::thread::JoinHandle<()>, std::io::Error),
-    Finished(std::thread::Result<()>),
+    Refused(FsThread, std::io::Error),
+    Finished(std::thread::Result<std::io::Result<()>>),
 }
 
 #[cfg(target_os = "macos")]
@@ -702,12 +722,25 @@ fn library_options(writable: bool) -> String {
     }
 }
 
+/// The filesystem thread: `Ok` once it has been unmounted and has saved.
+type FsThread = std::thread::JoinHandle<std::io::Result<()>>;
+
+/// Whether the filesystem thread, now ended, finished its work: it neither
+/// panicked nor failed. Otherwise what was pending may not have been
+/// saved, and a lock must not be reported as clean.
+fn saved(joined: &std::thread::Result<std::io::Result<()>>) -> bool {
+    matches!(joined, Ok(Ok(())))
+}
+
 /// Mounts `core` at `mnt`; the returned thread ends when it is unmounted
 /// (after saving, through `Core::destroy`).
-fn mount_core(core: Core, mnt: &Path, writable: bool) -> std::io::Result<std::thread::JoinHandle<()>> {
+fn mount_core(core: Core, mnt: &Path, writable: bool) -> std::io::Result<FsThread> {
     if use_libfuse() {
         let m = crate::platform::fuse3::mount(mnt, &library_options(writable), Box::new(pathfs::PathFs(core)))?;
-        return std::thread::Builder::new().name("fuse".into()).spawn(move || m.run());
+        return std::thread::Builder::new().name("fuse".into()).spawn(move || {
+            m.run();
+            Ok(())
+        });
     }
     #[cfg(target_os = "linux")]
     {
@@ -731,9 +764,8 @@ fn mount_core(core: Core, mnt: &Path, writable: bool) -> std::io::Result<std::th
         config.n_threads = Some(4);
         config.clone_fd = true;
         let bg = ::fuser::Session::new(fuser::Fs(core), mnt, &config).and_then(::fuser::Session::spawn)?;
-        std::thread::Builder::new().name("fuse".into()).spawn(move || {
-            let _ = bg.join();
-        })
+        // An error here is a session thread that panicked or failed.
+        std::thread::Builder::new().name("fuse".into()).spawn(move || bg.join())
     }
     #[cfg(not(target_os = "linux"))]
     unreachable!("the library backend is the only one here")
@@ -777,6 +809,18 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
             .map_err(|e| Error::io("lock", &lock_path, &e))?,
         )
     };
+    // Before the key, too: a filesystem that cannot publish would fail
+    // every change after showing it, and lose it at the lock.
+    if o.writable {
+        let objects = vault.join("objects");
+        let probe = if objects.is_dir() { objects.as_path() } else { vault };
+        if !crate::platform::fs::can_publish(probe).map_err(|e| Error::io("write", probe, &e))? {
+            crate::bail!(
+                "{}; mount with --read-only, or move the vault to another filesystem",
+                crate::platform::fs::NO_PUBLISH
+            );
+        }
+    }
     harden_process()?;
     let mut secret = LockedBuf::new(2 + crate::crypto::kem::SEED_SIZE)?;
     ipc::read_stdin_exact(secret.as_mut_slice()).map_err(|_| Error::new("no key received"))?;
@@ -872,8 +916,8 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
         Some(dev) => {
             use crate::sentinel::usb;
             let revoke = Arc::clone(&revoke);
-            usb::watch(dev.clone(), Box::new(move || revoke(Reason::DeviceRemoved)))
-                .map_err(|e| Error::new(format!("the required device: {e}")))?;
+            // Removal, or a monitor that can no longer see the device.
+            usb::watch(dev.clone(), Box::new(move |why| revoke(why))).map_err(|e| Error::new(format!("the required device: {e}")))?;
             Prot::Active
         }
         None => Prot::DisabledByUser,
@@ -917,8 +961,14 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
         uid,
         gid,
     };
+    // What the watchdog looks for in the mount table, which names the
+    // resolved path. Resolved now: a dead mount could not be later.
+    #[cfg(unix)]
+    let watched = std::fs::canonicalize(mnt).map_err(|e| Error::io("resolve", mnt, &e))?;
+    #[cfg(not(unix))]
+    let watched = mnt.to_path_buf();
     #[cfg(target_os = "macos")]
-    let canonical = std::fs::canonicalize(mnt).map_err(|e| Error::io("resolve", mnt, &e))?;
+    let canonical = watched.clone();
     #[cfg(target_os = "macos")]
     let mount_target = canonical.as_path();
     #[cfg(not(target_os = "macos"))]
@@ -936,7 +986,7 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
             let _ = tx.send(Msg::Request(line, c));
         })?;
     }
-    let (mut dog, mut dog_pipe) = match watchdog::spawn(sock, mount_target, o.log) {
+    let (mut dog, mut dog_pipe) = match watchdog::spawn(sock, &watched, o.log) {
         Ok(d) => d,
         Err(e) => {
             unmount(mount_target, true);
@@ -1030,6 +1080,12 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
         // any more. End as a normal lock does, rather than keep the keys,
         // the cache and the vault lock until the countdown.
         if bg.as_ref().is_some_and(|b| b.is_finished()) {
+            // Ended by failing instead: what was pending may not be saved
+            // and the volume may still be attached.
+            if !saved(&bg.take().expect("checked above").join()) {
+                revoke(Reason::Emergency);
+                return end(Reason::Emergency);
+            }
             session.revoke(Reason::Locked);
             clear(&vfs);
             let _ = std::fs::remove_file(sock);
@@ -1054,7 +1110,7 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
                             };
                             let _ = writeln!(conn, "error {message}");
                         }
-                        LockOutcome::Finished(Ok(())) => {
+                        LockOutcome::Finished(joined) if saved(&joined) => {
                             session.revoke(Reason::Locked);
                             clear(&vfs);
                             let _ = std::fs::remove_file(sock);
@@ -1064,7 +1120,7 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
                             let _ = writeln!(conn, "ok");
                             return Ok(());
                         }
-                        LockOutcome::Finished(Err(_)) => {
+                        LockOutcome::Finished(_) => {
                             revoke(Reason::Emergency);
                             let _ = writeln!(conn, "error the filesystem worker stopped before completing the lock");
                             drop(conn);
@@ -1194,7 +1250,7 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
             }
             #[cfg(not(target_os = "macos"))]
             ["lock"] => {
-                if !unmount(mnt, false) {
+                if !unmount(mount_target, false) {
                     reply("error files are open in the mount; close them, or use vault unmount --emergency");
                     continue;
                 }
@@ -1205,12 +1261,19 @@ fn serve(vault: &Path, mnt: &Path, sock: &Path, opts: &str, report: &dyn Fn(&str
                 let (tx, rx) = std::sync::mpsc::channel();
                 let b = bg.take().expect("mounted");
                 std::thread::spawn(move || {
-                    let _ = b.join();
-                    let _ = tx.send(());
+                    let _ = tx.send(saved(&b.join()));
                 });
                 let limit = session.remaining().unwrap_or(GRACE).min(GRACE);
-                if rx.recv_timeout(limit).is_err() {
-                    reply("error saving took too long; access was ended at once and unsaved changes may be lost");
+                // Not `ok` unless the filesystem thread finished its work.
+                let failed = match rx.recv_timeout(limit) {
+                    Ok(true) => None,
+                    Ok(false) => Some(
+                        "error the filesystem worker stopped before completing the lock; access was ended at once and unsaved changes may be lost",
+                    ),
+                    Err(_) => Some("error saving took too long; access was ended at once and unsaved changes may be lost"),
+                };
+                if let Some(why) = failed {
+                    reply(why);
                     drop(c);
                     return end(Reason::Emergency);
                 }
@@ -1374,6 +1437,61 @@ mod tests {
         for w in ["a", "b", "c"] {
             assert!(seen.contains(&format!("{w} v1 emergency")), "{w}: {seen:?}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_finished_filesystem_thread_counts_as_saved() {
+        assert!(saved(&Ok(Ok(()))));
+        assert!(!saved(&Ok(Err(std::io::Error::other("the session failed")))));
+        let panicked = std::thread::spawn(|| -> std::io::Result<()> { std::panic::resume_unwind(Box::new("boom")) }).join();
+        assert!(panicked.is_err() && !saved(&panicked));
+    }
+
+    #[test]
+    fn mountinfo_names_vault_mounts_by_resolved_path() {
+        let info = "\
+36 25 0:31 / /home/a/My\\040Vault rw,nosuid,nodev,noexec,noatime shared:5 - fuse.vault vault rw,user_id=1000,group_id=1000\n\
+37 25 0:32 / /home/a/other rw,nosuid,nodev shared:6 - fuse.sshfs host:/ rw\n\
+38 25 8:1 / /home/a/disk rw - ext4 /dev/sda1 rw\n";
+        assert!(mountinfo_has_vault(info, Path::new("/home/a/My Vault")));
+        assert!(!mountinfo_has_vault(info, Path::new("/home/a/My")), "exactly, not a prefix");
+        assert!(!mountinfo_has_vault(info, Path::new("/home/a/other")), "another FUSE filesystem");
+        assert!(!mountinfo_has_vault(info, Path::new("/home/a/disk")));
+        assert!(
+            !mountinfo_has_vault(info, Path::new("/home/link/My Vault")),
+            "the table has no lexical paths"
+        );
+    }
+
+    /// The watchdog is given a path that may reach the mount through a
+    /// symbolic link; the mount table has the resolved one.
+    #[cfg(unix)]
+    #[test]
+    fn mount_paths_resolve_through_links_even_when_the_mount_is_dead() {
+        let dir = std::env::temp_dir().join(format!("vault-mnt-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real/m")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let real = std::fs::canonicalize(dir.join("real")).unwrap();
+        assert_eq!(resolved(&dir.join("link/m")), real.join("m"));
+        // The mount point cannot be examined (here: it is not there), as
+        // with a dead mount: its parent still resolves.
+        assert_eq!(resolved(&dir.join("link/dead")), real.join("dead"));
+        let info = format!(
+            "36 25 0:31 / {} rw - fuse.vault vault rw\n",
+            real.join("dead").display().to_string().replace(' ', "\\040")
+        );
+        assert!(mountinfo_has_vault(&info, &resolved(&dir.join("link/dead"))));
+        assert!(
+            !mountinfo_has_vault(&info, &dir.join("link/dead")),
+            "the lexical path is not in the table"
+        );
+        // Nothing resolves: the path as given.
+        assert_eq!(
+            resolved(Path::new("/nonexistent-vault-test/x/y")),
+            Path::new("/nonexistent-vault-test/x/y")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1,17 +1,28 @@
-# cargo-deny policy: run `cargo deny --locked check`.
+# cargo-deny policy: run `cargo deny --locked --workspace check`. Without `--workspace` only
+# the root package (the CLI) is checked and vault-desktop's dependencies are not.
 
 [graph]
 all-features = true
 
 [advisories]
 # Every advisory is an error unless listed here with a reason.
-ignore = []
+ignore = [
+    # zbus 5's companion crates. Not vulnerabilities: each is unmaintained as a separate crate
+    # because it was merged into zbus 6.0, and none has a vulnerability reported. They go when
+    # the Linux-only D-Bus code (the sentinel's logind monitor, the desktop's shell) moves to
+    # zbus 6.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant: unmaintained as a separate crate, merged into zbus 6; no vulnerability reported; migrate with zbus 6" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names: unmaintained as a separate crate, merged into zbus 6; no vulnerability reported; migrate with zbus 6" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: unmaintained as a separate crate, merged into zbus 6; no vulnerability reported; migrate with zbus 6" },
+]
 
 [licenses]
 # Licences compatible with distributing vault under GPL-3.0-or-later.
 allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
+    # Simplified BSD: GPL-compatible (FSF); the zstd C library that zstd-sys builds.
+    "BSD-2-Clause",
     "BSD-3-Clause",
     # Boost: GPL-compatible (FSF); Windows clipboard crates of vault-desktop.
     "BSL-1.0",
@@ -27,13 +38,16 @@ confidence-threshold = 0.9
 exceptions = [
     # egui's bundled fonts (epaint_default_fonts), vault-desktop only: Hack and Noto Emoji
     # under OFL-1.1, Ubuntu Light under the Ubuntu Font Licence. Both permit embedding in and
-    # redistributing with software. Only this crate may use them.
+    # redistributing with software. Only this crate may use them. Reported as not encountered
+    # when the check runs without `--workspace`, because the CLI does not link it.
     { allow = ["OFL-1.1", "Ubuntu-font-1.0"], crate = "epaint_default_fonts" },
 ]
 
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# vault-desktop depends on vault by path alone; neither package is published.
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

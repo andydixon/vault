@@ -120,7 +120,9 @@ fn pattern(n: usize, salt: u8) -> Vec<u8> {
 fn lifecycle(maker: &str, user: &str) {
     let e = Env::new("life");
     genkey(&e, maker, true);
-    e.ok(maker, Some(REAL), &["init"]);
+    // VAULT 2, the format both read; the Go version has no --format.
+    let init: &[&str] = if maker == RUST { &["init", "--format", "2"] } else { &["init"] };
+    e.ok(maker, Some(REAL), init);
     let big = pattern(4 << 20, 1); // two objects
     e.write("in/big.bin", &big);
     e.write("in/sub/small.txt", b"small");
@@ -210,7 +212,7 @@ fn errors_and_messages() {
     assert_eq!(String::from_utf8_lossy(&o.stderr), "vault: incorrect passphrase\n");
     let o = e.run(RUST, Some(REAL), &["list"]);
     assert!(String::from_utf8_lossy(&o.stderr).contains("is not a vault; run vault init"));
-    e.ok(RUST, Some(REAL), &["init"]);
+    e.ok(RUST, Some(REAL), &["init", "--format", "2"]);
     let o = e.run(RUST, Some(REAL), &["init"]);
     assert!(String::from_utf8_lossy(&o.stderr).contains("is already a vault"));
     let o = e.run(RUST, None, &[]);
@@ -272,7 +274,7 @@ fn errors_and_messages() {
 fn migrate_deletes_only_stored_originals() {
     let e = Env::new("migrate");
     genkey(&e, RUST, false);
-    e.ok(RUST, Some(REAL), &["init"]);
+    e.ok(RUST, Some(REAL), &["init", "--format", "2"]);
     e.write("tree/a/x", b"x");
     e.write("tree/y", b"y");
     e.ok(RUST, Some(REAL), &["migrate", "tree", "m"]);
@@ -304,7 +306,7 @@ fn migrate_deletes_only_stored_originals() {
 fn absorb_from_stdin() {
     let e = Env::new("absorb");
     genkey(&e, RUST, false);
-    e.ok(RUST, Some(REAL), &["init"]);
+    e.ok(RUST, Some(REAL), &["init", "--format", "2"]);
     let mut tw = tar::Builder::new(Vec::new());
     let mut h = tar::Header::new_ustar();
     h.set_size(5);
@@ -418,7 +420,7 @@ fn locked_exclusively(p: &Path) -> bool {
 fn lock_contention(holder: &str, waiter: &str) {
     let e = Env::new("lock");
     genkey(&e, RUST, false);
-    e.ok(RUST, Some(REAL), &["init"]);
+    e.ok(RUST, Some(REAL), &["init", "--format", "2"]);
     let mut h = hold_lock(&e, holder);
     let mut w = e
         .cmd(waiter, Some(REAL))
@@ -473,6 +475,67 @@ fn lock_go_waits_for_rust() {
     lock_contention(RUST, go.to_str().unwrap());
 }
 
+/// `backup create` and `backup prune` wait while another process holds
+/// the backup directory's lock, change nothing meanwhile, and finish once
+/// it is released.
+#[cfg(unix)]
+#[test]
+fn backup_waits_for_destination_lock() {
+    use rustix::fs::{FlockOperation, fcntl_lock};
+    let e = Env::new("backup-lock");
+    genkey(&e, RUST, false);
+    e.ok(RUST, Some(REAL), &["init"]);
+    e.ok(RUST, None, &["backup", "create", "bk"]);
+    let generations = || {
+        let mut g: Vec<_> = std::fs::read_dir(e.dir.join("bk/generations"))
+            .unwrap()
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        g.sort();
+        g
+    };
+    // This process is the other writer: fcntl locks exclude per process.
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(e.dir.join("bk/.lock"))
+        .unwrap();
+    let steps: [(&[&str], &[&str]); 2] = [
+        (&["backup", "create", "bk"], &["1.json", "2.json"]),
+        (&["backup", "prune", "bk", "--keep", "1"], &["2.json"]),
+    ];
+    for (args, after) in steps {
+        let before = generations();
+        fcntl_lock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let mut w = e.cmd(RUST, None).args(args).stderr(Stdio::piped()).spawn().unwrap();
+        let mut err = w.stderr.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut all = Vec::new();
+            let mut buf = [0u8; 256];
+            while let Ok(n) = err.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                all.extend_from_slice(&buf[..n]);
+                if String::from_utf8_lossy(&all).contains("waiting for another backup process to finish") {
+                    let _ = tx.send(());
+                }
+            }
+        });
+        rx.recv_timeout(Duration::from_secs(120))
+            .unwrap_or_else(|_| panic!("{args:?} never reported waiting for the lock"));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(w.try_wait().unwrap().is_none(), "{args:?} did not wait");
+        assert_eq!(generations(), before, "{args:?} changed the backup while it was locked");
+        fcntl_lock(&lock, FlockOperation::Unlock).unwrap();
+        assert!(w.wait().unwrap().success(), "{args:?} failed after the lock was released");
+        assert_eq!(generations(), after, "{args:?}");
+    }
+    e.ok(RUST, None, &["backup", "verify", "bk"]);
+}
+
 #[cfg(unix)]
 #[test]
 fn lock_rust_waits_for_rust() {
@@ -485,7 +548,7 @@ fn lock_rust_waits_for_rust() {
 fn agent_roundtrip(starter: &str, client: &str) {
     let e = Env::new("agent");
     genkey(&e, RUST, false);
-    e.ok(RUST, Some(REAL), &["init"]);
+    e.ok(RUST, Some(REAL), &["init", "--format", "2"]);
     e.ok(starter, Some(REAL), &["unlock", "--for", "1m"]);
     // No passphrase in the environment, no terminal: only the agent can help.
     let out = e.ok(client, None, &["list"]);
@@ -564,7 +627,7 @@ fn agent_hardening_and_expiry() {
 fn agent_idle_extends_and_expires() {
     let e = Env::new("idle");
     genkey(&e, RUST, false);
-    e.ok(RUST, Some(REAL), &["init"]);
+    e.ok(RUST, Some(REAL), &["init", "--format", "2"]);
     e.ok(RUST, Some(REAL), &["unlock", "--for", "2s", "--idle"]);
     // Fetch the key and stop: with no vault there, a command that got the
     // key from the agent fails at once with "not a vault"; one that did not
@@ -594,7 +657,7 @@ fn agent_idle_extends_and_expires() {
 fn status_does_not_extend_an_idle_agent() {
     let e = Env::new("idlestatus");
     genkey(&e, RUST, false);
-    e.ok(RUST, Some(REAL), &["init"]);
+    e.ok(RUST, Some(REAL), &["init", "--format", "2"]);
     e.ok(RUST, Some(REAL), &["unlock", "--for", "2s", "--idle"]);
     let status = || String::from_utf8_lossy(&e.cmd(RUST, None).arg("status").output().unwrap().stdout).into_owned();
     assert!(status().contains("agent: unlocked"), "{}", status());
@@ -627,7 +690,7 @@ fn agent_start_failures() {
     assert!(!sock.exists());
     // A stale socket from a dead agent does not stop a new one.
     genkey(&e, RUST, false);
-    e.ok(RUST, Some(REAL), &["init"]);
+    e.ok(RUST, Some(REAL), &["init", "--format", "2"]);
     e.ok(RUST, Some(REAL), &["unlock"]);
     let pids = agent_pids(&e.dir.join("run"));
     for p in &pids {
@@ -662,7 +725,7 @@ fn agent_start_failures() {
 fn get_recursive_confined() {
     let e = Env::new("getr");
     genkey(&e, RUST, false);
-    e.ok(RUST, Some(REAL), &["init"]);
+    e.ok(RUST, Some(REAL), &["init", "--format", "2"]);
     e.write("t/a/b/c.txt", b"c");
     e.write("t/a/d.txt", b"d");
     e.ok(RUST, Some(REAL), &["add", "t", "f"]);
@@ -693,7 +756,7 @@ fn get_recursive_confined() {
 fn broken_pipe_is_quiet() {
     let e = Env::new("pipe");
     genkey(&e, RUST, false);
-    e.ok(RUST, Some(REAL), &["init"]);
+    e.ok(RUST, Some(REAL), &["init", "--format", "2"]);
     for i in 0..30 {
         let p = e.write(&format!("f/{i:03}"), b"x");
         let _ = p;
@@ -727,7 +790,7 @@ fn crash_mid_write_keeps_the_vault_consistent() {
     }
     let e = Env::new("crash");
     genkey(&e, RUST, false);
-    e.ok(RUST, Some(REAL), &["init"]);
+    e.ok(RUST, Some(REAL), &["init", "--format", "2"]);
     e.write("v1/f", b"version one");
     e.ok(RUST, Some(REAL), &["add", "v1/f"]);
     let big = pattern(6 << 20, 9);
@@ -773,7 +836,7 @@ fn crash_mid_write_keeps_the_vault_consistent() {
 fn verify_reports_and_exit_status() {
     let e = Env::new("verify");
     genkey(&e, RUST, true);
-    e.ok(RUST, Some(REAL), &["init"]);
+    e.ok(RUST, Some(REAL), &["init", "--format", "2"]);
     e.write("secret-name.txt", b"some contents");
     e.ok(RUST, Some(REAL), &["add", "secret-name.txt"]);
     e.write("decoy.txt", b"decoy contents");
@@ -957,7 +1020,7 @@ fn v3_is_refused_by_vault2_programs() {
 fn v3_upgrade_backup_and_recover() {
     let e = Env::new("v3-up");
     genkey(&e, RUST, true);
-    e.ok(RUST, None, &["init"]);
+    e.ok(RUST, None, &["init", "--format", "2"]);
     let big = pattern(5 << 20, 9);
     e.write("in/big.bin", &big);
     e.write("in/note", b"note");
@@ -1061,4 +1124,179 @@ fn v3_killed_writes_leave_old_or_new() {
     e.ok(RUST, Some(REAL), &["gc"]);
     e.ok(RUST, Some(REAL), &["scrub"]);
     assert_eq!(e.get(RUST, REAL, "f"), current);
+}
+
+/// `init` creates VAULT 3 unless told otherwise, and refuses options it
+/// would otherwise ignore.
+#[test]
+fn init_defaults_to_vault3() {
+    let e = Env::new("init-default");
+    genkey(&e, RUST, false);
+    for (args, why) in [
+        (&["init", "--format", "2", "--chunk", "1M"][..], "--chunk needs a VAULT 3 vault"),
+        (&["init", "--format", "2", "--compress", "fast"], "--compress needs a VAULT 3 vault"),
+        (&["init", "--profile", "bogus"], "--profile must be standard, hardened or maximum"),
+        (&["init", "--format", "4"], "--format must be 2 or 3"),
+        (&["init", "extra"], "wrong number of arguments for init"),
+    ] {
+        let o = e.run(RUST, Some(REAL), args);
+        let err = String::from_utf8_lossy(&o.stderr).to_string();
+        assert!(!o.status.success() && err.contains(why), "{args:?}: {err}");
+        assert!(!e.dir.join("store").exists(), "{args:?} created a vault");
+    }
+    let err = e.ok(RUST, Some(REAL), &["init"]);
+    let info = String::from_utf8(e.run(RUST, None, &["info"]).stdout).unwrap();
+    assert!(info.contains("format: VAULT 3"), "{err} {info}");
+    let o = e.run(RUST, Some(REAL), &["init"]);
+    assert!(!o.status.success(), "a second init must refuse");
+}
+
+/// In a VAULT 3 vault `add FILE FOLDER` and `mv OLD NEW/` mean what the
+/// usage says: into the folder, created if need be, never a new file name.
+#[test]
+fn v3_add_and_mv_into_folders() {
+    let e = Env::new("v3-folders");
+    genkey(&e, RUST, false);
+    e.ok(RUST, Some(REAL), &["init"]);
+    e.write("scan.jpg", b"scan");
+    e.write("notes.md", b"notes");
+    let o = e.run(RUST, Some(REAL), &["add", "scan.jpg", "id"]);
+    assert!(String::from_utf8_lossy(&o.stderr).contains("added id/scan.jpg"), "{o:?}");
+    e.ok(RUST, Some(REAL), &["add", "notes.md"]);
+    // A file where the folder should be is refused, and nothing changes.
+    let o = e.run(RUST, Some(REAL), &["add", "scan.jpg", "notes.md"]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("notes.md: is a file, not a folder"));
+    let o = e.run(RUST, Some(REAL), &["mv", "notes.md", "ideas/"]);
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("moved notes.md -> ideas/notes.md"),
+        "{o:?}"
+    );
+    let o = e.run(RUST, Some(REAL), &["mv", "ideas/notes.md", "id/scan.jpg/"]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("is a file, not a folder"));
+    // Without the slash a name that is free is a new name, as with mv(1).
+    e.ok(RUST, Some(REAL), &["mv", "ideas/notes.md", "ideas/thoughts.md"]);
+    assert_eq!(e.ok(RUST, Some(REAL), &["ls", "ideas"]), "thoughts.md\n");
+    assert_eq!(e.ok(RUST, Some(REAL), &["ls"]), "id/\nideas/\n");
+    // get never replaces, and says so plainly.
+    e.ok(RUST, Some(REAL), &["get", "id/scan.jpg", "-o", "out.jpg"]);
+    let o = e.run(RUST, Some(REAL), &["get", "id/scan.jpg", "-o", "out.jpg"]);
+    assert_eq!(String::from_utf8_lossy(&o.stderr), "vault: out.jpg already exists\n");
+}
+
+/// Every object file of the vault with its content.
+fn v3_objects(e: &Env) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    for shard in std::fs::read_dir(e.dir.join("store/objects")).unwrap().flatten() {
+        for f in std::fs::read_dir(shard.path()).unwrap().flatten() {
+            out.insert(f.path(), std::fs::read(f.path()).unwrap());
+        }
+    }
+    out
+}
+
+/// A damaged newer root slot still falls back one commit, but not
+/// silently: every command warns, `verify` fails and names it, and `gc`
+/// and `verify --repair` refuse to delete what `vault recover` could
+/// rebuild the lost commit from.
+#[test]
+fn v3_damaged_root_slot_is_reported_and_nothing_is_collected() {
+    let e = Env::new("v3-slot");
+    genkey(&e, RUST, false);
+    e.ok(RUST, None, &["init", "--format", "3"]);
+    for name in ["a.txt", "b.txt"] {
+        e.write(name, name.as_bytes());
+        e.ok(RUST, Some(REAL), &["add", name]);
+    }
+    let before = v3_objects(&e);
+    e.write("c.txt", b"c.txt");
+    e.ok(RUST, Some(REAL), &["add", "c.txt"]);
+    assert!(e.ok(RUST, Some(REAL), &["verify"]).ends_with("ok\n"));
+    // Root slots are the only objects ever replaced: the one this commit
+    // rewrote is the newer slot.
+    let after = v3_objects(&e);
+    let rewritten: Vec<&PathBuf> = after
+        .iter()
+        .filter(|(p, b)| before.get(*p).is_some_and(|old| old != *b))
+        .map(|(p, _)| p)
+        .collect();
+    assert_eq!(rewritten.len(), 1, "{rewritten:?}");
+    let mut b = after[rewritten[0]].clone();
+    b[200] ^= 1;
+    std::fs::write(rewritten[0], &b).unwrap();
+    let damaged = v3_objects(&e);
+
+    let o = e.run(RUST, Some(REAL), &["ls"]);
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "a.txt\nb.txt\n", "one commit back, as before");
+    assert!(
+        stderr(&o).starts_with("warning: a root slot is damaged or missing"),
+        "{}",
+        stderr(&o)
+    );
+    let o = e.run(RUST, Some(REAL), &["verify"]);
+    let out = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(
+        out.contains("a root slot is damaged") && out.contains("vault recover") && !out.ends_with("ok\n"),
+        "{out}"
+    );
+    for args in [&["gc"][..], &["gc", "--dry-run"], &["verify", "--repair", "-f"]] {
+        let o = e.run(RUST, Some(REAL), args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        let err = stderr(&o);
+        assert!(err.lines().last().unwrap().starts_with("vault: "), "{err}");
+        assert!(err.contains("vault recover") && err.contains("nothing was re"), "{args:?}: {err}");
+    }
+    assert!(v3_objects(&e) == damaged, "nothing was removed or rewritten");
+    // The lost commit is still there for Lifeboat to see.
+    let o = e.run(RUST, Some(REAL), &["recover", "--scan"]);
+    let scan = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert!(scan.contains("1 damaged"), "{scan}");
+    // The next change rewrites the slot; then collection works again.
+    e.ok(RUST, Some(REAL), &["mkdir", "after"]);
+    let o = e.run(RUST, Some(REAL), &["verify"]);
+    assert!(o.status.success() && stderr(&o).is_empty(), "{}", stderr(&o));
+    e.ok(RUST, Some(REAL), &["gc"]);
+}
+
+/// VAULT 3 names may hold control characters; listings, the recycle bin
+/// and confirmation prompts show them escaped, so a name cannot drive the
+/// terminal. The stored name is unchanged.
+#[test]
+#[cfg(unix)]
+fn v3_names_with_control_characters_are_shown_escaped() {
+    let e = Env::new("v3-names");
+    genkey(&e, RUST, false);
+    e.ok(RUST, None, &["init", "--format", "3"]);
+    let bad = "bad\x1b[2Jname\u{202e}";
+    let shown = "bad\\u{1b}[2Jname\\u{202e}";
+    e.write(&format!("in/{bad}"), b"x");
+    e.write("in/fine", b"y");
+    e.ok(RUST, Some(REAL), &["add", "in"]);
+    assert_eq!(e.ok(RUST, Some(REAL), &["ls", "in"]), format!("{shown}\nfine\n"));
+    let clean = |s: &str| !s.contains('\x1b') && !s.contains('\u{202e}');
+    let list = e.ok(RUST, Some(REAL), &["list"]);
+    assert!(clean(&list) && list.contains(&format!("in/{shown}\n")), "{list}");
+    assert_eq!(e.ok(RUST, Some(REAL), &["ls", &format!("in/{bad}")]), format!("in/{shown}\n"));
+    e.ok(RUST, Some(REAL), &["snapshot", "create", "s"]);
+    let snap = e.ok(RUST, Some(REAL), &["snapshot", "show", "s"]);
+    assert!(clean(&snap) && snap.contains(shown), "{snap}");
+    // No terminal: the question cannot be asked, but the names were shown.
+    let o = e.run(RUST, Some(REAL), &["rm", "-r", "in"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        clean(&stderr(&o)) && stderr(&o).contains(&format!("    in/{shown}\n")),
+        "{}",
+        stderr(&o)
+    );
+    e.ok(RUST, Some(REAL), &["rm", &format!("in/{bad}")]);
+    let diff = e.ok(RUST, Some(REAL), &["snapshot", "diff", "s"]);
+    assert_eq!(diff, format!("- in/{shown}\n"));
+    let bin = e.ok(RUST, Some(REAL), &["trash", "list"]);
+    assert!(clean(&bin) && bin.ends_with(&format!("in/{shown}\n")), "{bin}");
+    // The name itself is as it was stored.
+    let item = bin.split_whitespace().next().unwrap().to_string();
+    let o = e.run(RUST, Some(REAL), &["trash", "restore", &item]);
+    assert!(o.status.success() && clean(&stderr(&o)), "{}", stderr(&o));
+    e.ok(RUST, Some(REAL), &["get", "-r", "in", "-o", "back"]);
+    assert_eq!(std::fs::read(e.dir.join("back").join(bad)).unwrap(), b"x");
 }

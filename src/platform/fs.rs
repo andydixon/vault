@@ -52,6 +52,61 @@ pub fn create_new_private(p: &Path) -> io::Result<File> {
     o.open(p)
 }
 
+/// Opens an existing file of the vault for reading. The last path
+/// component is never followed if it is a symlink, a FIFO or device there
+/// cannot block the open, and anything but a regular file is refused: the
+/// storage host can plant such things where a marker, lock, record or
+/// object belongs. `noatime` asks Linux not to update the access time.
+pub fn open_regular(p: &Path, noatime: bool) -> io::Result<File> {
+    #[cfg(unix)]
+    let f = {
+        use rustix::fs::OFlags;
+        let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = if noatime { flags | OFlags::NOATIME } else { flags };
+        let _ = noatime;
+        match OpenOptions::new().read(true).custom_flags(flags.bits() as i32).open(p) {
+            Ok(f) => f,
+            Err(e) => {
+                // ELOOP (EMLINK on some systems) is how O_NOFOLLOW refuses.
+                let link = std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+                return Err(if link { not_regular() } else { e });
+            }
+        }
+    };
+    // Windows has no O_NOFOLLOW through these APIs and no FIFOs in a
+    // directory; the check narrows the race without closing it.
+    #[cfg(not(unix))]
+    let f = {
+        let _ = noatime;
+        if std::fs::symlink_metadata(p)?.file_type().is_symlink() {
+            return Err(not_regular());
+        }
+        File::open(p)?
+    };
+    require_regular(&f)?;
+    Ok(f)
+}
+
+/// Refuses an open file that is not a regular file.
+pub fn require_regular(f: &File) -> io::Result<()> {
+    if f.metadata()?.is_file() { Ok(()) } else { Err(not_regular()) }
+}
+
+fn not_regular() -> io::Error {
+    io::Error::other("not a regular file")
+}
+
+/// The whole of a small file, opened as [`open_regular`] does, reading at
+/// most `limit + 1` bytes: a result longer than `limit` means the file is
+/// larger than anything valid.
+pub fn read_limited(p: &Path, limit: usize) -> io::Result<Vec<u8>> {
+    use io::Read;
+    let mut b = Vec::new();
+    open_regular(p, false)?.take(limit as u64 + 1).read_to_end(&mut b)?;
+    Ok(b)
+}
+
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -125,6 +180,38 @@ pub fn create_temp(dir: &Path, prefix: &str) -> io::Result<(File, PathBuf)> {
     }
 }
 
+/// What [`can_publish`] found a directory's filesystem unable to do.
+pub const NO_PUBLISH: &str = "this filesystem cannot store changes safely: it has neither an atomic no-replace rename nor hard links (exFAT and FAT volumes on macOS are like this)";
+
+/// Whether a file can be published in `dir` without ever replacing one:
+/// tries it with an empty temporary file, which is removed again. `false`
+/// only when the filesystem lacks both primitives; any other failure
+/// (permissions, a full disk) is the caller's error to report.
+pub fn can_publish(dir: &Path) -> io::Result<bool> {
+    let (f, tmp) = create_temp(dir, ".probe-")?;
+    drop(f);
+    let dst = dir.join(format!(".probe-{}", random_suffix()));
+    let r = publish_inner(&tmp, &dst);
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(&dst);
+    match r {
+        Ok(()) => Ok(true),
+        Err(e) if unsupported(&e) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `e` is [`no_atomic`]'s: the rename flag is unsupported and the
+/// hard link failed too.
+fn unsupported(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::Unsupported || e.to_string().starts_with(NO_ATOMIC)
+}
+
+#[cfg(not(windows))]
+const NO_ATOMIC: &str = "this filesystem offers no atomic no-replace rename or hard link";
+#[cfg(windows)]
+const NO_ATOMIC: &str = "\0";
+
 fn exists_error(dst: &Path) -> io::Error {
     io::Error::new(io::ErrorKind::AlreadyExists, format!("{} already exists", dst.display()))
 }
@@ -185,13 +272,7 @@ fn no_atomic(e: io::Error) -> io::Error {
     if e.kind() == io::ErrorKind::AlreadyExists {
         return e;
     }
-    io::Error::new(
-        e.kind(),
-        format!(
-            "this filesystem offers no atomic no-replace rename or hard link ({})",
-            crate::util::io_reason(&e)
-        ),
-    )
+    io::Error::new(e.kind(), format!("{NO_ATOMIC} ({})", crate::util::io_reason(&e)))
 }
 
 #[cfg(windows)]
@@ -533,6 +614,40 @@ mod tests {
         assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
         std::fs::remove_dir_all(d).unwrap();
         std::fs::remove_dir_all(outside).unwrap();
+    }
+
+    /// An ordinary filesystem can publish, and the probe leaves nothing.
+    #[test]
+    fn the_publish_probe_leaves_nothing_behind() {
+        let t = crate::testutil::TempDir::new("probe");
+        assert!(can_publish(&t.0).unwrap());
+        assert_eq!(std::fs::read_dir(&t.0).unwrap().count(), 0);
+        assert!(unsupported(&no_atomic(io::Error::from(io::ErrorKind::Unsupported))));
+        assert!(!unsupported(&io::Error::from(io::ErrorKind::PermissionDenied)));
+    }
+
+    /// A planted symlink, FIFO or directory is refused at once; a FIFO
+    /// with no writer would otherwise block the open for ever.
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_refuses_links_and_fifos() {
+        let d = tmpdir("regular");
+        std::fs::write(d.join("real"), b"data").unwrap();
+        assert_eq!(read_limited(&d.join("real"), 16).unwrap(), b"data");
+        assert_eq!(
+            read_limited(&d.join("real"), 2).unwrap().len(),
+            3,
+            "one byte past the limit, no more"
+        );
+        std::os::unix::fs::symlink(d.join("real"), d.join("link")).unwrap();
+        crate::testutil::fifo(&d.join("fifo"));
+        std::fs::create_dir(d.join("dir")).unwrap();
+        for name in ["link", "fifo", "dir"] {
+            let e = open_regular(&d.join(name), false).unwrap_err();
+            assert_eq!(e.to_string(), "not a regular file", "{name}");
+        }
+        assert_eq!(open_regular(&d.join("absent"), false).unwrap_err().kind(), io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(d).unwrap();
     }
 
     #[test]

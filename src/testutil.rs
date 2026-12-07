@@ -44,3 +44,10 @@ pub fn walk(p: &Path) -> Vec<PathBuf> {
     }
     out
 }
+
+/// Makes a FIFO at `p` (with mkfifo(1), so no `unsafe` is needed here).
+#[cfg(unix)]
+pub(crate) fn fifo(p: &Path) {
+    let ok = std::process::Command::new("mkfifo").arg(p).status().unwrap().success();
+    assert!(ok, "mkfifo {}", p.display());
+}

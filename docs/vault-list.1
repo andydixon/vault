@@ -83,6 +83,13 @@ vault ls photos/2025
 .br
 vault list | cut \-c31\-        # every name, one per line
 .RE
+.SH VAULT 3
+In a VAULT 3 vault (the default)
+.B list
+prints each file's size, modification time and full name, folders ending in
+a slash, and
+.B ls
+prints names only. Names holding control characters are shown escaped.
 .SH SEE ALSO
 .BR vault (1),
 .BR vault\-get (1),

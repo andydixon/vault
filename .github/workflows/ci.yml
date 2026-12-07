@@ -12,14 +12,18 @@ env:
   # Oracle-backed interoperability tests must run, not skip, in CI.
   VAULT_REQUIRE_ORACLE: "1"
 
+# Actions are pinned to the commit their tag named when pinned; the tag is in the comment.
+# --workspace: vault-desktop is checked as well as the CLI. It needs no system development
+# packages on Linux: its windowing and graphics libraries are loaded at run time.
 jobs:
   lint:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: rustup show active-toolchain || rustup toolchain install
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: python3 scripts/release-meta.py selftest
 
   test:
     strategy:
@@ -29,9 +33,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       # The Go toolchain builds the test-only oracle; vault itself needs no Go.
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: "1.26.x"
           cache-dependency-path: oracle/go/go.sum
@@ -40,9 +44,9 @@ jobs:
         shell: bash
         run: |
           if [[ $RUNNER_OS == Windows ]]; then unset VAULT_REQUIRE_ORACLE; fi
-          cargo test --locked --all-targets --all-features
-      - run: cargo test --locked --doc
-      - run: cargo build --locked --release
+          cargo test --locked --workspace --all-targets --all-features
+      - run: cargo test --locked --workspace --doc
+      - run: cargo build --locked --workspace --release
       - name: oracle self-test
         if: runner.os == 'Linux'
         working-directory: oracle/go
@@ -51,8 +55,8 @@ jobs:
   cross:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
           go-version: "1.26.x"
           cache-dependency-path: oracle/go/go.sum
@@ -85,7 +89,7 @@ jobs:
                    "s390x qemu-s390x -L /usr/s390x-linux-gnu"; do
             EMU="${t#* }" scripts/smoke.sh "dist/vault-linux-${t%% *}" target/vault-go
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist
           path: dist/
@@ -93,17 +97,23 @@ jobs:
   supply-chain:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: rustup show active-toolchain || rustup toolchain install
       - run: cargo install cargo-deny --version 0.20.2 --locked
-      - run: cargo deny --locked check
+      # --workspace: without it only the CLI's dependencies are checked.
+      - run: cargo deny --locked --workspace check
 
   fuzz:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - run: rustup toolchain install nightly-2026-10-01 --profile minimal
       - run: cargo +nightly-2026-10-01 install cargo-fuzz --version 0.13.2 --locked
+      # cargo fuzz has no --locked: fail here if fuzz/Cargo.lock is out of date, so the runs
+      # below resolve exactly what it records.
+      - name: fuzz/Cargo.lock is up to date
+        working-directory: fuzz
+        run: cargo +nightly-2026-10-01 fetch --locked
       - name: a short run of every target
         working-directory: fuzz
         run: |

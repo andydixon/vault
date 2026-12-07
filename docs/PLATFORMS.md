@@ -54,6 +54,16 @@ disables core dumps. See `SECURITY.md`.
    not trusted). Built on a Mac (`cargo build --release`), vault uses the
    keychain.
 
+### Filesystems under the vault
+
+Changing a vault needs a filesystem that can publish a file without ever
+replacing one: an atomic no-replace rename, or hard links. exFAT and FAT
+volumes on macOS offer neither, so `init`, `add` and the other changing
+commands fail there with a message saying so, and `mount` refuses a writable
+mount before asking for anything (`--read-only` works). Reading such a vault
+is unaffected. On Linux the kernel provides the no-replace rename for every
+filesystem.
+
 ## No longer released
 
 | Go name | Why |

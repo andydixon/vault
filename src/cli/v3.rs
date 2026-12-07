@@ -37,7 +37,7 @@ const V3_ONLY: &[&str] = &["snapshot", "history", "trash", "gc", "scrub", "setti
 /// leaves it to the VAULT 2 code.
 pub(super) fn dispatch(cmd: &str, pos: &[String], ctx: &mut Ctx) -> Result<Option<i32>> {
     match cmd {
-        "init" if ctx.flags.format.is_some() => return init(ctx).map(Some),
+        "init" => return init(pos, ctx).map(Some),
         "info" => return info(ctx).map(Some),
         "capabilities" => return capabilities(ctx).map(Some),
         "backup" => return backup(pos, ctx).map(Some),
@@ -99,6 +99,9 @@ fn open(ctx: &mut Ctx, id: [u8; 16], exclusive: bool) -> Result<(Vault, lock::Lo
     let me = super::key_identity(&ctx.key()?)?;
     let l = lock::lock_vault(&dir, exclusive)?;
     let v = Vault::open(&dir, id, &me, None)?;
+    if v.root_slot_damaged() {
+        say!("warning: {}; {}", ops::ROOT_SLOT_DAMAGED, ops::ROOT_SLOT_ADVICE);
+    }
     if exclusive && upgrade::importing(&v)? {
         crate::bail!(
             "an upgrade import for this key is in progress; finish it with vault upgrade --resume -o {}",
@@ -148,22 +151,36 @@ fn settings_from_flags(ctx: &Ctx, base: Settings) -> Result<Settings> {
     Ok(s)
 }
 
-fn init(ctx: &mut Ctx) -> Result<i32> {
+fn init(pos: &[String], ctx: &mut Ctx) -> Result<i32> {
     let dir = ctx.vault_dir()?;
+    if !pos.is_empty() {
+        crate::bail!("wrong number of arguments for init\n{}", super::USAGE_HINT);
+    }
+    // VAULT 3 unless asked otherwise; VAULT 2 is what the Go version reads.
     match ctx.flags.format.as_deref() {
         Some("2") => {
+            for (given, flag) in [
+                (ctx.flags.chunk.is_some(), "--chunk"),
+                (ctx.flags.compress.is_some(), "--compress"),
+                (ctx.flags.profile.is_some(), "--profile"),
+            ] {
+                if given {
+                    crate::bail!("{flag} needs a VAULT 3 vault; leave out --format 2");
+                }
+            }
             let size = util::parse_size(ctx.flags.filler.as_deref().unwrap_or("0"), crate::store::FILE_LIMIT)?;
             crate::store::Store::init(&dir, size, ctx.pool()?)?;
             say!("vault created at {} (VAULT 2)", dir.display());
             return Ok(0);
         }
-        Some("3") => {}
+        Some("3") | None => {}
         _ => crate::bail!("--format must be 2 or 3"),
     }
     let size = util::parse_size(ctx.flags.filler.as_deref().unwrap_or("0"), crate::store::FILE_LIMIT)?;
     let base = match ctx.flags.profile.as_deref() {
         Some("hardened" | "maximum") => Settings::hardened(),
-        _ => Settings::default(),
+        Some("standard") | None => Settings::default(),
+        Some(_) => crate::bail!("--profile must be standard, hardened or maximum"),
     };
     let s = settings_from_flags(ctx, base)?;
     let id = v3::init(&dir, size)?;
@@ -270,7 +287,18 @@ fn add(pos: &[String], ctx: &mut Ctx, id: [u8; 16], migrate: bool) -> Result<i32
         let dest = pos.get(1).map(|d| d.trim_matches('/').to_string()).unwrap_or_default();
         let limits = ctx.net_limits(false)?;
         let (v, _l) = open(ctx, id, true)?;
-        crate::net::add_url_into(&mut ops::VaultSink(&v), &pos[0], &dest, &limits, &mut super::report("added"))?;
+        // As for a file: an existing name is replaced only once confirmed.
+        let yes = ctx.flags.yes;
+        let mut proceed =
+            |n: &crate::store::VaultName, _: bool| yes || v.resolve(n.as_str()).is_err() || confirm_overwrite(&[n.to_string()]);
+        crate::net::add_url_into(
+            &mut ops::VaultSink(&v),
+            &pos[0],
+            &dest,
+            &limits,
+            &mut proceed,
+            &mut super::report("added"),
+        )?;
         commit(&v)?;
         return Ok(0);
     }
@@ -286,22 +314,16 @@ fn add(pos: &[String], ctx: &mut Ctx, id: [u8; 16], migrate: bool) -> Result<i32
     let src = PathBuf::from(&pos[0]);
     let meta = std::fs::metadata(&src).map_err(|e| Error::io("stat", &src, &e))?;
     let base = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    // A directory goes under DEST/its-name; a file to DEST (a directory
-    // there, or the new name).
-    let top = if meta.is_dir() {
-        if dest.is_empty() { base.clone() } else { format!("{dest}/{base}") }
-    } else if dest.is_empty() {
-        base.clone()
-    } else if v
-        .resolve(&dest)
-        .ok()
-        .and_then(|i| v.stat(i).ok())
-        .is_some_and(|a| a.kind == NodeKind::Dir)
+    // Under the folder DEST, keeping its own name, as the usage says and
+    // as in a VAULT 2 vault: DEST is created if it is not there yet, and
+    // is never taken as a new name for the file.
+    let top = if dest.is_empty() { base.clone() } else { format!("{dest}/{base}") };
+    if !meta.is_dir()
+        && let Some(i) = v.resolve(&dest).ok().filter(|_| !dest.is_empty())
+        && v.stat(i)?.kind != NodeKind::Dir
     {
-        format!("{dest}/{base}")
-    } else {
-        dest.clone()
-    };
+        return Err(err(Kind::Invalid, format!("{dest}: is a file, not a folder")));
+    }
     let mut todo: Vec<(PathBuf, String)> = Vec::new();
     let mut dirs: Vec<String> = Vec::new();
     if meta.is_dir() {
@@ -425,7 +447,7 @@ fn list(pos: &[String], ctx: &mut Ctx, id: [u8; 16], recursive: bool) -> Result<
             if !base.is_empty() && p != base && !p.starts_with(&format!("{base}/")) {
                 continue;
             }
-            let shown = p.trim_start_matches('/');
+            let shown = util::printable(p.trim_start_matches('/'));
             match i.k {
                 NodeKind::File => out(&format!("{:>10}  {}  {shown}\n", human_size(i.size), when(i.mtime))),
                 NodeKind::Dir => out(&format!("{:>10}  {}  {shown}/\n", "-", when(i.mtime))),
@@ -435,12 +457,16 @@ fn list(pos: &[String], ctx: &mut Ctx, id: [u8; 16], recursive: bool) -> Result<
     }
     let a = v.stat(ino)?;
     if a.kind == NodeKind::File {
-        out(&format!("{}\n", start.trim_matches('/')));
+        out(&format!("{}\n", util::printable(start.trim_matches('/'))));
         return Ok(0);
     }
     for (name, c) in v.readdir(ino)? {
         let a: Attr = v.stat(c)?;
-        out(&format!("{name}{}\n", if a.kind == NodeKind::Dir { "/" } else { "" }));
+        out(&format!(
+            "{}{}\n",
+            util::printable(&name),
+            if a.kind == NodeKind::Dir { "/" } else { "" }
+        ));
     }
     Ok(0)
 }
@@ -461,8 +487,15 @@ fn extract(v: &Vault, ino: u64, dir: &pfs::Dir, name: &std::ffi::OsStr) -> Resul
         pfs::set_mode(&f, a.mode).map_err(|e| Error::io("chmod", dir.path(), &e))?;
         f.sync_all().map_err(|e| Error::io("sync", dir.path(), &e))?;
         drop(f);
-        dir.publish(&tmp, name)
-            .map_err(|e| Error::io("publish", &dir.path().join(name), &e))?;
+        dir.publish(&tmp, name).map_err(|e| {
+            let to = dir.path().join(name);
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                // Never replaced: say so plainly, as for a VAULT 2 vault.
+                Error::new(format!("{} already exists", to.strip_prefix(".").unwrap_or(&to).display())).with_kind(Kind::Exists)
+            } else {
+                Error::io("publish", &to, &e)
+            }
+        })?;
         dir.sync().map_err(|e| Error::io("sync", dir.path(), &e))
     })();
     if r.is_err() {
@@ -502,7 +535,7 @@ fn get(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
                 }
                 NodeKind::File => {
                     extract(v, c, dir, &n)?;
-                    say!("extracted {}", shown.join(&name).display());
+                    say!("extracted {}", util::printable(&shown.join(&name).to_string_lossy()));
                 }
             }
         }
@@ -521,10 +554,14 @@ fn transfer(pos: &[String], ctx: &mut Ctx, id: [u8; 16], copy: bool) -> Result<i
     let a = v.stat(src)?;
     let (sdir, sname) = pos[0].trim_matches('/').rsplit_once('/').unwrap_or(("", pos[0].trim_matches('/')));
     let sparent = v.resolve(sdir)?;
-    // Into an existing directory, as mv(1) and cp(1) do.
+    // Into an existing directory, as mv(1) and cp(1) do, and into NEW/
+    // when it ends in a slash, created if need be.
     let dst = pos[1].trim_matches('/').to_string();
+    let into = pos[1].ends_with('/') && !dst.is_empty();
     let (dparent, dname) = match v.resolve(&dst).ok().map(|i| (i, v.stat(i))) {
         Some((i, Ok(t))) if t.kind == NodeKind::Dir => (i, sname.to_string()),
+        Some((_, Ok(_))) if into => return Err(err(Kind::Invalid, format!("{dst}: is a file, not a folder"))),
+        None if into => (v.mkdir_all(&dst)?, sname.to_string()),
         _ => {
             let (d, n) = dst.rsplit_once('/').unwrap_or(("", &dst));
             (v.mkdir_all(d)?, n.to_string())
@@ -539,7 +576,11 @@ fn transfer(pos: &[String], ctx: &mut Ctx, id: [u8; 16], copy: bool) -> Result<i
                 e
             }
         })?;
-        say!("moved {} -> {}", pos[0], v.path_of(src)?.trim_start_matches('/'));
+        say!(
+            "moved {} -> {}",
+            util::printable(&pos[0]),
+            util::printable(v.path_of(src)?.trim_start_matches('/'))
+        );
     } else {
         if a.kind == NodeKind::Dir && !ctx.flags.r {
             crate::bail!("{}: is a directory (cp -r copies a directory)", pos[0]);
@@ -682,11 +723,11 @@ fn snapshot(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
                 out(&format!(
                     "{seq:>5}  {}  {}{}\n",
                     when(s.time),
-                    s.name,
+                    util::printable(&s.name),
                     if s.desc.is_empty() {
                         String::new()
                     } else {
-                        format!("  ({})", s.desc)
+                        format!("  ({})", util::printable(&s.desc))
                     }
                 ));
             }
@@ -695,7 +736,7 @@ fn snapshot(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
             want(rest, 1, 1)?;
             let (_, s) = ops::snapshot(&v, &rest[0])?;
             for (p, (_, i)) in ops::files(&v, s.tree.as_deref())? {
-                let shown = p.trim_start_matches('/');
+                let shown = util::printable(p.trim_start_matches('/'));
                 if i.k == NodeKind::Dir {
                     out(&format!("{:>10}  {}  {shown}/\n", "-", when(i.mtime)));
                 } else {
@@ -713,7 +754,7 @@ fn snapshot(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
                     ops::Change::Removed => '-',
                     ops::Change::Modified => 'M',
                 };
-                out(&format!("{mark} {}\n", p.trim_start_matches('/')));
+                out(&format!("{mark} {}\n", util::printable(p.trim_start_matches('/'))));
             }
         }
         "restore" => {
@@ -758,12 +799,12 @@ fn history(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
                     "{seq:>5}  {}  {:>10}  {}{}{}\n",
                     when(ver.time),
                     human_size(ver.size),
-                    ver.why,
+                    util::printable(&ver.why),
                     if ver.pinned { "  pinned" } else { "" },
                     if ver.label.is_empty() {
                         String::new()
                     } else {
-                        format!("  {}", ver.label)
+                        format!("  {}", util::printable(&ver.label))
                     }
                 ));
             }
@@ -806,9 +847,9 @@ fn history(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
                         when(ver.time),
                         ver.size,
                         ver.mode,
-                        ver.why,
+                        util::printable(&ver.why),
                         ver.pinned,
-                        ver.label
+                        util::printable(&ver.label)
                     ));
                 }
                 None => crate::bail!("export needs -o FILE"),
@@ -850,7 +891,7 @@ fn trash(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
                     "{seq:>5}  {}  {:>10}  {}\n",
                     when(t.time),
                     human_size(size),
-                    t.path.trim_start_matches('/')
+                    util::printable(t.path.trim_start_matches('/'))
                 ));
             }
         }
@@ -860,7 +901,7 @@ fn trash(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
                 .parse()
                 .map_err(|_| err(Kind::Invalid, "give the item number (vault trash lists them)"))?;
             let p = ops::trash_restore(&v, seq, rest.get(1).map(String::as_str))?;
-            say!("restored {}", p.trim_start_matches('/'));
+            say!("restored {}", util::printable(p.trim_start_matches('/')));
         }
         "remove" | "empty" => {
             let seqs: Vec<u64> = if sub == "empty" {
@@ -979,6 +1020,9 @@ fn verify(pos: &[String], ctx: &mut Ctx, id: [u8; 16]) -> Result<i32> {
     }
     let plan = {
         let (v, _l) = open(ctx, id, false)?;
+        if v.root_slot_damaged() {
+            crate::bail!("nothing was repaired: {}; {}", ops::ROOT_SLOT_DAMAGED, ops::ROOT_SLOT_ADVICE);
+        }
         let r = ops::gc(&v, true, 256, &AtomicBool::new(false), &mut |_| {})?;
         if r.removed.objects == 0 && r.expired_trash == 0 && r.expired_versions == 0 {
             say!("nothing to repair");
@@ -1009,7 +1053,9 @@ fn scrub(pos: &[String], ctx: &mut Ctx, id: [u8; 16], verify: bool) -> Result<i3
     let from = if resume { v.get_entry::<u64>(b"x")?.unwrap_or(0) } else { 0 };
     let cancel = AtomicBool::new(false);
     let r = ops::scrub(&v, ctx.flags.metadata, rate, from, budget, &cancel, &mut |_| {})?;
-    if budget.is_some() || resume {
+    // The cursor is not saved while a root slot is damaged: that commit
+    // would overwrite the slot, and with it the evidence.
+    if (budget.is_some() || resume) && !v.root_slot_damaged() {
         match r.cursor {
             Some(c) => v.put_entry(b"x", &c)?,
             None => {
@@ -1028,7 +1074,8 @@ fn scrub(pos: &[String], ctx: &mut Ctx, id: [u8; 16], verify: bool) -> Result<i3
             human_size(r.bytes)
         ));
         for p in &r.problems {
-            out(&format!("{:?}: {} {} ({})\n", p.class, p.object, p.what, p.paths.join(", ")));
+            let paths: Vec<_> = p.paths.iter().map(|p| util::printable(p)).collect();
+            out(&format!("{:?}: {} {} ({})\n", p.class, p.object, p.what, paths.join(", ")));
         }
         if let Some(c) = r.cursor {
             out(&format!("stopped at inode {c}; vault scrub --resume continues\n"));

@@ -178,15 +178,21 @@ fn add_url_names_and_user_agent() {
     let mut cat = v.store.catalogue().unwrap();
     let mut reported = Vec::new();
     let lim = Limits::add_defaults();
-    add_url(&v.store, &mut cat, &srv.url("/files/page.html"), "web", &lim, &mut |n, r| {
+    add_url(
+        &v.store,
+        &mut cat,
+        &srv.url("/files/page.html"),
+        "web",
+        &lim,
+        &mut |_, _| true,
+        &mut |n, r| reported.push((n.to_string(), r)),
+    )
+    .unwrap();
+    add_url(&v.store, &mut cat, &srv.url("/old"), "web", &lim, &mut |_, _| true, &mut |n, r| {
         reported.push((n.to_string(), r))
     })
     .unwrap();
-    add_url(&v.store, &mut cat, &srv.url("/old"), "web", &lim, &mut |n, r| {
-        reported.push((n.to_string(), r))
-    })
-    .unwrap();
-    add_url(&v.store, &mut cat, &srv.url(""), "", &lim, &mut |n, r| {
+    add_url(&v.store, &mut cat, &srv.url(""), "", &lim, &mut |_, _| true, &mut |n, r| {
         reported.push((n.to_string(), r))
     })
     .unwrap();
@@ -204,8 +210,157 @@ fn add_url_names_and_user_agent() {
         v.store.catalogue().unwrap().current("web/page.html").unwrap().modified.secs,
         784887151
     );
-    let e = add_url(&v.store, &mut cat, &srv.url("/missing"), "", &lim, &mut |_, _| {}).unwrap_err();
+    let e = add_url(&v.store, &mut cat, &srv.url("/missing"), "", &lim, &mut |_, _| true, &mut |_, _| {}).unwrap_err();
     assert!(e.msg.ends_with("404 Not Found"), "{e}");
+}
+
+/// An existing name is put to the caller before anything is downloaded,
+/// with whether a redirect chose it; a refusal stores nothing. A new name
+/// is not asked about.
+#[test]
+fn add_url_asks_before_replacing() {
+    let srv = Server::start(|p, _| match p {
+        "/old" => redirect("/files/new.txt"),
+        "/files/new.txt" => ok("", "moved"),
+        _ => not_found(),
+    });
+    let v = vault();
+    let mut cat = v.store.catalogue().unwrap();
+    let lim = Limits::add_defaults();
+    let never = &mut |_: &VaultName, _| -> bool { panic!("asked about a new name") };
+    add_url(&v.store, &mut cat, &srv.url("/old"), "web", &lim, never, &mut |_, r| assert!(!r)).unwrap();
+    let before = cat.current("web/new.txt").unwrap().id.hex();
+    let mut asked = Vec::new();
+    for (path, answer) in [("/files/new.txt", false), ("/old", false), ("/old", true)] {
+        let mut stored = false;
+        let r = add_url(
+            &v.store,
+            &mut cat,
+            &srv.url(path),
+            "web",
+            &lim,
+            &mut |n, redirected| {
+                asked.push((n.to_string(), redirected));
+                answer
+            },
+            &mut |_, replaced| stored = replaced,
+        );
+        assert_eq!(stored, answer, "{path}");
+        if answer {
+            r.unwrap();
+            assert_ne!(cat.current("web/new.txt").unwrap().id.hex(), before);
+        } else {
+            assert_eq!(r.unwrap_err().msg, "add cancelled; nothing changed (--yes skips the question)");
+            assert_eq!(cat.current("web/new.txt").unwrap().id.hex(), before, "{path}");
+        }
+    }
+    assert_eq!(
+        asked,
+        [
+            ("web/new.txt".to_string(), false),
+            ("web/new.txt".to_string(), true),
+            ("web/new.txt".to_string(), true)
+        ]
+    );
+    assert_eq!(v.names(), ["web/new.txt"]);
+}
+
+fn crawl<'a>(sink: &'a mut dyn Sink, start: &str) -> Crawl<'a> {
+    let lim = Limits::mirror_defaults();
+    let scope = Scope::of(&Url::parse(start).unwrap());
+    Crawl {
+        sink,
+        client: Client::new(&lim),
+        root: format!("m/{}", scope.host),
+        scope,
+        seen: HashSet::new(),
+        queue: VecDeque::new(),
+        owners: HashMap::new(),
+        budget: lim.max_bytes,
+        total: lim.max_bytes,
+        max_pages: lim.max_pages,
+        limit_hit: false,
+        max_text: lim.max_text,
+    }
+}
+
+/// A mirror started on https neither follows http links (they are left as
+/// written and not queued) nor accepts a redirect to http, same host or
+/// not; one started on http may go either way. No request is made here.
+#[test]
+fn https_mirror_stays_on_https() {
+    let page = r#"<a href="http://h.example/plain">p</a><a href="https://h.example/tls">t</a><a href="/rel">r</a><img src="//H.Example/pr"><a href="http://h.example:80/port">o</a>"#;
+    let v = vault();
+    let mut cat = v.store.catalogue().unwrap();
+    let mut sink = StoreSink {
+        store: &v.store,
+        cat: &mut cat,
+    };
+    let rewrite = |sink: &mut StoreSink, start: &str| {
+        let mut c = crawl(sink, start);
+        let Ok(out) = c.rewrite(page.as_bytes(), true, &Url::parse(start).unwrap(), "index.html") else {
+            panic!("rewrite failed");
+        };
+        let queued: Vec<String> = c.queue.iter().map(Url::to_string).collect();
+        (String::from_utf8(out).unwrap(), queued)
+    };
+    let (out, queued) = rewrite(&mut sink, "https://h.example/");
+    assert_eq!(
+        out,
+        r#"<a href="http://h.example/plain">p</a><a href="tls">t</a><a href="rel">r</a><img src="pr"><a href="http://h.example:80/port">o</a>"#
+    );
+    assert_eq!(queued, ["https://h.example/tls", "https://h.example/rel", "https://H.Example/pr"]);
+    let (out, queued) = rewrite(&mut sink, "http://h.example/");
+    assert!(out.contains(r#"href="plain""#) && out.contains(r#"href="tls""#), "{out}");
+    assert_eq!(queued.len(), 4, "{queued:?}");
+
+    let u = |s: &str| Url::parse(s).unwrap();
+    let secure = Scope::of(&u("https://h.example/"));
+    let cur = u("https://h.example/a/b");
+    for loc in ["http://h.example/c", "http://H.EXAMPLE/c"] {
+        let e = redirect_target(&cur, loc, Some(&secure)).unwrap_err();
+        assert!(e.starts_with("redirected from https to http: http://"), "{e}");
+    }
+    let e = redirect_target(&cur, "http://other.example/", Some(&secure)).unwrap_err();
+    assert!(e.starts_with("redirected to another host"), "{e}");
+    assert!(redirect_target(&cur, "https://other.example/", Some(&secure)).is_err());
+    for loc in ["/c", "c", "//h.example/c", "https://h.example/c"] {
+        assert_eq!(redirect_target(&cur, loc, Some(&secure)).unwrap().scheme, "https", "{loc}");
+    }
+    // A mirror started on http may be sent to https, and back.
+    let plain = Scope::of(&u("http://h.example/"));
+    assert!(redirect_target(&u("http://h.example/a"), "https://h.example/c", Some(&plain)).is_ok());
+    assert!(redirect_target(&cur, "http://h.example/c", Some(&plain)).is_ok());
+    // `add URL` has no scope: it follows what Go's client follows.
+    assert!(redirect_target(&cur, "http://other.example/c", None).is_ok());
+}
+
+/// Rewritten links keep their fragment escaped, and the replacement for
+/// `<base href>` is escaped like any other link, so names holding ':',
+/// '%' or '#' still resolve in the stored copy.
+#[test]
+fn mirror_escapes_fragments_and_base() {
+    let v = vault();
+    let mut cat = v.store.catalogue().unwrap();
+    let mut sink = StoreSink {
+        store: &v.store,
+        cat: &mut cat,
+    };
+    let mut c = crawl(&mut sink, "https://h.example/");
+    let page = Url::parse("https://h.example/d/a:b%25c%23d.html").unwrap();
+    let local = local_path(&page);
+    assert_eq!(local, "d/a:b%c#d.html");
+    let body = br##"<a href="#one%20two%23three">s</a><base href="/d/"><a href="x.html#a%20b%23c">x</a><a href="/y#caf%C3%A9&amp;z">y</a><a href="x.html#plain">p</a>"##;
+    let Ok(out) = c.rewrite(body, true, &page, &local) else {
+        panic!("rewrite failed");
+    };
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        r##"<a href="./a:b%25c%23d.html#one%20two%23three">s</a><base href="./a:b%25c%23d.html"><a href="x.html#a%20b%23c">x</a><a href="../y#caf%C3%A9&amp;z">y</a><a href="x.html#plain">p</a>"##
+    );
+    assert_eq!(reference("d/p_q%3D1", "d/p_q%3D1"), "p_q%253D1");
+    assert_eq!(reference("a/b", "c:d"), "../c:d");
+    assert_eq!(reference("b", "c:d"), "./c:d");
 }
 
 #[test]
@@ -231,7 +386,7 @@ fn add_url_limits() {
         max_bytes: 4096,
         ..Limits::add_defaults()
     };
-    let mut try_add = |p: &str| add_url(&v.store, &mut cat, &srv.url(p), "", &small, &mut |_, _| {});
+    let mut try_add = |p: &str| add_url(&v.store, &mut cat, &srv.url(p), "", &small, &mut |_, _| true, &mut |_, _| {});
     let e = try_add("/stall").unwrap_err();
     assert!(e.msg.contains("timeout") || e.msg.contains("timed out"), "{e}");
     // A server sending more than it declared is cut at its Content-Length.
@@ -258,7 +413,8 @@ fn add_url_dot_names_fall_back_to_host() {
     let v = vault();
     let mut cat = v.store.catalogue().unwrap();
     let mut got = Vec::new();
-    add_url(&v.store, &mut cat, &srv.url("/up"), "a/b", &Limits::add_defaults(), &mut |n, _| {
+    let lim = Limits::add_defaults();
+    add_url(&v.store, &mut cat, &srv.url("/up"), "a/b", &lim, &mut |_, _| true, &mut |n, _| {
         got.push(n.to_string())
     })
     .unwrap();
@@ -563,8 +719,25 @@ fn add_url_and_mirror_into_vault3() {
         String::from_utf8(v.read(i, 0, 1 << 20).unwrap().to_vec()).unwrap()
     };
     let lim = Limits::add_defaults();
-    add_url_into(&mut VaultSink(&v), &srv.url("/file.txt"), "web", &lim, &mut |_, _| {}).unwrap();
+    add_url_into(
+        &mut VaultSink(&v),
+        &srv.url("/file.txt"),
+        "web",
+        &lim,
+        &mut |_, _| true,
+        &mut |_, _| {},
+    )
+    .unwrap();
     assert_eq!(read("web/file.txt"), "plain");
+    // The caller is asked about every name, and its refusal is final.
+    let mut asked = Vec::new();
+    let mut refuse = |n: &VaultName, redirected: bool| {
+        asked.push((n.to_string(), redirected));
+        false
+    };
+    let e = add_url_into(&mut VaultSink(&v), &srv.url("/file.txt"), "web", &lim, &mut refuse, &mut |_, _| {}).unwrap_err();
+    assert!(e.msg.starts_with("add cancelled"), "{e}");
+    assert_eq!(asked, [("web/file.txt".to_string(), false)]);
     let out = mirror_into(&mut VaultSink(&v), &srv.url("/"), "m", &Limits::mirror_defaults(), &mut |_, _| {}).unwrap();
     assert!(matches!(out, MirrorOutcome::Complete { stored: 3 }));
     let h = srv.url("").trim_start_matches("http://").trim_end_matches('/').to_lowercase();

@@ -939,6 +939,30 @@ impl Vfs {
         self.attr(ino)
     }
 
+    /// Deletes the objects of `old` (records already removed) that
+    /// nothing uses: no record in the catalogue and no open file's
+    /// retired records. Copies share objects, so a file deleted while
+    /// open may read the same objects as the record being reclaimed; they
+    /// go when that file's last handle closes.
+    fn reclaim(&self, old: &[Record]) -> R<()> {
+        let held: std::collections::HashSet<Id> = self
+            .nodes
+            .iter()
+            .flatten()
+            .filter_map(|n| match &n.kind {
+                Kind::File(f) => Some(&f.orphans),
+                Kind::Dir(_) => None,
+            })
+            .flatten()
+            .map(|r| r.seed.object_id(0))
+            .collect();
+        self.store
+            .as_deref()
+            .expect("VAULT 2 only")
+            .reclaim_unless(&self.cat, old, &held)
+            .map_err(io)
+    }
+
     /// Old records of `ino`: reclaimed now, or kept while it is open (in
     /// front, so a file unlinked meanwhile reads its newest version).
     fn retire(&mut self, ino: u64, old: Vec<Record>) -> R<()> {
@@ -947,7 +971,7 @@ impl Vfs {
                 f.orphans.splice(0..0, old);
                 Ok(())
             }
-            _ => self.store.as_deref().expect("VAULT 2 only").reclaim(&self.cat, &old).map_err(io),
+            _ => self.reclaim(&old),
         }
     }
 
@@ -1076,11 +1100,7 @@ impl Vfs {
                 self.discard(ino);
                 self.nodes[(ino - 1) as usize] = None;
             }
-            self.store
-                .as_deref()
-                .expect("VAULT 2 only")
-                .reclaim(&self.cat, &orphans)
-                .map_err(io)?;
+            self.reclaim(&orphans)?;
         }
         r
     }
@@ -1123,7 +1143,7 @@ impl Vfs {
             Ok(())
         } else {
             self.nodes[(ino - 1) as usize] = None;
-            self.store.as_deref().expect("VAULT 2 only").reclaim(&self.cat, &old).map_err(io)
+            self.reclaim(&old)
         }
     }
 
@@ -1238,11 +1258,7 @@ impl Vfs {
             if let Some(t) = target.filter(|t| !self.is_dir(*t)) {
                 self.retire(t, replaced)?;
             } else {
-                self.store
-                    .as_deref()
-                    .expect("VAULT 2 only")
-                    .reclaim(&self.cat, &replaced)
-                    .map_err(io)?;
+                self.reclaim(&replaced)?;
             }
             let gone = self
                 .store
@@ -1250,7 +1266,7 @@ impl Vfs {
                 .expect("VAULT 2 only")
                 .detach(&mut self.cat, old)
                 .map_err(io)?;
-            self.store.as_deref().expect("VAULT 2 only").reclaim(&self.cat, &gone).map_err(io)?;
+            self.reclaim(&gone)?;
         }
         if let Some(t) = target {
             if self.is_dir(t) {

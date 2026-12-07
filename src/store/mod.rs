@@ -181,7 +181,7 @@ impl Store {
     }
 
     pub fn open(root: &Path, id: Identity, pool: Arc<Pool>) -> Result<Store> {
-        match std::fs::read(root.join(MARKER_NAME)) {
+        match pfs::read_limited(&root.join(MARKER_NAME), MARKER_CONTENT.len()) {
             Ok(m) if m == MARKER_CONTENT => {}
             _ => crate::bail!("{} is not a vault; run vault init", root.display()),
         }
@@ -674,7 +674,15 @@ impl Store {
     /// Deletes the objects of `old` (records already removed) that no
     /// record in `cat` still uses.
     pub fn reclaim(&self, cat: &Catalogue, old: &[Record]) -> Result<()> {
-        let in_use: HashSet<Id> = cat.iter_all().map(|(_, r)| r.seed.object_id(0)).collect();
+        self.reclaim_unless(cat, old, &HashSet::new())
+    }
+
+    /// As [`Store::reclaim`], also sparing objects whose first ID is in
+    /// `held`: those of records no longer in `cat` that something (a file
+    /// deleted while open on a mount) still reads.
+    pub fn reclaim_unless(&self, cat: &Catalogue, old: &[Record], held: &HashSet<Id>) -> Result<()> {
+        let mut in_use: HashSet<Id> = cat.iter_all().map(|(_, r)| r.seed.object_id(0)).collect();
+        in_use.extend(held);
         for r in old {
             if !in_use.contains(&r.seed.object_id(0)) {
                 self.drop_objects(&r.seed, r.size)?;
@@ -927,15 +935,14 @@ impl Inner {
     }
 
     fn open_read(&self, p: &Path) -> std::io::Result<std::fs::File> {
+        // Never through a planted symlink, never waiting on a planted FIFO.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if self.no_atime.load(std::sync::atomic::Ordering::Relaxed) {
-            use std::os::unix::fs::OpenOptionsExt;
-            let noatime = rustix::fs::OFlags::NOATIME.bits() as i32;
-            if let Ok(f) = std::fs::OpenOptions::new().read(true).custom_flags(noatime).open(p) {
-                return Ok(f);
-            }
+        if self.no_atime.load(std::sync::atomic::Ordering::Relaxed)
+            && let Ok(f) = pfs::open_regular(p, true)
+        {
+            return Ok(f);
         }
-        std::fs::File::open(p)
+        pfs::open_regular(p, false)
     }
 
     fn read_object_into(&self, id: Id, part: u64, buf: &mut SecretVec) -> Result<()> {

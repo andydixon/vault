@@ -57,7 +57,8 @@ reach the same code; `src/main.rs` only calls `cli::main`.
   VirtualLock, guard pages, undumpable), `term.rs` (prompts), `clock.rs`
   (session clocks per OS), `ipc.rs` (Unix socket or named pipe control
   channel, raw stdin, watchdog's parent handle), `fuse3.rs` (FUSE 3
-  library FFI), `desktop.rs` (macOS/Windows screen lock and input idle).
+  library FFI), `desktop.rs` (macOS/Windows screen lock and input idle),
+  `mnttab.rs` (macOS mount table and `unmount`).
 - `src/net/` - `add URL` and `mirror` with limits; `url.rs` (Go `net/url`
   semantics), `html.rs` (tokenizer and link rewriting).
 - `src/absorb.rs` - tar (optionally gzipped) from stdin, streamed in.
@@ -103,7 +104,7 @@ scripts/build-all.sh                    # CLI + desktop into dist/<platform>/
 ./build.sh                              # all buildable targets, into ./dist
 TARGETS="linux/amd64" ./build.sh        # a subset
 ./build.sh --all --test                 # every component, then tests and dist checks
-cargo deny --locked check               # advisories and licences
+cargo deny --locked --workspace check   # advisories and licences
 (cd fuzz && cargo +nightly fuzz run header)
 ```
 
@@ -111,7 +112,7 @@ End-to-end check:
 
 ```sh
 export VAULT_PASSPHRASE=test VAULT_KEY=$PWD/k VAULT_DIR=$PWD/s
-target/release/vault genkey && target/release/vault init && target/release/vault add README.md docs && target/release/vault list
+target/release/vault genkey && target/release/vault init && target/release/vault add README.md && target/release/vault add docs && target/release/vault list
 ```
 
 ## Invariants

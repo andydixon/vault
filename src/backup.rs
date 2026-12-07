@@ -8,6 +8,7 @@
 //! DEST/blobs/ab/<sha256 hex>      each distinct file once, as stored
 //! DEST/generations/<n>.json       one manifest per backup, written last
 //! DEST/verified                   generations verified, one per line
+//! DEST/.lock                      held exclusively by create and prune
 //! ```
 //!
 //! Everything copied is already ciphertext (or filler), so a backup needs
@@ -17,7 +18,11 @@
 //! holds the backup (docs/INFORMATION_LEAKAGE.md). Incremental by
 //! content: a blob already present is not copied again; an interrupted
 //! backup leaves only blobs, reused by the next run, because a manifest is
-//! written only after every blob it names is durable.
+//! written only after every blob it names is durable. `create` and
+//! `prune` hold the destination's lock, so two backups cannot choose the
+//! same generation and a prune cannot remove blobs a running backup is
+//! about to name; a manifest is published without replacing, so even
+//! without a working lock an existing generation is never overwritten.
 
 use crate::error::{Error, Kind, Result};
 use crate::platform::fs as pfs;
@@ -29,6 +34,7 @@ use std::path::{Path, PathBuf};
 
 pub const MARKER: &str = ".vault-backup";
 pub const MARKER_CONTENT: &[u8] = b"VAULT BACKUP 1\n";
+pub const LOCK_NAME: &str = ".lock";
 const MAX_MANIFEST: u64 = 1 << 30;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -147,8 +153,23 @@ fn open_dest(dest: &Path, create: bool) -> Result<()> {
     pfs::sync_dir(dest).map_err(|e| Error::io("sync", dest, &e))
 }
 
-/// Writes `bytes` (or a file's content) to `dst` via a temporary file.
+/// The destination's exclusive lock (the vault lock's mechanism), waiting
+/// for another writer to finish. Dropping it releases it.
+fn lock_dest(dest: &Path) -> Result<crate::platform::lock::Lock> {
+    let p = dest.join(LOCK_NAME);
+    let mut waiting = || eprintln!("waiting for another backup process to finish");
+    crate::platform::lock::acquire(&p, true, &mut waiting).map_err(|e| Error::io("lock", &p, &e))
+}
+
+/// Writes `bytes` (or a file's content) to `dst` via a temporary file,
+/// replacing `dst` if it exists.
 fn write_durably(dir: &Path, dst: &Path, src: &mut dyn Read) -> Result<String> {
+    write_file(dir, dst, src, true)
+}
+
+/// As [`write_durably`]; with `replace` false an existing `dst` is an
+/// error and is left as it was.
+fn write_file(dir: &Path, dst: &Path, src: &mut dyn Read, replace: bool) -> Result<String> {
     let (mut f, tmp) = pfs::create_temp(dir, ".tmp-").map_err(|e| Error::io("open", dir, &e))?;
     let r = (|| -> Result<String> {
         let mut h = Sha256::new();
@@ -162,7 +183,14 @@ fn write_durably(dir: &Path, dst: &Path, src: &mut dyn Read) -> Result<String> {
             f.write_all(&buf[..k]).map_err(|e| Error::io("write", &tmp, &e))?;
         }
         f.sync_all().map_err(|e| Error::io("sync", &tmp, &e))?;
-        std::fs::rename(&tmp, dst).map_err(|e| Error::io("rename", dst, &e))?;
+        if replace {
+            std::fs::rename(&tmp, dst).map_err(|e| Error::io("rename", dst, &e))?;
+        } else {
+            pfs::publish(&tmp, dst).map_err(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => err(Kind::Exists, format!("{} already exists", dst.display())),
+                _ => Error::io("rename", dst, &e),
+            })?;
+        }
         pfs::sync_dir(dir).map_err(|e| Error::io("sync", dir, &e))?;
         Ok(crate::store::hex(&h.finalize()))
     })();
@@ -226,9 +254,14 @@ pub fn create(src: &Path, dest: &Path, only: Option<&HashSet<String>>, dry_run: 
     let marker =
         std::fs::read(src.join(crate::store::MARKER_NAME)).map_err(|e| Error::io("read", &src.join(crate::store::MARKER_NAME), &e))?;
     crate::v3::detect(src)?;
-    if !dry_run {
+    // Held until the manifest is published: the generation number and
+    // the blobs found present stay valid.
+    let _lock = if dry_run {
+        None
+    } else {
         open_dest(dest, true)?;
-    }
+        Some(lock_dest(dest)?)
+    };
     let generation = if dest.join(MARKER).exists() {
         generations(dest)?.last().copied().unwrap_or(0) + 1
     } else {
@@ -252,7 +285,10 @@ pub fn create(src: &Path, dest: &Path, only: Option<&HashSet<String>>, dry_run: 
         rep.files += 1;
         rep.bytes += size;
         let b = blob(dest, &sha);
-        if !b.exists() {
+        // A blob of another size is not this content, whatever its name
+        // says; it is written again. (Its content is not re-read here:
+        // that is `verify`'s work.)
+        if !std::fs::metadata(&b).is_ok_and(|m| m.is_file() && m.len() == size) {
             rep.new_blobs += 1;
             rep.new_bytes += size;
             if !dry_run {
@@ -289,7 +325,7 @@ pub fn create(src: &Path, dest: &Path, only: Option<&HashSet<String>>, dry_run: 
     };
     let body = serde_json::to_vec_pretty(&m).expect("serialisable");
     let gdir = dest.join("generations");
-    write_durably(&gdir, &gdir.join(format!("{generation}.json")), &mut &body[..])?;
+    write_file(&gdir, &gdir.join(format!("{generation}.json")), &mut &body[..], false)?;
     Ok(rep)
 }
 
@@ -404,6 +440,8 @@ pub struct Pruned {
 /// Keeps the newest `keep` generations (at least one) and always the
 /// newest verified one; removes blobs no remaining generation names.
 pub fn prune(dest: &Path, keep: usize, dry_run: bool) -> Result<Pruned> {
+    open_dest(dest, false)?;
+    let _lock = if dry_run { None } else { Some(lock_dest(dest)?) };
     let gens = generations(dest)?;
     let keep = keep.max(1);
     let last_verified = verified(dest)?.into_iter().filter(|g| gens.contains(g)).max();
@@ -508,6 +546,32 @@ mod tests {
         let victim = blob(&dest, &m.entries.last().unwrap().sha256);
         std::fs::write(&victim, b"bad").unwrap();
         assert!(!verify(&dest, 3).unwrap().ok());
+    }
+
+    /// A manifest never replaces one that is already there, and a blob
+    /// whose size does not match its name's content is written again.
+    #[test]
+    fn manifests_are_not_replaced_and_short_blobs_are_rewritten() {
+        let d = TempDir::new("backup-publish");
+        let src = d.0.join("v");
+        crate::v3::init(&src, 0).unwrap();
+        let dest = d.0.join("b");
+        assert_eq!(create(&src, &dest, None, false, &mut |_| {}).unwrap().generation, 1);
+        assert!(dest.join(LOCK_NAME).exists());
+        let g = dest.join("generations");
+        let first = std::fs::read(g.join("1.json")).unwrap();
+        let e = write_file(&g, &g.join("1.json"), &mut &b"other"[..], false).unwrap_err();
+        assert_eq!(e.kind, Kind::Exists, "{e}");
+        assert_eq!(std::fs::read(g.join("1.json")).unwrap(), first);
+        let left: Vec<_> = std::fs::read_dir(&g).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert_eq!(left, ["1.json"], "a temporary file was left behind");
+        // Truncate a blob: the next backup writes it again, and verifies.
+        let m = manifest(&dest, 1).unwrap();
+        let victim = m.entries.iter().find(|e| e.size > 0).unwrap();
+        std::fs::write(blob(&dest, &victim.sha256), b"").unwrap();
+        let r = create(&src, &dest, None, false, &mut |_| {}).unwrap();
+        assert_eq!((r.generation, r.new_blobs), (2, 1));
+        assert!(verify(&dest, 2).unwrap().ok());
     }
 
     #[test]

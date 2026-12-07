@@ -22,7 +22,10 @@ mkdir -m 700 run
 v() { $emu "$bin" "$@"; }
 
 v genkey 2>/dev/null
-v init 2>/dev/null
+# VAULT 2: the format the reference reads too, and the one the checks
+# below count entries for. A reference binary used as BINARY has no
+# --format and creates VAULT 2 anyway.
+v init --format 2 2>/dev/null || v init 2>/dev/null
 head -c $((4 * 1024 * 1024 + 123)) /dev/urandom >big
 printf 'small\n' >small
 : >empty

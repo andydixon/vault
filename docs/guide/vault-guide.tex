@@ -25,6 +25,11 @@ Every chapter opens with a \hl{TL;DR}. Read that and you've got the gist. The
 rest is there for when you want the detail, or when something goes wrong at
 11pm and you need to know \emph{exactly} what a message means.
 
+vault comes in two shapes: the \cmd{vault} command, for a terminal, and
+\hl{Vault Desktop}, a window with buttons. They open the same vaults with
+the same key. Chapter 8 is the desktop app; everything else is written
+around the command, because that's where every feature lives.
+
 \section*{The boxes, decoded}
 
 \begin{tldr}
@@ -67,8 +72,9 @@ $ vault ls                # see what's in there
 $ vault get taxes.pdf     # get it back out
 \end{shell}
 
-That's the tool. Everything after this page is detail, safety rails and the
-fun decoy trick in chapter 6. \faIcon[regular]{smile}
+That's the tool. Everything after this page is detail, safety rails, the
+undo buttons in chapter 6 and the fun decoy trick in chapter 9.
+\faIcon[regular]{smile}
 
 {\hypersetup{linkcolor=vtext}\tableofcontents}
 
@@ -79,10 +85,10 @@ fun decoy trick in chapter 6. \faIcon[regular]{smile}
 \tagline{what it is, what it isn't, and a 30-second mental model}
 
 \begin{tldr}
-vault is one small program that keeps your files encrypted in a folder. It
-uses post-quantum cryptography, hides your file names and sizes, and has an
-optional decoy passphrase that shows a harmless set of files instead of the
-real ones.
+vault keeps your files encrypted in a folder. It uses post-quantum
+cryptography, hides your file names and sizes, keeps old versions and a
+recycle bin for when you slip, and has an optional decoy passphrase that
+shows a harmless set of files instead of the real ones.
 \end{tldr}
 
 \section{What it actually does}
@@ -93,7 +99,7 @@ decrypts it. That's the core loop. Put in, take out.
 
 The interesting part is what the folder looks like from the outside. Nothing.
 Well, not \emph{nothing}. A pile of randomly named files, all dated 1 January
-1970, all in a handful of suspiciously round sizes, none bigger than 4\,MiB,
+1970, all in a limited set of rounded sizes, none bigger than 4\,MiB,
 scattered across folders named \file{00} to \file{ff}. No names. No real
 sizes. No dates. None of \emph{your} folders. Big files are cut into pieces
 that look like everything else. Someone who steals the folder learns roughly
@@ -121,7 +127,7 @@ how much stuff you have, and that's about it.
 \end{tikzpicture}
 \end{center}
 
-\section{The three things that make it different}
+\section{The four things that make it different}
 
 \subsection{It's post-quantum}
 Most encryption you use today would, in theory, fall to a big enough quantum
@@ -130,19 +136,34 @@ computer. Nobody has one yet. But someone could copy your encrypted files
 decrypt later}, and it's a real strategy.
 
 vault uses two post-quantum algorithms at once: \hl{FrodoKEM-640} and
-\hl{ML-KEM-768}. An attacker has to break \emph{both}. Chapter 9 has the gory
+\hl{ML-KEM-768}. An attacker has to break \emph{both}. Chapter 14 has the gory
 details.
 
 \subsection{It hides metadata, not just contents}
 Plenty of tools encrypt what's \emph{in} your files but happily leave
 \file{divorce-papers-final-v3.pdf} sitting there in plain sight. vault encrypts
-the names too. And the sizes. And the timestamps.
+the names too. And the sizes. And the timestamps. And the folders.
+
+\subsection{It forgives you}
+Overwrite a file and the old version is kept. Delete one and it goes to a
+\hl{recycle bin}. Before a big tidy-up you can take a \hl{snapshot} of
+everything and go back to it. All of that is encrypted like the rest.
+Chapter 6.
 
 \subsection{It can lie for you}
 Optionally, your key can have a second, \hl{decoy} passphrase. Type it, and
 vault shows a completely separate set of files. Your real files don't appear,
 don't error, don't leave a hint. They just aren't there, as far as anyone
-watching can tell. That's chapter 6, and yes, it's the fun one.
+watching can tell. That's chapter 9, and yes, it's the fun one.
+
+\section{Two ways to drive it}
+
+\begin{vtable}{>{\semibold}p{34mm}Y}
+\thead{YOU LIKE} & \thead{USE} \\ \midrule
+A terminal & The \cmd{vault} command. Every feature is here, and it scripts well. \\
+Windows and buttons & \hl{Vault Desktop} (chapter 8): create a vault, mount it, browse history and the recycle bin, back up, all by clicking. \\
+Your usual apps & \cmd{vault mount} (chapter 7) shows the vault as an ordinary folder for a limited time, so any program can open the files. \\
+\end{vtable}
 
 \section{What vault is \emph{not}}
 
@@ -150,15 +171,19 @@ Honesty time. Knowing the edges matters as much as knowing the middle.
 
 \begin{nopes}
   \item \textbf{Not a sync service.} It's a folder. You can sync the folder
-        yourself (chapter 8), but vault doesn't do it for you.
+        yourself (chapter 11), but vault doesn't do it for you.
   \item \textbf{Not a backup by itself.} One copy of anything is zero copies.
-        Back up the vault folder \emph{and} your key.
+        Back up the vault folder \emph{and} your key. \cmd{vault backup}
+        helps with the first.
   \item \textbf{Not magic against malware.} If something nasty is running on
         your computer while you type your passphrase, it can watch you type
         it. No file-encryption tool fixes a compromised machine.
   \item \textbf{Not recoverable without the passphrase.} There is no reset
         link. There's no ``forgot password''. That's the whole point, and it
         cuts both ways.
+  \item \textbf{Not independently reviewed yet.} The design is documented and
+        tested, but no outside expert has audited the current format. Weigh
+        that for anything where being wrong would be serious.
 \end{nopes}
 
 \begin{squirrel}
@@ -171,6 +196,7 @@ single time. Also, all the cool names were taken.
 \begin{pocketlist}
   \item vault encrypts files into a folder and hides their names, sizes and dates.
   \item The encryption is post-quantum: two algorithms, attacker must break both.
+  \item Old versions, a recycle bin and snapshots catch your mistakes.
   \item An optional decoy passphrase shows a different, harmless set of files.
   \item Lose the passphrase and the files are gone. No reset. Ever.
 \end{pocketlist}
@@ -178,19 +204,21 @@ single time. Also, all the cool names were taken.
 
 % ======================================================================
 \chapter{Install it}
-\tagline{grab a binary, check it, put it on your PATH}
+\tagline{the package, or one file on your PATH}
 
 \begin{tldr}
-Download the one file for your system, check its SHA-256, rename it to
-\cmd{vault} (or \cmd{vault.exe}), and put it somewhere on your \env{PATH}.
+On Linux, add the package repository and install \cmd{dixon-vault} (and
+\cmd{dixon-vault-desktop} for the app). Anywhere else, download the one file
+for your system, check its SHA-256, rename it to \cmd{vault} (or
+\cmd{vault.exe}), and put it somewhere on your \env{PATH}.
 \end{tldr}
 
-\section{The easy way on Linux: my package repository}
+\section{The easy way on Linux: the package repository}
 
-On Debian, Ubuntu, Fedora, RHEL, openSUSE or Arch, add my signed repository
-once and install the \cmd{dixon-vault} package with your usual package
-manager. You get the manual pages too, and new releases arrive with your
-normal system updates. On Debian or Ubuntu:
+On Debian, Ubuntu, Fedora, RHEL, openSUSE or Arch, add the signed repository
+once and install with your usual package manager. You get the manual pages
+too, and new releases arrive with your normal system updates. On Debian or
+Ubuntu:
 
 \begin{shell}
 $ sudo install -d -m 0755 /etc/apt/keyrings
@@ -198,17 +226,18 @@ $ curl -fsSL https://repo.dixon.cx/dixon.gpg | sudo tee /etc/apt/keyrings/dixon.
 $ echo "deb [signed-by=/etc/apt/keyrings/dixon.gpg] https://repo.dixon.cx/apt stable main" |
     sudo tee /etc/apt/sources.list.d/dixon.list
 $ sudo apt update && sudo apt install dixon-vault
+$ sudo apt install dixon-vault-desktop      # optional: the desktop app
 \end{shell}
 
 The commands for dnf, zypper and pacman are at \file{dixon.cx/repo}. The
 package is called \cmd{dixon-vault} because plain \cmd{vault} is HashiCorp
-Vault's name; the command it installs is still \cmd{vault}. Everyone else,
-read on.
+Vault's name; the command it installs is still \cmd{vault}. The desktop
+package adds \hl{Vault Desktop} to your applications menu.
 
-\section{Pick your file}
+\section{Everyone else: pick your file}
 
-vault is a single self-contained program. No installer, no runtime, no
-dependencies. You just need the right file for your operating system and CPU.
+The command is a single self-contained program. No installer, no runtime.
+You just need the right file for your operating system and processor.
 
 \begin{vtable}{>{\semibold}p{34mm}Y>{\ttfamily\small}p{50mm}}
 \thead{YOU HAVE} & \thead{WHICH MEANS} & \thead{DOWNLOAD} \\ \midrule
@@ -222,16 +251,7 @@ Raspberry Pi, 32-bit & Pi 2, 3, 4 on a 32-bit OS & vault-linux-armv7 \\
 Raspberry Pi Zero / 1 & the tiny older ones & vault-linux-armv6 \\
 Android & in Termux: the Linux ARM64 file & vault-linux-arm64 \\
 FreeBSD & amd64 or 386 & vault-freebsd-amd64 etc. \\
-Something exotic & RISC-V, POWER (little-endian), s390x, LoongArch & see \cmd{dist/} \\
 \end{vtable}
-
-\begin{squirrel}
-The release covers sixteen builds for Linux, Windows, macOS and FreeBSD,
-from Windows on ARM to IBM mainframes. The older Go builds reached further,
-to Plan~9 and WebAssembly; \file{docs/PLATFORMS.md} says why those went. Will you ever need
-\file{vault-linux-s390x}? Almost certainly not. Is it pleasing that it
-exists? Extremely.
-\end{squirrel}
 
 \begin{headsup}
 Not sure which Linux you have? Run \cmd{uname -m}. \cmd{x86\_64} means amd64,
@@ -271,8 +291,8 @@ No admin rights? Use \file{\tld/.local/bin} instead, which most modern
 distributions already have on the \env{PATH}.
 
 \begin{headsup}
-\textbf{macOS says the file ``cannot be opened''?} It's not signed by Apple,
-so Gatekeeper quarantines it. Once you've checked the SHA-256, clear the flag:
+\textbf{macOS says the file ``cannot be opened''?} Gatekeeper has quarantined
+it. Once you've checked the SHA-256, clear the flag:
 \cmd{xattr -d com.apple.quarantine /usr/local/bin/vault}.
 \end{headsup}
 
@@ -286,23 +306,34 @@ so Gatekeeper quarantines it. Once you've checked the SHA-256, clear the flag:
   \item Open a \emph{new} terminal and run \cmd{vault help}.
 \end{steps}
 
-\subsection{Android (Termux)}
-\begin{shell}
-$ curl -LO https://.../vault-linux-arm64
-$ chmod +x vault-linux-arm64 && mv vault-linux-arm64 $PREFIX/bin/vault
-\end{shell}
+\section{What works where}
+
+Storing, listing and fetching files works the same everywhere. Two
+conveniences depend on the system:
+
+\begin{vtable}{>{\semibold}p{30mm}YYY}
+\thead{FEATURE} & \thead{LINUX} & \thead{MACOS} & \thead{WINDOWS} \\ \midrule
+\cmd{unlock} (remember the key) & yes & yes & no: every command asks \\
+\cmd{mount} (vault as a folder) & yes, needs the \cmd{fuse3} package & needs macFUSE or FUSE-T; not yet tested by the project & needs WinFsp; not yet tested by the project \\
+Vault Desktop & yes & yes, with the same mount caveat & yes, with the same mount caveat \\
+\end{vtable}
+
+\cmd{vault doctor} tells you what your own system supports. More on that in
+chapter 7.
 
 \section{Did it work?}
 
-Run \cmd{vault help}. You should see the full command list:
+Run \cmd{vault help}. You should see the command list; it's long, so here
+is the top of it:
 
-\shot[0.95]{help}{\cmd{vault help}: everything vault can do, on one screen}
+\shot[0.95]{help}{The first lines of \cmd{vault help}}
 
 \begin{pocket}
 \begin{pocketlist}
-  \item One file per platform. Rename it \cmd{vault} and put it on your \env{PATH}.
+  \item Linux: the \cmd{dixon-vault} package, plus \cmd{dixon-vault-desktop} for the app.
+  \item Elsewhere: one file per platform. Rename it \cmd{vault} and put it on your \env{PATH}.
   \item Always check the SHA-256 against \file{SHA256SUMS}.
-  \item macOS: clear the quarantine flag after checking.
+  \item \cmd{vault doctor} shows what your system supports.
 \end{pocketlist}
 \end{pocket}
 
@@ -328,7 +359,7 @@ on screen as you type. That's deliberate, not broken.
 \shot{genkey-prompt}{Waiting for your passphrase. Typing is invisible on purpose.}
 
 Next it offers the \hl{decoy passphrase}. Press \keycap{Enter} to skip it, or
-set one now. We'll cover what it's for in chapter 6. The short version: it
+set one now. We'll cover what it's for in chapter 9. The short version: it
 opens a separate, fake-but-plausible set of files.
 
 \shot{genkey-decoy-prompt}{The optional decoy passphrase. An empty answer means ``no decoy''.}
@@ -355,7 +386,7 @@ of guesses to make.
         staple} beats \emph{P@ssw0rd!} by a mile, and you can actually remember it.
   \item \textbf{Make it unique.} Not your email password. Not your bank's.
   \item \textbf{Make the decoy believable.} It should feel like something
-        you'd genuinely pick. More in chapter 6.
+        you'd genuinely pick. More in chapter 9.
 \end{checks}
 
 \begin{quickwin}
@@ -396,7 +427,6 @@ private than your laptop. Some decent options:
 \begin{itemize}
   \item A USB stick in a drawer. Or two, in two different drawers.
   \item Your password manager, as an attached file.
-  \item Printed out. It's only a few lines of text. Paper survives surprisingly well.
 \end{itemize}
 
 \begin{whyso}
@@ -422,7 +452,8 @@ encrypted slot. So the file gives away nothing about whether a decoy exists.
 \begin{tldr}
 \cmd{vault init} creates an empty vault at \file{\tld/.vault/store}. It's
 just a folder. Inside it seeds some random filler, which is normal and part of
-the decoy trick.
+the decoy trick. \cmd{vault info} tells you about any vault without needing
+the key.
 \end{tldr}
 
 \section{Create it}
@@ -434,52 +465,70 @@ $ vault init
 That's it. No passphrase needed, because an empty vault has nothing to
 protect yet.
 
-\shot{init}{A fresh vault. Two sub-folders, a marker, and\ldots\ records already?!}
+\shot{init}{A fresh vault: a marker, one \file{objects} folder, and\ldots\ files already?!}
 
-Inside \file{records/} and \file{objects/} are 256 folders each, named
-\file{00} to \file{ff}. Every encrypted file lives in the one matching the
-first two characters of its name. That just keeps any one folder from
-getting huge, which some file systems and sync services dislike. All 256
-exist from the start, so the layout itself gives nothing away.
+Inside \file{objects/} are 256 folders, named \file{00} to \file{ff}. Every
+encrypted piece lives in the one matching the first two characters of its
+name. That just keeps any one folder from getting huge, which some file
+systems and sync services dislike. All 256 exist from the start, so the
+layout itself gives nothing away.
+
+\cmd{vault info} describes a vault from the outside. It needs no key, so it
+can only tell you what anyone holding the folder could see:
+
+\shot{info}{\cmd{vault info}: where, which format, and how much is on disk}
 
 \section{Wait, why is there already stuff in it?}
 
-Good catch. A brand new vault holds somewhere between 8 and 32 entries of
-random filler. They're encrypted to a key that was thrown away the moment
-it was used, so \emph{nobody} can open them. Not you, not us, not anyone.
+Good catch. A brand new vault holds a few dozen pieces of random
+\hl{filler}. They open under no key at all, so \emph{nobody} can read them.
+Not you, not us, not anyone.
 
 It looks weird, but it's what makes the decoy passphrase believable. Every
-vault, decoy or not, always contains entries you can't open. So when someone
-with your decoy passphrase sees unopenable entries, that's completely
+vault, decoy or not, always contains pieces you can't open. So when someone
+with your decoy passphrase sees unopenable pieces, that's completely
 unremarkable. It's just filler. (Some of it might not be. They can't tell.)
 
 \begin{headsup}
-By default the filler takes a few tens of megabytes. That's the price of plausible
+By default the filler takes a few megabytes. That's the price of plausible
 deniability, and it's paid once.
 \end{headsup}
 
 \section{More filler, for bigger secrets}
 
-A few tens of megabytes of filler can only cover for a few files. If you
-plan to hide more than that behind a decoy, ask for more when you create the
-vault:
+A few megabytes of filler can only cover for a few files. If you plan to
+hide more than that behind a decoy, ask for more when you create the vault:
 
 \begin{shell}
 $ vault init --filler 2G
 \end{shell}
 
 vault keeps writing filler until there's at least that much. Sizes take
-\cmd{K}, \cmd{M}, \cmd{G} or \cmd{T}. The filler entries are built exactly
-like real ones, from a mix of small and large random ``files'', so a big
-file of yours sits among big files of filler. It costs the disk space and a
-few seconds per gigabyte, once. It can only be chosen at \cmd{init}: added
-later, the filler would show up as a burst of new entries, which is exactly
-what it's meant to hide.
+\cmd{K}, \cmd{M}, \cmd{G} or \cmd{T}. Filler pieces come in the same sizes
+as real ones, so yours sit among them unnoticed. It costs the disk space
+and a little time, once. It can only be chosen at \cmd{init}: added later,
+the filler would show up as a burst of new pieces, which is exactly what
+it's meant to hide.
 
 \begin{quickwin}
 Rule of thumb: set \cmd{--filler} to at least as much as you ever expect to
 hide from the decoy passphrase. Without a decoy, you don't need it.
 \end{quickwin}
+
+\section{Tuning it at birth (optional)}
+
+Three more choices can be made at \cmd{init}. The defaults are sensible;
+skip this unless one of them speaks to you.
+
+\begin{vtable}{>{\ttfamily\small}p{44mm}Y}
+\thead{OPTION} & \thead{WHAT IT CHOOSES} \\ \midrule
+--compress off|fast|balanced|maximum & How hard to squeeze files before encrypting. Default \cmd{balanced}. \\
+--chunk 256K|1M|4M & The size of the pieces files are cut into. Default \cmd{1M}. Smaller pieces make small edits cheaper; larger ones mean fewer files on disk. \\
+--profile standard|hardened|maximum & \cmd{hardened} (and \cmd{maximum}) turn compression and deduplication off and round sizes more coarsely, so the folder gives away even less, at the cost of space. \\
+\end{vtable}
+
+Compression and most other settings can be changed later with \cmd{vault
+settings} (chapter 12). The chunk size can't.
 
 \section{More than one vault}
 
@@ -498,11 +547,19 @@ Add \cmd{export VAULT\_DIR=\ldots} to your shell profile and you'll never
 type \cmd{--vault} again.
 \end{quickwin}
 
+\begin{headsup}
+\textbf{Got a vault from an older release?} \cmd{vault info} will say
+\cmd{format: VAULT 2}. It still works for the everyday commands, but the
+undo features, the recycle bin and friends need the current format. Chapter
+13 shows how to move across without touching the original.
+\end{headsup}
+
 \begin{pocket}
 \begin{pocketlist}
   \item \cmd{vault init} makes \file{\tld/.vault/store}. \cmd{--vault DIR} to put it elsewhere.
-  \item Filler entries are normal. Nobody can open them. That's the point.
+  \item Filler is normal. Nobody can open it. That's the point.
   \item Hiding a lot behind a decoy? \cmd{vault init --filler 2G} (or however much you'll hide).
+  \item \cmd{vault info} describes any vault, no key needed.
   \item One key, as many vaults as you like.
 \end{pocketlist}
 \end{pocket}
@@ -514,9 +571,9 @@ type \cmd{--vault} again.
 \begin{tldr}
 \cmd{add} puts files in (optionally into a folder), \cmd{ls} shows them a
 folder at a time, \cmd{get} takes them back out, \cmd{mv} and \cmd{cp} move
-and copy, \cmd{rm} deletes (folders with \cmd{-r} throughout). Each asks for
-your passphrase, unless you've run \cmd{unlock}. That's the whole daily
-workflow.
+and copy, \cmd{rm} sends them to the recycle bin (folders with \cmd{-r}
+throughout). Each asks for your passphrase, unless you've run \cmd{unlock}.
+That's the whole daily workflow.
 \end{tldr}
 
 \section{Putting things in: \texttt{add}}
@@ -537,35 +594,45 @@ Notice what happened there:
   \item \file{Documents/tax-return-2025.pdf} became plain \file{tax-return-2025.pdf}.
         vault keeps the \emph{file name}, not the path you typed.
   \item With a second argument, \file{id}, the passport scan landed in
-        \file{id/passport-scan.jpg}.
+        \file{id/passport-scan.jpg}. The folder was made for it.
   \item Adding the folder \file{Documents/letters} kept its own name and
         structure: \file{letters/bank.txt}, \file{letters/landlord.txt}.
-  \item Adding \file{.} (or \file{..}) brings in that folder's
-        \emph{contents}, subfolders and all, without a folder name of its own.
 \end{itemize}
 
-\begin{headsup}
-\textbf{Folders inside a vault aren't real folders.} They're just part of each
-file's name, like \file{letters/bank.txt}. So there's no \cmd{mkdir}, and a
-folder disappears when its last file goes. No housekeeping required.
-\end{headsup}
+\subsection{Folders are real}
+Folders inside a vault behave like folders anywhere. They can be empty, and
+they stay when their last file leaves. Make one ahead of time with
+\cmd{vault mkdir}:
+
+\begin{shell}
+$ vault mkdir projects/2026     # parents are made too
+\end{shell}
 
 \subsection{Adding something that's already there}
-Adding a name that already exists \hl{replaces} it, and vault tells you so.
-The old version is deleted \emph{after} the new one is safely stored, so a
-crash halfway through never leaves you with neither.
+Adding a name that already exists would overwrite it, so vault \hl{asks
+first}, listing what would be replaced. Answer anything but \texttt{y} and
+nothing changes. With no terminal to ask on, the answer is no; \cmd{--yes}
+answers yes up front, for scripts.
+
+\shot{replace}{An existing file: vault asks, then keeps the old content as a version}
+
+Either way the old content isn't lost: it becomes a \hl{version} you can get
+back (chapter 6).
 
 \subsection{Straight from the web}
 Give \cmd{add} an \file{http://} or \file{https://} address and vault
-downloads it (as Chrome, so fussy sites play along) and stores it under the
-last part of the address, such as \file{report.pdf}. The download sits in a
-private temporary file only until it's encrypted.
+downloads it and stores it under the last part of the address, such as
+\file{report.pdf}. The download sits in a private temporary file only until
+it's encrypted. \cmd{--max-bytes} and \cmd{--timeout} cap how big and how
+slow a download may be (16\,GiB and two hours unless you say otherwise).
 
 \subsection{Copying a website: \texttt{mirror}}
-\cmd{mirror} takes an \file{http://} or \file{https://} address and copies
-the whole site, one request at a time, into a folder named after its host.
-Links inside pages and stylesheets are rewritten to relative paths, so the
-copy still browses once you get it out. Only the same host is followed.
+\cmd{mirror} takes a web address and copies the whole site, one request at a
+time, into a folder named after its host. Links inside pages and stylesheets
+are rewritten to relative paths, so the copy still browses once you get it
+out. Only the same host is followed, and \cmd{--max-pages} and
+\cmd{--max-bytes} bound how much it will take (10{,}000 pages and 4\,GiB by
+default).
 
 \shot{mirror}{Mirroring a small site. The links in each page now point at the copy.}
 
@@ -573,72 +640,50 @@ copy still browses once you get it out. Only the same host is followed.
 \cmd{absorb} reads a tar archive, gzipped or not, from standard input and
 stores every plain file in it, optionally under a folder:
 
-\begin{verbatim}
-tar -cz photos | vault absorb backup
-ssh server 'tar -c /etc' | vault absorb server1
-vault absorb old < archive.tar.gz
-\end{verbatim}
+\begin{shell}
+$ tar -cz photos | vault absorb backup
+$ ssh server 'tar -c /etc' | vault absorb server1
+$ vault absorb old < archive.tar.gz
+\end{shell}
 
 Each file is encrypted straight from the stream, so nothing is unpacked to
-disk first. Directories need no entry of their own; links, devices and any
-name that tries to climb out with \file{..} are skipped with a note.
-vault asks for your passphrase only once the archive starts arriving, so
-when it comes out of something that asks first, like
-\cmd{gpg --decrypt secrets.tar.gpg | vault absorb}, gpg's prompt comes
-and goes before vault's appears. If the
-archive stops halfway through a file, that file isn't stored and vault
-stops; everything before it is already safely in.
-
-To bring in an archive you encrypted with gpg, decrypt it straight into
-the pipe, so the plaintext never touches the disk:
-
-\begin{verbatim}
-gpg --decrypt backup.tar.gz.gpg | vault absorb restored
-\end{verbatim}
-
-This works the same in VAULT 2 and VAULT 3 vaults (as do \cmd{add URL}
-and \cmd{mirror}); in VAULT 3 a replaced file's old content goes to its
-history.
+disk first. Links, devices and any name that tries to climb out with
+\file{..} are skipped with a note. vault asks for your passphrase only once
+the archive starts arriving, so when it comes out of something that asks
+first, like \cmd{gpg --decrypt secrets.tar.gpg | vault absorb}, gpg's prompt
+comes and goes before vault's appears.
 
 \shot{absorb}{A gzipped tarball and a plain tar stream, both absorbed.}
 
 \subsection{Moving in: \texttt{migrate}}
 \cmd{migrate} works exactly like \cmd{add}, but deletes each original once
 it's safely stored, then tidies away any folders left empty. It won't take a
-URL; there's no original to delete.
-
-Because the originals go, \cmd{migrate} checks first: if anything would
-\hl{replace} a file already in the vault, it lists those names and asks
-before touching anything. Answer anything but \texttt{y} and nothing changes.
-With no terminal to ask on, the answer is no. For scripts, \texttt{--yes}
-answers yes up front.
+URL; there's no original to delete. Like \cmd{add}, it asks before replacing
+anything already in the vault.
 
 \shot{migrate}{Moving a folder in. One file was already there, so vault asked first.}
 
 \subsection{What gets skipped}
-When adding a folder, anything that isn't a plain file, such as symbolic
-links, sockets or devices, is skipped with a note. So are the vault and key
-themselves, should they live inside the folder, so \cmd{migrate} can never
-eat them. Files larger than 1\,TiB are
-refused. (If you have a single 1\,TiB file, we have questions.)
+When adding a folder, anything that isn't a plain file or folder, such as
+symbolic links, sockets or devices, is skipped with a note. So are the vault
+and key themselves, should they live inside the folder, so \cmd{migrate} can
+never eat them.
 
 \section{Seeing what's inside: \texttt{ls} and \texttt{list}}
 
 \begin{shell}
 $ vault ls              # the top level: folders (ending in /) and files
 $ vault ls letters      # one level down, inside letters/
-$ vault list            # every file, all the way down, full names
+$ vault list            # everything, all the way down, with sizes and dates
 \end{shell}
 
-\cmd{ls} works like the shell's: it shows one folder at a time. Each
-sub-folder appears once, ending in \file{/}, with the total size of
-everything inside it and its newest date. Files show their size and their
-\emph{own} last-modified time from when you added them. Folders come first,
-then files. Keep going down with \cmd{vault ls letters/2025}.
+\cmd{ls} works like the shell's: it shows one folder at a time, just the
+names, folders marked with a trailing \file{/}. Keep going down with
+\cmd{vault ls letters/2025}.
 
-\cmd{list} is the whole catalogue in one go: every file under a folder,
-with its full name, sorted. It's the one to pipe into other commands, and
-\cmd{vault ls -r} does the same.
+\cmd{list} is the whole catalogue in one go: every file and folder with its
+size, its last-modified time and its full name, sorted. It's the one to pipe
+into other commands, and \cmd{vault ls -r} does the same.
 
 \shot{list}{One level at a time with \cmd{ls}, then everything with \cmd{list}}
 
@@ -658,7 +703,7 @@ $ vault get -r FOLDER          # a whole folder, into ./FOLDER
 
 \shot{get}{Getting files back, including vault refusing to overwrite}
 
-Three safety habits are built in, so you don't need to think about them:
+Two safety habits are built in, so you don't need to think about them:
 
 \begin{checks}
   \item \textbf{It never overwrites.} If the output exists, vault stops. Move
@@ -667,8 +712,6 @@ Three safety habits are built in, so you don't need to think about them:
         hidden temporary file, verifies every single byte, and only
         then gives it its real name. A tampered or damaged file never shows up
         half-written.
-  \item \textbf{It restores the details.} You get back the original permissions
-        and modification time.
 \end{checks}
 
 \section{Renaming, moving and copying: \texttt{mv} and \texttt{cp}}
@@ -682,41 +725,44 @@ $ vault cp -r OLD NEW      # copy a folder
 
 They work like the everyday \cmd{mv} and \cmd{cp}: if \cmd{NEW} ends in
 \cmd{/} or is a folder already, \cmd{OLD} goes inside it. Neither will
-overwrite an existing name, and neither re-encrypts anything, so both are
-instant however big the files are. A copy shares the original's encrypted
-data, so it takes no extra space, and deleting one leaves the other intact.
-\cmd{get -r} brings a whole folder back out, keeping its shape.
+overwrite an existing name unless you add \cmd{-f}, and neither re-encrypts
+anything, so both are instant however big the files are. A copy shares the
+original's encrypted data, so it takes no extra space, and deleting one
+leaves the other intact.
 
 \shot{cp-mv}{A folder copied, a file moved into it, and the lot brought back out}
 
 \section{Deleting: \texttt{rm}}
 
 \begin{shell}
-$ vault rm NAME          # one file
-$ vault rm -r FOLDER     # a folder and everything in it; asks first
-$ vault rm -rf FOLDER    # the same, without asking
+$ vault rm NAME              # one file, into the recycle bin
+$ vault rm -r FOLDER         # a folder and everything in it; asks first
+$ vault rm -rf FOLDER        # the same, without asking
+$ vault rm --permanent NAME  # skip the recycle bin: gone for good
 \end{shell}
 
-Removes the file's catalogue entry and every encrypted piece of it, so the
-space comes back straight away.
+\cmd{rm} doesn't destroy anything straight away. The file moves to the
+vault's \hl{recycle bin}, where it waits (30 days unless you change that) in
+case you want it back. \cmd{vault trash} lists the bin; chapter 6 has the
+rest.
 
-\shot{mv-rm}{Replace, move, delete, and the result}
-
-\begin{danger}
-\textbf{\texttt{rm} is immediate and there's no undo.} No recycle bin. If it
-matters, make sure it's backed up somewhere first.
-\end{danger}
+\shot{rm}{Deleted, listed in the bin, and brought back}
 
 \subsection{Deleting a whole folder}
 \cmd{rm -r} deletes a folder and everything under it. Because that can be a
-lot, it first lists what's going (the first 20 names, then a count) with
-the total size, and asks. Anything but \texttt{y} deletes nothing, and so
-does having no terminal to ask on. \cmd{-f} skips the question, and also
-means ``don't complain if there's nothing there'', so \cmd{rm -rf} is the
-one for scripts. \cmd{vault rm -r /} is refused rather than emptying the
-vault.
+lot, it first lists what's going and asks. Anything but \texttt{y} deletes
+nothing, and so does having no terminal to ask on. \cmd{-f} skips the
+question, and also means ``don't complain if there's nothing there'', so
+\cmd{rm -rf} is the one for scripts. \cmd{vault rm -r /} is refused rather
+than emptying the vault.
 
-\shot{rm-r}{A folder deleted: vault lists it, asks, then frees the space}
+\shot{rm-r}{A folder deleted: vault lists it, asks, then moves it to the bin}
+
+\begin{danger}
+\textbf{\texttt{rm --permanent} has no undo}, and neither does \cmd{rm} if
+you've turned the recycle bin off. Those are the only ways \cmd{rm} loses
+data.
+\end{danger}
 
 \section{Not typing your passphrase every time: \texttt{unlock}}
 
@@ -732,7 +778,8 @@ is up. Normally that's a hard deadline, counted from when you unlocked, so a
 laptop left open still locks itself; run \cmd{unlock} again for a fresh
 countdown. If you'd rather it stayed unlocked while you're busy, \cmd{--idle}
 counts from the last command that used the key instead, so it locks only
-after that long without use.
+after that long without use. \cmd{vault status} tells you whether a key is
+currently remembered, without using it.
 
 \shot{unlock}{Unlock once, work without prompts, lock when you're done}
 
@@ -745,21 +792,19 @@ holds your unlocked key in memory and nowhere else:
         through a pipe. Its memory is locked so it can't be swapped out, and
         on Linux the helper can't be debugged or core-dumped, even by you.
   \item \textbf{Only you can reach it.} It answers on a socket inside a folder
-        only your user account can open (in \file{\$XDG\_RUNTIME\_DIR}, or
-        your temporary folder). vault checks that folder's owner and
-        permissions every time.
+        only your user account can open. vault checks that folder's owner
+        and permissions every time.
   \item \textbf{It wipes itself.} At the deadline, or on \cmd{vault lock}, the
         key is overwritten and the helper exits. Rebooting ends it too.
   \item \textbf{An explicit passphrase wins.} If \env{VAULT\_PASSPHRASE} is
-        set, vault uses that and ignores the helper, so scripts behave
-        exactly as before.
+        set, vault uses that and ignores the helper.
 \end{checks}
 
 \begin{headsup}
 \textbf{While it's unlocked, anyone at your keyboard is you.} Anything
 running as your user can use the key without a passphrase. Lock before you
-walk away, and before handing your machine to anyone, decoy or not (see
-\emph{The honest limits} in the next chapter).
+walk away, and before handing your machine to anyone, decoy or not.
+\cmd{unlock} isn't available on Windows; there, every command asks.
 \end{headsup}
 
 \section{Flags work anywhere}
@@ -773,15 +818,484 @@ $ vault add report.pdf --vault ~/work
 $ vault add report.pdf --vault=~/work
 \end{shell}
 
+A file whose name starts with a dash? Put \cmd{--} first:
+\cmd{vault add -- -odd-name.txt}. And \cmd{vault COMMAND --help} shows the
+usage summary.
+
 \begin{pocket}
 \begin{pocketlist}
   \item \cmd{add FILE [FOLDER]}: keeps the file's name, optionally in a folder. Folders add recursively.
-  \item Adding an existing name replaces it, safely.
+  \item Adding an existing name asks first; the old content is kept as a version.
   \item \cmd{ls [FOLDER]} one level at a time, \cmd{list [FOLDER]} everything.
   \item \cmd{get [-r] NAME [-o OUT]}, \cmd{mv OLD NEW}, \cmd{cp [-r] OLD NEW}, \cmd{rm NAME}, \cmd{rm -r FOLDER}.
+  \item \cmd{rm} goes to the recycle bin. \cmd{--permanent} doesn't.
   \item \cmd{unlock} remembers the key for 5 minutes; \cmd{lock} forgets it.
   \item \cmd{get} never overwrites and never publishes a half-checked file.
-  \item \cmd{rm} has no undo.
+\end{pocketlist}
+\end{pocket}
+
+% ======================================================================
+\chapter{Undo}
+\tagline{old versions, the recycle bin and snapshots}
+
+\begin{tldr}
+Overwritten files keep their old \hl{versions} (\cmd{vault history}).
+Deleted files wait in the \hl{recycle bin} (\cmd{vault trash}). A
+\hl{snapshot} remembers the whole vault at one moment (\cmd{vault
+snapshot}). All three are per passphrase, encrypted like everything else,
+and none of them costs you a second copy of unchanged data.
+\end{tldr}
+
+\section{Old versions: \texttt{history}}
+
+Every time a file's content is replaced, by \cmd{add}, through a mount or
+from the desktop app, the previous content is kept as a numbered version.
+
+\begin{shell}
+$ vault history notes.md                  # list its versions
+$ vault history show notes.md 1           # details of version 1
+$ vault history show notes.md 1 -o old.md # write version 1 out as a file
+$ vault history restore notes.md 1        # make version 1 current again
+$ vault history copy notes.md 1 notes-old.md   # version 1 as a new file in the vault
+\end{shell}
+
+\shot{history}{Two edits later: the versions, one written out, one restored}
+
+Restoring is itself undoable: the content you're replacing is kept as a
+version first, labelled \cmd{before restore}.
+
+\subsection{How many versions are kept}
+By default the last \hl{10} versions of each file, and edits within five
+minutes of each other count as one (so saving every few seconds doesn't burn
+through them). To keep one for ever, pin it:
+
+\begin{shell}
+$ vault history pin notes.md 1 --label "the draft I sent"
+$ vault history unpin notes.md 1
+$ vault history remove notes.md 2         # drop a version you don't want kept
+\end{shell}
+
+The limits are settings (chapter 12): \cmd{history.keep} (how many),
+\cmd{history.days} (how old), \cmd{history.budget} (how much space) and
+\cmd{history.coalesce} (the five minutes, in seconds).
+
+\section{The recycle bin: \texttt{trash}}
+
+\cmd{vault rm} moves things here instead of destroying them.
+
+\begin{shell}
+$ vault trash                  # what's in the bin, each with a number
+$ vault trash restore 4        # put item 4 back where it was
+$ vault trash restore 4 saved/bank.txt   # or somewhere else
+$ vault trash remove 4 5       # destroy items 4 and 5 now
+$ vault trash empty            # destroy everything in the bin; asks first
+\end{shell}
+
+Items stay for \hl{30 days}, then become eligible for removal the next time
+\cmd{vault gc} runs (chapter 12). Change the 30 with
+\cmd{vault settings set trash.days N}, or turn the bin off altogether with
+\cmd{vault settings set trash off}, after which \cmd{rm} is immediate and
+says so.
+
+\begin{headsup}
+\textbf{Emptying the bin doesn't shrink the folder by itself.} Destroyed
+items stop being reachable at once, but their encrypted pieces are swept up
+by \cmd{vault gc}. vault tells you so when it matters.
+\end{headsup}
+
+\section{Snapshots: the whole vault, frozen}
+
+A snapshot is a named, read-only picture of everything this passphrase can
+see, at the moment you take it. Taking one is instant and costs almost
+nothing, because it shares the encrypted data with the live files.
+
+\begin{shell}
+$ vault snapshot create before-tidy --label "before the big tidy"
+$ vault snapshot list
+$ vault snapshot show before-tidy          # what the vault looked like then
+$ vault snapshot diff before-tidy          # what has changed since
+$ vault snapshot diff monday friday        # or between two snapshots
+\end{shell}
+
+\shot{snapshot}{A snapshot, a careless tidy-up, and the difference}
+
+In a diff, \cmd{-} marks something that was there in the snapshot and has
+gone, \cmd{+} something new, and \cmd{~} something changed.
+
+\subsection{Going back}
+
+\begin{shell}
+$ vault snapshot restore before-tidy                    # everything
+$ vault snapshot restore before-tidy letters/bank.txt   # one file or folder
+$ vault snapshot restore before-tidy letters -o rescued # into another folder in the vault
+\end{shell}
+
+Restoring puts files back \emph{inside the vault}; use \cmd{vault get} to
+bring them out. And because restoring overwrites what's there now, vault
+first takes a protective snapshot of the present, named
+\cmd{before-restore-\ldots}, so even an undo can be undone.
+
+\begin{shell}
+$ vault snapshot delete before-tidy
+\end{shell}
+
+A snapshot keeps its data alive for as long as it exists. Delete the ones
+you no longer need, including the automatic \cmd{before-restore} ones, and
+\cmd{vault gc} gives the space back.
+
+\begin{quickwin}
+Take a snapshot before anything sweeping: a big reorganisation, a bulk
+\cmd{rm -r}, letting a script loose. It takes a second, and it's the
+difference between ``oops'' and ``oh no''.
+\end{quickwin}
+
+\begin{whyso}
+\textbf{Three mechanisms? Really?} They answer different questions.
+\emph{History}: what did this one file say last week? \emph{The bin}: I
+deleted the wrong thing. \emph{Snapshots}: put everything back the way it
+was on Monday. None of them is a backup, though: they live in the same
+folder as the files. Chapter 11 is about copies that survive losing the
+folder.
+\end{whyso}
+
+\begin{pocket}
+\begin{pocketlist}
+  \item \cmd{vault history FILE}: old versions. \cmd{restore}, \cmd{show -o}, \cmd{copy}, \cmd{pin}.
+  \item \cmd{vault trash}: the recycle bin. \cmd{restore N}, \cmd{remove N}, \cmd{empty}.
+  \item \cmd{vault snapshot create NAME}: freeze everything. \cmd{diff}, \cmd{restore}, \cmd{delete}.
+  \item Ten versions and 30 days in the bin by default; both are settings.
+  \item None of these is a backup. They live in the vault.
+\end{pocketlist}
+\end{pocket}
+
+% ======================================================================
+\chapter{A vault you can open like a folder}
+\tagline{mount it, use any program, and let it lock itself}
+
+\begin{tldr}
+\cmd{vault mount DIR} shows your files as an ordinary folder for a limited
+time, so any program can open and save them. It locks itself: after an hour
+by default, when the computer sleeps, when the screen locks. \cmd{vault
+unmount DIR} locks it now; \cmd{--emergency} cuts access instantly. Tested
+on Linux; macOS and Windows need extra software and haven't been tested by
+the project.
+\end{tldr}
+
+\section{Mounting}
+
+\begin{shell}
+$ mkdir ~/Private
+$ vault mount ~/Private              # asks for your passphrase
+$ ls ~/Private                       # your files, as files
+$ libreoffice ~/Private/letters/bank.odt
+$ vault unmount ~/Private            # done: lock it
+\end{shell}
+
+\cmd{DIR} must be an empty folder of yours, outside the vault. While it's
+mounted, everything this passphrase can see appears there. Open, edit, save,
+rename, delete: it all goes straight into the vault, encrypted, and nothing
+is ever written to disk unencrypted. Only you can see into the mount; other
+users on the machine can't.
+
+\begin{vtable}{>{\ttfamily\small}p{36mm}Y}
+\thead{OPTION} & \thead{WHAT IT DOES} \\ \midrule
+--read-only & Look, don't touch. Other vault commands can still read the vault meanwhile. \\
+--for 20m & The countdown. Default one hour. \\
+--no-expiry & No countdown. The other triggers below still apply. \\
+--idle-timeout 10m & Lock after this long with nothing touching the mount. \\
+--max-life 4h & However often it's extended, never longer than this. \\
+\end{vtable}
+
+\begin{headsup}
+\textbf{A writable mount has the vault to itself.} While it's mounted, other
+vault commands wait (and the desktop app says the vault is in use). Mount
+\cmd{--read-only} if you only need to look and want to keep using the
+commands alongside.
+\end{headsup}
+
+\section{It locks itself}
+
+A mount is a \emph{session}, and sessions end. Whichever of these comes
+first:
+
+\begin{checks}
+  \item \textbf{The countdown runs out.} An hour unless you chose otherwise.
+        It keeps counting while the computer is asleep, and changing the
+        clock doesn't fool it.
+  \item \textbf{Nobody's used it.} If you set \cmd{--idle-timeout}.
+  \item \textbf{The computer sleeps.} Locked before it suspends where the
+        system gives notice, or the instant it wakes.
+  \item \textbf{The screen locks}, you switch user or you log out, where
+        the desktop can tell vault about it.
+  \item \textbf{A required device is unplugged.} If you asked for one (below).
+  \item \textbf{You say so.} \cmd{vault unmount}, or unmounting the folder
+        with your file manager.
+\end{checks}
+
+A session that has ended never resumes. Mount again, with the passphrase.
+
+\begin{danger}
+\textbf{Save before the bell.} When a session ends by itself (countdown,
+sleep, screen lock) or by \cmd{--emergency}, changes in files that are still
+open and unsaved are lost; the previous version stays. A normal \cmd{vault
+unmount} refuses while files are open, so it never loses anything.
+\end{danger}
+
+\section{Checking on it, and buying time}
+
+\begin{shell}
+$ vault mounts                       # what's mounted, and the time left
+$ vault status                       # mounts, plus whether a key is remembered
+$ vault extend ~/Private --for 30m   # add half an hour
+\end{shell}
+
+\section{Locking}
+
+\begin{shell}
+$ vault unmount ~/Private              # normal: fails while files are open
+$ vault unmount ~/Private --emergency  # now: open files are cut off
+$ vault unmount --all                  # every mount of yours
+$ vault lock --all                     # the same, and forget any remembered key
+$ vault lock --all --emergency         # the panic button
+\end{shell}
+
+A normal unmount is the polite one: it waits for everything to be saved and
+refuses if a program still has a file open. \cmd{--emergency} doesn't wait
+for anyone. Every further read or write fails, even on files already open.
+
+\begin{quickwin}
+Bind \cmd{vault lock --all --emergency} to a keyboard shortcut. The desktop
+app can set one up for you (chapter 8).
+\end{quickwin}
+
+\section{Profiles: how strict?}
+
+\cmd{--profile} picks a bundle of the options above, which you can still
+override one by one.
+
+\begin{vtable}{>{\semibold}p{24mm}Y}
+\thead{PROFILE} & \thead{WHAT YOU GET} \\ \midrule
+standard & One-hour countdown; locks on sleep; locks on screen lock where the system supports it; a click extends it. \\
+hardened & Adds a 15-minute idle timeout, \emph{insists} on screen-lock monitoring (the mount fails without it), and asks for the passphrase to extend. \\
+maximum & A 15-minute countdown, a 5-minute idle timeout, the smallest possible cache of decrypted data, and a required device. \\
+\end{vtable}
+
+\cmd{--extend click|passphrase|never} sets on its own what it takes to add
+time: nothing, the passphrase again, or no extensions at all.
+
+\section{Tethering to a USB device}
+
+A mount can be tied to something you carry. Unplug it and the vault locks.
+
+\begin{shell}
+$ vault devices list                       # what's plugged in now
+$ vault devices register keyring           # enrol the device (pick it if several)
+$ vault mount ~/Private --require-device keyring
+$ vault devices remove keyring             # forget it
+\end{shell}
+
+An ordinary USB stick is checked by \emph{presence}: is that device still
+attached? On Linux a FIDO2 security key can be enrolled instead, with
+\cmd{vault devices register NAME --fido}, and is then checked properly, by
+signature.
+
+\begin{headsup}
+A tethered USB stick proves the stick is there, not who's holding it, and a
+determined attacker can imitate one. It's a tripwire for ``I walked away'',
+not a second factor. The FIDO2 option is the stronger one.
+\end{headsup}
+
+\section{What does my system actually protect?}
+
+Not every desktop can tell vault that the screen locked, and not every
+system lets it lock memory. Rather than guess, ask:
+
+\begin{shell}
+$ vault doctor                # what this system supports, before you mount
+$ vault status --security     # the same, plus each live mount's protections
+\end{shell}
+
+Each protection is reported as \cmd{active}, \cmd{unsupported},
+\cmd{unverified} or \cmd{failed}, with a sentence saying why. When you mount,
+vault also notes any protection it couldn't arrange, so a missing one is
+never silent.
+
+\begin{headsup}
+\textbf{macOS and Windows.} Mounting needs macFUSE or FUSE-T on a Mac and
+WinFsp on Windows, and on both it has not been tested by the project yet.
+\cmd{vault doctor} will tell you whether the pieces are there. Everything
+else in this guide works without them.
+\end{headsup}
+
+\begin{headsup}
+\textbf{exFAT and FAT disks on a Mac.} A vault kept on one (most USB sticks
+as sold) can be read but not changed there: the disk cannot store a file
+without risking another. \cmd{vault mount} refuses and says so; add
+\cmd{--read-only}, or keep the vault on an APFS disk.
+\end{headsup}
+
+\begin{pocket}
+\begin{pocketlist}
+  \item \cmd{vault mount DIR}: the vault as a folder, for an hour by default.
+  \item It locks on countdown, idle, sleep, screen lock, device removal, or when you say.
+  \item \cmd{vault unmount DIR} is safe; \cmd{--emergency} is instant and loses unsaved changes.
+  \item \cmd{vault mounts}, \cmd{vault extend DIR --for 30m}, \cmd{vault lock --all}.
+  \item \cmd{vault doctor} says what your system can and can't protect.
+\end{pocketlist}
+\end{pocket}
+
+% ======================================================================
+\chapter{Vault Desktop}
+\tagline{the same vault, with windows and buttons}
+
+\begin{tldr}
+Vault Desktop is the app for people who would rather click than type. It
+unlocks and mounts a vault, shows how long is left before it locks, and
+offers history, backups, integrity checks and recovery as pages. It works on
+the same vaults and key files as the \cmd{vault} command, so you can mix the
+two freely.
+\end{tldr}
+
+\section{A tour of the window}
+
+The page list on the left is in three groups. \textbf{Vault} is for opening
+and locking: \emph{Vaults}, \emph{Sessions} and \emph{Operations}.
+\textbf{Data} looks after what's inside: \emph{History}, \emph{Storage \&
+integrity}, \emph{Backups}, \emph{Recovery} and \emph{Upgrade}.
+\textbf{Desktop} is about this computer: \emph{Hardware},
+\emph{Diagnostics}, \emph{Activity} and \emph{Settings}. The bar across the
+top says how many vaults are mounted and carries a \emph{Lock all} button
+that is always one click away.
+
+\shot[0.7]{desktop-vaults}{The Vaults page: one passphrase field between you and your files}
+
+\section{Unlocking and mounting}
+
+Open \emph{Vaults}. The cursor is already in \emph{Passphrase}: type it and
+press Enter, or click \emph{Unlock and mount}. Your files appear as a folder
+at the place shown under \emph{Mount at} (a folder called \cmd{Vault} in
+your home folder unless you change it).
+
+\begin{steps}
+  \item \emph{Edit locations\ldots} shows three fields: the vault folder,
+        the key file and where to mount. Change them if your vault lives
+        somewhere else, such as a USB stick.
+  \item \emph{Session options} is where you choose read-only, how long
+        before it locks, and the profile (standard, hardened or maximum),
+        exactly as the options of \cmd{vault mount} do.
+  \item \emph{Unlock and mount}. The app switches to \emph{Sessions}, where
+        the countdown runs.
+\end{steps}
+
+Save and close your files before the vault locks: when it locks, changes a
+program hasn't saved yet are lost. Closing the window does not lock
+anything; the app stays in the tray or menu bar with your mounts running.
+
+\begin{headsup}
+\textbf{Where the vault folder lives matters.} A vault can only be changed
+on a disk that can store a file without ever overwriting another. exFAT and
+FAT disks on a Mac (most USB sticks as sold) cannot, so the app refuses to
+mount a vault there for writing and says why. Tick \emph{Read-only} to look
+at such a vault, or keep the vault on your Mac's own disk or a stick
+formatted as APFS.
+\end{headsup}
+
+\section{Creating a vault}
+
+The \emph{Create vault} tab on the same page makes a new key file and a new,
+empty VAULT 3 vault in one go. Choose the two locations, type a passphrase
+twice and, if you want one, a decoy passphrase twice (the decoy is explained
+in the next chapter). Enter in any passphrase field starts \emph{Create
+vault}. Keep the key file somewhere other than the disk that holds the
+vault.
+
+\section{Sessions: the countdown}
+
+Each mounted vault has a card on \emph{Sessions} with its time left and the
+protections in force. From there you can \emph{Lock} it (waits for programs
+to finish saving), \emph{Emergency lock} it (instant; unsaved changes are
+lost) or type your passphrase to \emph{extend} the time. \emph{Lock all} in
+the top bar locks every mounted vault, including any you mounted from the
+command line. The emergency-lock shortcut shown in \emph{Settings} does the
+same from anywhere, without the window.
+
+\section{History, the recycle bin and snapshots}
+
+\emph{History} has three tabs. \emph{File versions} lists the earlier
+versions of one file and restores the one you pick by number. \emph{Recycle
+bin} lists deleted files. \emph{Snapshots} lists the saved states of the
+whole vault. Every page under \textbf{Data} asks for the passphrase for each
+operation and never keeps it.
+
+\shot[0.7]{desktop-history}{History: type a file's path to see its earlier versions}
+
+Results don't appear on the page itself. Anything that takes time runs in
+the background and reports on \emph{Operations}, so you can start a check
+and carry on.
+
+\shot[0.7]{desktop-operations}{Operations: progress and results, here a list of backups}
+
+\section{Storage and integrity}
+
+\emph{Check integrity} reads everything in the vault and confirms it is
+undamaged; \emph{Check metadata only} is the quick version. \emph{Measure
+storage} shows how much space your files, their history and the recycle bin
+take. \emph{Reclaim space} permanently removes what is no longer needed
+(expired versions and recycle-bin items); because that can't be undone, it
+asks you to confirm first.
+
+\shot[0.7]{desktop-storage}{Storage \& integrity}
+
+\section{Backups}
+
+A backup is an encrypted copy of the vault in another folder, ideally on
+another disk. Type the folder and choose \emph{Back up now}. It needs no
+passphrase, because it copies the vault exactly as it is: still encrypted.
+\emph{List backups} shows what the folder holds and \emph{Verify latest
+backup} checks the newest one is complete.
+
+\shot[0.7]{desktop-backups}{Backups: a folder and one button}
+
+\section{Recovery and upgrade}
+
+\emph{Recovery} scans a damaged VAULT 3 vault without changing it and
+reports what can be saved. \emph{Upgrade} moves an older VAULT 2 vault to
+VAULT 3 in numbered steps, starting with a preview; the original folder is
+kept. The Vaults page offers the upgrade when it sees an older vault.
+
+\section{Hardware, diagnostics and activity}
+
+\emph{Hardware} registers a USB device so that a session can require it:
+pull the device out and the vault locks. Removing a registered device asks
+for confirmation. \emph{Diagnostics} lists what this computer can and can't
+do to protect a mounted vault, in plain words and without a score.
+\emph{Activity} is a private log of when vaults were mounted and locked; it
+never records file names.
+
+\shot[0.7]{desktop-diagnostics}{Diagnostics: an honest list rather than a green tick}
+
+\section{Settings, the tray and quitting}
+
+\shot[0.7]{desktop-settings}{Settings: notifications and the emergency-lock shortcut}
+
+The app can notify you when a vault locks and five minutes before it does.
+With \emph{Discreet notifications} on, a notification never names a vault.
+The app remembers folders, the mount point and these choices; it never
+stores a passphrase.
+
+The tray or menu-bar icon has four entries: \emph{Open Vault}, \emph{Lock}
+for each mounted vault, \emph{Lock all} and \emph{Quit}. Quitting does not
+lock mounted vaults; their sessions carry on and lock themselves on time. If
+something is still running when you choose \emph{Quit}, the app shows a
+warning instead and quits only when you choose \emph{Quit} again.
+
+\begin{pocket}
+\begin{pocketlist}
+  \item Vaults: passphrase, Enter, and your files are a folder.
+  \item \emph{Lock all} is always in the top bar; closing the window locks nothing.
+  \item Data pages ask for the passphrase each time; results appear under Operations.
+  \item Backups need no passphrase and stay encrypted.
+  \item A vault on an exFAT or FAT disk on a Mac can only be mounted read-only.
 \end{pocketlist}
 \end{pocket}
 
@@ -812,10 +1326,11 @@ Here's one vault, opened twice, with the two different passphrases:
 \shot[1.2]{decoy-views}{Same key file, same vault folder, two passphrases, two worlds}
 
 Nothing on the right hints that the left exists. Ask the decoy for a real
-file and you get the same message you'd get for a typo. The folder's entry
-count doesn't give it away either, because filler is always there:
+file and you get the same message you'd get for a typo. Even the storage
+report only admits to pieces that are ``not this key's'', which is what
+filler looks like too:
 
-\shot{decoy-hidden}{The decoy can't see real files, and a few dozen entries on disk is unremarkable}
+\shot{decoy-hidden}{The decoy can't see real files, and ``not this key's'' is true of every vault}
 
 \begin{center}
 \begin{tikzpicture}[x=5.4mm,y=5.4mm]
@@ -831,8 +1346,12 @@ count doesn't give it away either, because filler is always there:
   \grid{10}{REAL PASSPHRASE}{vteal}{vline}
   \grid{20}{DECOY PASSPHRASE}{vline}{vviolet}
 \end{tikzpicture}\\[2pt]
-{\footnotesize\color{vslate}Every square is an encrypted entry. Each passphrase lights up only its own. Grey is filler, or the other side.}
+{\footnotesize\color{vslate}Every square is an encrypted object. Each passphrase lights up only its own. Grey is filler, or the other side.}
 \end{center}
+
+Each passphrase is a world of its own: its own files and folders, its own
+history, recycle bin, snapshots and settings. Nothing one side does shows
+up on the other.
 
 \section{Setting it up}
 
@@ -849,7 +1368,7 @@ The decoy is chosen when the key is made, and only then:
 
 The two must be different (vault checks). In scripts, set
 \env{VAULT\_DECOY\_PASSPHRASE} alongside \env{VAULT\_PASSPHRASE} before
-\cmd{genkey}. Chapter 7 has more on scripting.
+\cmd{genkey}. Chapter 10 has more on scripting.
 
 \begin{headsup}
 \textbf{Already have a key without a decoy?} You'll need a new key: run
@@ -866,16 +1385,16 @@ there's nothing to safely ``upgrade''.
         size in random order. With no decoy, one slot is random noise, which
         looks the same as an encrypted slot. Both are tried every time, so
         even the timing is the same.
-  \item \textbf{The vault can't tell.} Real and decoy entries are sealed to
-        different keys, but they're the same size, the same shape, and all
-        dated 1970. Nothing on disk says which key an entry belongs to.
-  \item \textbf{The filler covers for you.} Every vault starts with at
-        least 8 to 32 entries nobody can open, and as much more as you ask
-        for with \cmd{--filler}. So ``some entries I can't open'' is true of
+  \item \textbf{The vault can't tell.} Real and decoy pieces are sealed
+        under different keys, but they come in the same sizes, have random
+        names, and are all dated 1970. Nothing on disk says which key a
+        piece belongs to.
+  \item \textbf{The filler covers for you.} Every vault starts with pieces
+        nobody can open, and as much more as you ask for with
+        \cmd{--filler}. So ``some pieces I can't open'' is true of
         \emph{every} vault, decoy or not.
   \item \textbf{The errors are identical.} A real file asked for by name with
-        the decoy passphrase gives exactly the same ``not in the vault'' as
-        a typo.
+        the decoy passphrase gives exactly the same message as a typo.
 \end{itemize}
 
 \section{Making it believable: the playbook}
@@ -901,13 +1420,12 @@ one with two files called \file{test.txt}, is a neon sign.
 
 \begin{headsup}
 \textbf{Numbers can give you away.} Someone holding the decoy passphrase
-can count the records and pieces they can't open. Without \cmd{--filler}
-there are only a few tens of megabytes of filler, so if \file{records/} holds
-400 entries, or \file{objects/} holds a 300\,MB video's 72 pieces, the
-filler can't explain the difference. They can't see \emph{what} the
-leftovers are, but they can see there's more than filler. Create the vault
-with \cmd{--filler} at least as large as what you'll hide, and keep the
-decoy collection believable next to it.
+can run \cmd{vault storage} and see how much on disk is ``not this key's''.
+Without \cmd{--filler} that should be a few megabytes. If it's 300\,MB,
+filler can't explain the difference. They can't see \emph{what} the rest
+is, but they can see there's more than filler. Create the vault with
+\cmd{--filler} at least as large as what you'll hide, and keep the decoy
+collection believable next to it.
 \end{headsup}
 
 \begin{headsup}
@@ -920,10 +1438,12 @@ something was.
 \begin{nopes}
   \item It won't help if someone saw you type the real passphrase, or has
         malware on your machine.
-  \item It won't help if the real key is still unlocked. A command run
-        while \cmd{vault unlock} holds it uses the real key, whatever
-        passphrase you're asked to give. Run \cmd{vault lock} first.
+  \item It won't help if the real key is still unlocked or the real side is
+        mounted. Run \cmd{vault lock --all} first.
   \item It doesn't stop anyone deleting the raw files. It hides; it doesn't guard.
+  \item It isn't a promise of perfect deniability. Unexplained storage is
+        always a hint that something else \emph{may} be there; filler makes
+        that unremarkable, not impossible.
   \item It isn't legal advice. Some places treat misleading an official as an
         offence in its own right. Know where you are.
 \end{nopes}
@@ -932,7 +1452,7 @@ something was.
 \begin{pocketlist}
   \item The decoy is set at \cmd{genkey} time only.
   \item Decoy and real are two separate worlds in one folder. Neither can see the other.
-  \item Filler, identical entry sizes and a two-slot key file make the hiding work.
+  \item Filler, rounded piece sizes and a two-slot key file make the hiding work.
   \item Keep the decoy big, believable and alive. Keep quiet about it.
 \end{pocketlist}
 \end{pocket}
@@ -943,9 +1463,9 @@ something was.
 
 \begin{tldr}
 Set \env{VAULT\_PASSPHRASE}, \env{VAULT\_KEY} and \env{VAULT\_DIR} and vault
-never asks anything. Output you'd pipe (\cmd{list}, \cmd{help}) goes to
-standard output; everything else goes to standard error. Exit code 0 means
-it worked.
+never asks for a passphrase. Add \cmd{--yes} or \cmd{-f} where a command
+would ask a question. Output you'd pipe goes to standard output; everything
+else goes to standard error. Exit code 0 means it worked.
 \end{tldr}
 
 \section{The environment variables}
@@ -968,24 +1488,50 @@ And remember that other programs running as you can read your environment.
 For everyday use, just let vault prompt you.
 \end{danger}
 
+\section{Questions, and how to pre-answer them}
+
+A script has no one to ask, and vault treats ``no one to ask'' as ``no''.
+So say yes in advance where you mean it:
+
+\begin{vtable}{>{\ttfamily\small}p{50mm}Y}
+\thead{COMMAND} & \thead{WHEN IT ASKS, AND THE FLAG} \\ \midrule
+add, migrate & Replacing something already in the vault. \cmd{--yes}. \\
+rm -r & Always. \cmd{-f}. \\
+trash empty & Always. \cmd{-f}. \\
+mv, cp & They don't ask; they refuse to replace. \cmd{-f} replaces. \\
+verify --repair & Before changing anything. \cmd{-f}. \\
+\end{vtable}
+
+Some commands can rehearse: \cmd{gc}, \cmd{backup create}, \cmd{backup
+prune}, \cmd{recover} and \cmd{upgrade} accept \cmd{--dry-run} and change
+nothing. Any other command \emph{refuses} \cmd{--dry-run} rather than quietly
+doing the real thing.
+
 \section{Exit codes and output}
 
 \begin{vtable}{>{\ttfamily\small}p{16mm}Y}
 \thead{CODE} & \thead{MEANING} \\ \midrule
 0 & It worked. \\
 1 & Something went wrong. The reason is on standard error, starting \cmd{vault:}. \\
-2 & You ran \cmd{vault} with no command at all. The usage text is on standard error. \\
+2 & You ran \cmd{vault} with no command at all. \\
+3 & \cmd{mirror} only: finished, but some pages were skipped. \\
 \end{vtable}
 
-\cmd{list} and \cmd{help} write to standard output. Progress lines like
-\cmd{added \ldots}, \cmd{replaced \ldots} and every error go to standard
-error. So \cmd{vault list > files.txt} gives you a clean file list.
+\cmd{ls}, \cmd{list}, \cmd{trash}, \cmd{history}, \cmd{snapshot list},
+\cmd{storage}, \cmd{info} and \cmd{help} write to standard output. Progress
+lines like \cmd{added \ldots} and every error go to standard error. So
+\cmd{vault list > files.txt} gives you a clean catalogue.
+
+Several commands speak JSON when asked, which beats parsing columns:
+\cmd{info}, \cmd{capabilities}, \cmd{storage}, \cmd{verify}, \cmd{scrub},
+\cmd{mounts}, \cmd{status}, \cmd{doctor} and \cmd{devices list} all take
+\cmd{--json}.
 
 \begin{squirrel}
 The \cmd{list} columns are fixed-width: size in 10 characters, two spaces,
 the date and time in 16, two spaces, then the name. The name therefore always
 starts at character 31, which is why \cmd{cut -c31-} works even for names with
-spaces in.
+spaces in. Folders end in \file{/}.
 \end{squirrel}
 
 \section{Recipes}
@@ -995,11 +1541,12 @@ spaces in.
 #!/bin/sh
 # ~/bin/stash-documents: re-adds everything in ~/Documents/private
 export VAULT_PASSPHRASE="$(cat ~/.config/vault-pass)"   # chmod 600 this file!
-vault add ~/Documents/private archive || exit 1
+vault add --yes ~/Documents/private archive || exit 1
 \end{shell}
 
 Then run it from cron, say at 2am: \cmd{0 2 * * * \$HOME/bin/stash-documents}.
-Re-adding replaces each file, so it always holds the latest copy.
+Re-adding replaces each file and keeps the previous content as a version, so
+you get a little history for free.
 
 \begin{headsup}
 Keeping the passphrase in a file trades safety for convenience. Anyone who can
@@ -1009,12 +1556,14 @@ trust completely, and never for the decoy.
 
 \subsection{Get everything back out}
 \begin{shell}
+$ vault get -r / -o restore        # the whole vault, into ./restore
+\end{shell}
+
+\subsection{A snapshot before a risky job}
+\begin{shell}
 #!/bin/sh
-# restore the whole vault into ./restore, keeping its folders
-vault list | cut -c31- | while IFS= read -r name; do
-  mkdir -p "restore/$(dirname "$name")"
-  vault get "$name" -o "restore/$name"
-done
+vault snapshot create "pre-$(date +%Y%m%d-%H%M)" --label "before cleanup" || exit 1
+vault rm -rf scratch
 \end{shell}
 
 \subsection{PowerShell on Windows}
@@ -1027,8 +1576,9 @@ PS> vault list
 \begin{pocket}
 \begin{pocketlist}
   \item \env{VAULT\_PASSPHRASE}, \env{VAULT\_KEY}, \env{VAULT\_DIR}: no prompts, no flags.
-  \item Exit 0 is success, 1 is an error, 2 is ``no command''.
-  \item \cmd{list} goes to stdout, so it pipes cleanly. Names start at column 31.
+  \item No terminal means ``no'' to every question: use \cmd{--yes} or \cmd{-f}.
+  \item Exit 0 is success, 1 is an error, 2 is ``no command'', 3 is a partial mirror.
+  \item \cmd{list} goes to stdout, names from column 31; many commands take \cmd{--json}.
   \item Keep passphrases out of your shell history.
 \end{pocketlist}
 \end{pocket}
@@ -1038,31 +1588,29 @@ PS> vault list
 \tagline{two terminals, two machines, and keeping copies}
 
 \begin{tldr}
-vault locks itself: one writer at a time, and readers wait for writers. You
-don't have to do anything. Syncing the folder between machines works if only
-one machine changes it at a time. Back up the folder and the key, and you're
-covered.
+vault locks itself against itself: one writer at a time, and readers wait
+for writers. Syncing the folder between machines works if only one machine
+changes it at a time. \cmd{vault backup create DEST} keeps numbered,
+checkable copies of the vault; back up the key separately. If a vault is
+ever damaged, \cmd{vault recover} salvages what it can.
 \end{tldr}
 
 \section{Locking is automatic}
 
-Commands that change the vault (\cmd{add}, \cmd{migrate}, \cmd{mirror},
-\cmd{absorb}, \cmd{mv}, \cmd{rm}) take an
-\hl{exclusive} lock. Commands that only read (\cmd{list}, \cmd{get}) take a
-\hl{shared} one, so several can read at once. If a command has to wait, it
-says so, then carries on by itself:
+Commands that change the vault take an \hl{exclusive} lock. Commands that
+only read (\cmd{ls}, \cmd{list}, \cmd{get}) take a \hl{shared} one, so
+several can read at once. If a command has to wait, it says so, then
+carries on by itself:
 
 \shot[1.2]{locking}{The second writer waits politely for the first to finish}
 
 The lock is taken \emph{after} you've typed your passphrase, so a colleague
-who's slow at typing never blocks you.
+who's slow at typing never blocks you. A writable mount (chapter 7) holds
+the lock for as long as it's mounted.
 
 \begin{whyso}
-\textbf{What if vault crashes while holding the lock?} On Linux, macOS, the
-BSDs and Windows, the operating system drops the lock the moment the process
-dies. Nothing to clean up. Older Go builds of vault use the very same locks,
-so mixing versions is safe. If one's ever left behind,
-vault tells you after a minute exactly which file to delete.
+\textbf{What if vault crashes while holding the lock?} The operating system
+drops the lock the moment the process dies. Nothing to clean up.
 \end{whyso}
 
 \section{Syncing between machines}
@@ -1071,49 +1619,301 @@ A vault is just a folder, so Syncthing, Dropbox, iCloud Drive, OneDrive,
 \cmd{rsync} or a USB stick will all carry it between computers. Copy your key
 file to each machine too, over something private.
 
-\begin{headsup}
+\begin{danger}
 \textbf{Locks don't travel through sync services.} Two machines writing at
-the same time won't wait for each other. The rule: \hl{one machine writes at a
-time, and let the sync finish before you write on the other one.}
-\end{headsup}
+the same time won't wait for each other, and one machine's changes can
+replace the other's. The rule: \hl{one machine writes at a time, and let the
+sync finish before you write on the other one.} If you can't promise that,
+give each machine its own vault.
+\end{danger}
 
-If you do slip up, it's rarely a disaster:
+Sync ``conflicted copy'' files have names vault doesn't recognise, so it
+simply ignores them. They're a sign the rule above was broken, though: run
+\cmd{vault verify} on both sides and compare what each can see.
 
-\begin{itemize}
-  \item Sync ``conflicted copy'' files have names vault doesn't recognise, so
-        it simply ignores them.
-  \item If both machines added the same name, \cmd{list} shows the newest,
-        and the next \cmd{add} or \cmd{rm} of that name tidies up the other.
-\end{itemize}
-
-Network file systems are fine too. NFS honours vault's locks on Linux and the
-BSDs, and Windows file shares honour them from Windows.
-
-\section{Backups}
+\section{Backups: \texttt{vault backup}}
 
 Two things to back up: the \hl{vault folder} and the \hl{key file}. Ideally
-in different places. Any backup tool works, because it's all ordinary files.
-
-\begin{quickwin}
-vault never edits a file in place. Every entry is written once and later
-deleted, never changed. That makes incremental backups (\cmd{rsync},
-restic, borg, Time Machine) fast and tidy: each run only copies what's new.
-\end{quickwin}
+in different places. For the folder, vault has its own backup command, which
+copies the \emph{encrypted} vault, so the backup is exactly as private as the
+original and needs no passphrase to make.
 
 \begin{shell}
-$ rsync -a --delete ~/.vault/store/ /media/backup/vault-store/
+$ vault backup create /media/usb/vault-backup    # a new generation
+$ vault backup list /media/usb/vault-backup      # the generations it holds
+$ vault backup verify /media/usb/vault-backup    # re-check every byte
 \end{shell}
 
+\shot{backup}{Two backup runs. The second only copies what changed.}
+
+Each run adds a numbered \hl{generation}. Unchanged data isn't copied again,
+so generations are cheap, and an interrupted run picks up where it stopped.
+
+\begin{shell}
+$ vault backup restore /media/usb/vault-backup 2 ~/restored-vault
+$ vault ls --vault ~/restored-vault              # same key, same passphrase
+$ vault backup prune /media/usb/vault-backup --keep 5 --dry-run
+$ vault backup prune /media/usb/vault-backup --keep 5
+\end{shell}
+
+\cmd{restore} writes a generation into a new or empty folder; it never
+touches the live vault. \cmd{prune} keeps the newest \cmd{N} generations
+(and always the newest one that has passed \cmd{verify}).
+
+\begin{vtable}{>{\ttfamily\small}p{34mm}Y}
+\thead{OPTION} & \thead{WHAT IT DOES} \\ \midrule
+--dry-run & \cmd{create} and \cmd{prune}: say what would happen, change nothing. \\
+--identity & \cmd{create}: back up only the data of the passphrase you type, not the whole folder. Smaller, but it reveals which part is yours, and the other passphrase's files and the filler aren't in it. Leave it off if you use a decoy. \\
+\end{vtable}
+
 \begin{headsup}
-A backup of the vault is only as good as your ability to open it. Test it:
-point \cmd{--vault} at the backup copy and run \cmd{vault list} now and then.
+A backup is only as good as your ability to open it. Now and then, restore
+one to a scratch folder and run \cmd{vault list --vault} on it. And one
+backup run at a time, please: don't start a second \cmd{create} or a
+\cmd{prune} on the same destination while one is going.
 \end{headsup}
+
+\begin{quickwin}
+Any other backup tool works too, because a vault is ordinary files:
+\cmd{rsync -a --delete \tld/.vault/store/ /media/backup/store/} is a
+perfectly good backup. \cmd{vault backup} adds generations and
+verification on top.
+\end{quickwin}
+
+\section{When the folder itself is damaged: \texttt{recover}}
+
+Disks fail, syncs go wrong, and occasionally a vault loses pieces. \cmd{vault
+recover} opens the damaged vault read-only, works out the newest state of
+your files that is still intact, and writes it somewhere new.
+
+\begin{shell}
+$ vault recover --scan                 # just report: what's there, what's damaged
+$ vault recover --dry-run              # what would be recovered
+$ vault recover -o ~/rescued-vault     # rebuild into a new vault, same key
+$ vault recover -o ~/rescued --plain   # or as ordinary files
+\end{shell}
+
+The output must be a new or empty folder. By default it's a fresh vault
+with a \file{LIFEBOAT-REPORT.txt} listing anything that couldn't be
+recovered completely. With \cmd{--plain} the files are written decrypted,
+so only do that onto a disk you trust.
+
+\begin{danger}
+\textbf{Recover first, tidy later.} If \cmd{vault verify} reports damage, run
+\cmd{vault recover} \emph{before} \cmd{vault gc} or \cmd{vault verify
+--repair}. Those two clear away data nothing points to any more, and that
+can include exactly what \cmd{recover} would have rebuilt from.
+\end{danger}
 
 \begin{pocket}
 \begin{pocketlist}
   \item Locking is automatic. Writers take turns; readers share.
   \item Sync across machines freely, but write on one machine at a time.
-  \item Back up the folder and the key, separately. Test the backup.
+  \item \cmd{vault backup create DEST}, then \cmd{list}, \cmd{verify}, \cmd{restore}, \cmd{prune}.
+  \item Back up the key separately. Test a restore.
+  \item Damage? \cmd{vault recover} before \cmd{gc} or \cmd{--repair}.
+\end{pocketlist}
+\end{pocket}
+
+% ======================================================================
+\chapter{Housekeeping}
+\tagline{space, health checks and settings}
+
+\begin{tldr}
+\cmd{vault storage} says where the space went. \cmd{vault gc} gives back
+what's no longer needed. \cmd{vault verify} checks that everything you
+stored is still intact. \cmd{vault settings} tunes compression, history, the
+recycle bin and quotas. None of it is urgent; a look once a month is plenty.
+\end{tldr}
+
+\section{Where did the space go: \texttt{storage}}
+
+\shot{storage}{\cmd{vault storage}: live files, what undo is holding on to, and what \cmd{gc} would free}
+
+\begin{vtable}{>{\ttfamily\small}p{44mm}Y}
+\thead{LINE} & \thead{MEANS} \\ \midrule
+live data & Your current files. \\
+versions only & Kept solely for old versions (\cmd{vault history}). \\
+recycle bin only & Kept solely for the bin (\cmd{vault trash}). \\
+snapshots only & Kept solely because a snapshot still refers to it. \\
+metadata & The encrypted catalogue: names, folders, dates. \\
+unreferenced (vault gc) & Nothing points to it any more. \cmd{gc} removes it. \\
+not this key's & Filler, and anything belonging to another passphrase. This key can't tell which. \\
+\end{vtable}
+
+Nothing is counted twice: a piece shared by a live file and a snapshot is
+``live data''.
+
+\section{Giving space back: \texttt{gc}}
+
+\begin{shell}
+$ vault gc --dry-run      # what would go
+$ vault gc                # do it
+\end{shell}
+
+Deleting, emptying the bin, dropping versions and deleting snapshots all
+stop things being \emph{reachable}; \cmd{gc} is what removes the encrypted
+pieces from disk. It also clears out bin items and versions that have passed
+their limits. It only ever touches data belonging to the passphrase you
+typed, and leaves everything else alone, which is why each passphrase runs
+its own.
+
+\begin{whyso}
+\textbf{Why isn't that automatic?} A burst of deletions is visible to
+anyone watching the folder, so vault leaves the timing to you. Run it when
+it suits you, or from a scheduled job.
+\end{whyso}
+
+\section{Is it all still there: \texttt{verify} and \texttt{scrub}}
+
+\begin{shell}
+$ vault verify            # read and check everything this key can open
+$ vault scrub             # the same check, built for big vaults
+\end{shell}
+
+Both decrypt every piece of your data and confirm it's exactly what was
+stored. \cmd{verify} is the simple one. \cmd{scrub} adds controls for large
+vaults on slow or busy disks:
+
+\begin{vtable}{>{\ttfamily\small}p{34mm}Y}
+\thead{OPTION} & \thead{WHAT IT DOES} \\ \midrule
+--metadata & Check only the catalogue, not file contents. Quick. \\
+--rate 20M & Read no faster than this per second. \\
+--budget 5G & Stop after this much; carry on later. \\
+--resume & Continue from where the last budgeted run stopped. \\
+--json & Machine-readable result. \\
+\end{vtable}
+
+If something is wrong, both say what and exit with status 1. That's the
+moment for a backup restore or \cmd{vault recover} (chapter 11).
+
+\begin{quickwin}
+Run \cmd{vault verify} after restoring a backup, after a sync conflict, and
+on a schedule if the vault lives on a disk you don't fully trust.
+\end{quickwin}
+
+\section{Settings}
+
+\begin{shell}
+$ vault settings                         # show them
+$ vault settings set compress maximum    # change one
+\end{shell}
+
+Settings belong to a passphrase (the decoy has its own) and are stored
+encrypted in the vault. Changes apply to what's written from then on;
+nothing already stored is rewritten.
+
+\begin{vtable}{>{\ttfamily\small}p{34mm}Y}
+\thead{SETTING} & \thead{VALUES, AND WHAT IT'S FOR} \\ \midrule
+compress & \cmd{off}, \cmd{fast}, \cmd{balanced} (default), \cmd{maximum}. \\
+dedup & \cmd{on} (default), \cmd{off}. Store identical data once. \\
+padding & \cmd{balanced} (default) or \cmd{conservative}: how coarsely sizes on disk are rounded. Conservative hides more and wastes more. \\
+history.keep & Versions kept per file. Default 10. \\
+history.days & Drop versions older than this many days. 0 (default): no age limit. \\
+history.budget & Most space versions may take. 0: no limit. \\
+history.coalesce & Seconds within which edits count as one version. Default 300. \\
+trash & \cmd{on} (default), \cmd{off}. \\
+trash.days & Days an item waits in the bin. Default 30. \\
+quota.logical & Most data (as you'd measure your files) this passphrase may store. 0: no limit. \\
+quota.physical & The same, measured as space on disk. \\
+quota.warn & Warn at this percentage of a quota. Default 90. \\
+\end{vtable}
+
+\begin{squirrel}
+Compression and deduplication save space, and each gives a storage observer
+a faint extra clue (how squashable a piece was; whether something was
+already there). If that trade bothers you, \cmd{vault init --profile
+hardened} starts with both off and conservative padding.
+\end{squirrel}
+
+\begin{pocket}
+\begin{pocketlist}
+  \item \cmd{vault storage}: where the space is. \cmd{vault gc}: reclaim it.
+  \item \cmd{vault verify} (or \cmd{scrub} for big vaults): is everything intact?
+  \item \cmd{vault settings} / \cmd{settings set KEY VALUE}: compression, history, bin, quotas.
+  \item Each passphrase has its own settings and runs its own \cmd{gc}.
+\end{pocketlist}
+\end{pocket}
+
+% ======================================================================
+\chapter{Older vaults}
+\tagline{VAULT 2, and moving up without risk}
+
+\begin{tldr}
+Vaults made by earlier releases are in the \hl{VAULT 2} format. They still
+work for the everyday commands. To get folders that stay, history, the
+recycle bin, snapshots and the rest, \cmd{vault upgrade} builds a new vault
+alongside and never changes the old one.
+\end{tldr}
+
+\section{Which do I have?}
+
+\begin{shell}
+$ vault info              # format: VAULT 2 or VAULT 3
+$ vault capabilities      # what this vault's format can do
+\end{shell}
+
+In a VAULT 2 vault, \cmd{add}, \cmd{ls}, \cmd{list}, \cmd{get}, \cmd{mv},
+\cmd{cp}, \cmd{rm}, \cmd{mount}, \cmd{verify} and \cmd{backup} work. A few
+things behave differently, because the format is simpler:
+
+\begin{itemize}
+  \item \cmd{rm} is immediate. There's no recycle bin and no history.
+  \item \cmd{add} replaces an existing name without asking.
+  \item Folders exist only while they contain a file; there's no \cmd{mkdir}.
+  \item \cmd{ls} shows sizes and dates as well as names.
+\end{itemize}
+
+The commands that need the newer format say so and point you here.
+
+\section{Upgrading}
+
+The upgrade copies; it never converts in place. Your old vault is left
+exactly as it was, and you only switch over once everything has been
+checked.
+
+\begin{steps}
+  \item \textbf{Rehearse.} \cmd{vault upgrade --dry-run -o \tld/new-vault}
+        says how much will be copied and whether there's room.
+  \item \textbf{Copy and import.} \cmd{vault upgrade --to 3 -o \tld/new-vault}.
+        Interrupted? \cmd{vault upgrade --resume -o \tld/new-vault} carries on.
+  \item \textbf{Check.} \cmd{vault upgrade --verify -o \tld/new-vault}
+        compares every imported file with the original.
+  \item \textbf{Switch.} \cmd{vault upgrade --activate -o \tld/new-vault},
+        then point \env{VAULT\_DIR} (or \cmd{--vault}) at the new folder.
+\end{steps}
+
+\shot{upgrade}{The rehearsal: what would be copied, and that the original is never changed}
+
+\cmd{vault upgrade --status -o DEST} shows how far along it is, and
+\cmd{--cancel} removes what this passphrase imported.
+
+\begin{headsup}
+\textbf{Using a decoy?} Each passphrase imports its own files. After the
+first import, run \cmd{vault upgrade --resume -o DEST} again and type the
+\emph{other} passphrase. Until you do, that side's files exist only in the
+old vault (and in the byte-for-byte copy the new vault keeps in its
+\file{legacy} folder).
+\end{headsup}
+
+\begin{quickwin}
+Keep the old vault until you've used the new one for a while. It costs disk
+space and nothing else.
+\end{quickwin}
+
+\section{Going the other way}
+
+\cmd{vault upgrade --to 2 -o OUT} writes the current files of a VAULT 3
+vault into a new VAULT 2 vault, for a machine stuck on an old release.
+History, snapshots and the bin don't make the trip. And if you need a fresh
+vault in the old format, \cmd{vault init --format 2} still makes one.
+
+\begin{pocket}
+\begin{pocketlist}
+  \item \cmd{vault info} tells you the format.
+  \item \cmd{vault upgrade}: \cmd{--dry-run}, \cmd{--to 3}, \cmd{--verify}, \cmd{--activate}, all with \cmd{-o DEST}.
+  \item The old vault is never changed. Keep it until you're happy.
+  \item With a decoy, import once per passphrase.
 \end{pocketlist}
 \end{pocket}
 
@@ -1122,12 +1922,12 @@ point \cmd{--vault} at the backup copy and run \cmd{vault list} now and then.
 \tagline{the cryptography, the file layout, and exactly what a thief learns}
 
 \begin{tldr}
-Each file gets its own random 256-bit key, wrapped with a hybrid of FrodoKEM
-and ML-KEM, and is encrypted in authenticated 64\,KiB chunks. Catalogue
-entries are padded to one fixed size, file contents are cut into 4\,MiB
-pieces with the last padded to a power-of-two bucket, and every timestamp on
-disk is set to 1970. An attacker learns roughly how
-much you store. They can delete or roll back entries, but not read or forge them.
+Your passphrase opens the key file; the key file opens one secret per
+passphrase inside the vault; everything else is derived from that and
+encrypted with an authenticated cipher. On disk there's one kind of object:
+randomly named, padded to a rounded size, dated 1970. An attacker with the
+folder learns roughly how much you store and when it changes. They can
+delete things or put back an old copy, but not read or forge anything.
 \end{tldr}
 
 \section{The cryptography}
@@ -1136,10 +1936,9 @@ much you store. They can delete or roll back entries, but not read or forge them
 \thead{JOB} & \thead{HOW} \\ \midrule
 Protecting your key & Argon2id (3 passes, 64\,MiB, 4 lanes) turns the passphrase into a key that seals your identity with XChaCha20-Poly1305. \\
 Your identity & A 32-byte seed from which the FrodoKEM-640 and ML-KEM-768 key pairs are derived. \\
-Per-file key & 256 random bits, fresh for every single entry. \\
-Wrapping that key & FrodoKEM-640 \emph{and} ML-KEM-768 encapsulations, combined with HKDF-SHA-256 into one key-encryption key, then ChaCha20-Poly1305. \\
-Header integrity & HMAC-SHA-256 under the per-file key. \\
-The contents & ChaCha20-Poly1305 in a STREAM construction: 64\,KiB chunks, each authenticated, with the last one marked so truncation is caught. \\
+The vault's root secret & One random key per passphrase, sealed in the vault with FrodoKEM-640 \emph{and} ML-KEM-768 together. \\
+Everything else & Keys derived from the root secret with HKDF-SHA-256. \\
+Every object on disk & XChaCha20-Poly1305 with a fresh random nonce each time it's written, bound to this vault and to the object's own identity so pieces can't be swapped. \\
 \end{vtable}
 
 \begin{whyso}
@@ -1158,59 +1957,42 @@ either one alone isn't enough.
   note/.style={font=\footnotesize\color{vslate},anchor=west},
   tree/.style={draw=vslate!45,line width=0.8pt}]
   \node[dir] (root) at (0,0) {\tld/.vault/store/};
-  \node[f] (m) at (0.6,-0.7) {.vault};      \node[note] at (4.2,-0.7) {marker: ``VAULT 2''};
-  \node[f] (l) at (0.6,-1.3) {.lock};       \node[note] at (4.2,-1.3) {lock file, always empty};
-  \node[dir] (r) at (0.6,-1.9) {records/0f/};  \node[note] at (4.2,-1.9) {one encrypted catalogue entry per file};
-  \node[f] (r1) at (1.2,-2.5) {0f1170a6\ldots}; \node[note] at (4.2,-2.5) {every one exactly 18,704 bytes};
-  \node[dir] (o) at (0.6,-3.1) {objects/3e/};  \node[note] at (4.2,-3.1) {file contents, in 4\,MiB pieces};
-  \node[f] (o1) at (1.2,-3.7) {3e78275e\ldots}; \node[note] at (4.2,-3.7) {64\,KiB, 128\,KiB\ldots\ 4\,MiB, never in between};
-  \draw[tree] (0.3,-0.25) |- (m.west); \draw[tree] (0.3,-0.7) |- (l.west); \draw[tree] (0.3,-1.3) |- (r.west);
-  \draw[tree] (0.3,-1.9) |- (o.west);
-  \draw[tree] (0.9,-2.15) |- (r1.west); \draw[tree] (0.9,-3.35) |- (o1.west);
+  \node[f] (m) at (0.6,-0.7) {.vault};      \node[note] at (4.2,-0.7) {marker: the format and a public vault ID};
+  \node[f] (l) at (0.6,-1.3) {.lock};       \node[note] at (4.2,-1.3) {lock file, empty; appears once the vault is used};
+  \node[dir] (o) at (0.6,-1.9) {objects/3e/};  \node[note] at (4.2,-1.9) {256 folders, \texttt{00} to \texttt{ff}};
+  \node[f] (o1) at (1.2,-2.5) {3e78275e\ldots}; \node[note] at (4.2,-2.5) {one encrypted object: 4\,KiB to 4\,MiB, in rounded sizes};
+  \draw[tree] (0.3,-0.25) |- (m.west); \draw[tree] (0.3,-0.7) |- (l.west); \draw[tree] (0.3,-1.3) |- (o.west);
+  \draw[tree] (0.9,-2.15) |- (o1.west);
 \end{tikzpicture}
 \end{center}
 
-A \hl{record} holds one file's name, size, permissions, dates and a secret
-random \hl{seed}. It's padded to 4096 bytes before encryption, so every
-record is the same size whatever the name. The file's contents are cut into
-\hl{objects} of just under 4\,MiB each. Every object starts with its own ID,
-the last one is padded with random bytes up to the next power of two (at
-least 64\,KiB), and each is encrypted separately. The objects' names are
-worked out from the seed, so only someone who can open the record can tell
-which objects belong together.
+That's all there is. File contents are cut into \hl{chunks} (1\,MiB unless
+you chose otherwise), optionally compressed, and each chunk becomes one
+object. The names, folders, dates, versions, bin and snapshots live in
+catalogue \hl{pages}, which are objects too. Every object is padded up to
+one of a fixed set of sizes before encryption, so its length says little
+about what's inside, and every object is given the timestamp 1 January
+1970.
 
-\shot{on-disk}{Random names, identical sizes, and all ``modified'' at the dawn of Unix time}
+\shot{on-disk}{Random names, rounded sizes, and all ``modified'' at the dawn of Unix time}
 
-\section{Why big files are cut up}
+A few objects per passphrase act as the way in: a sealed copy of the root
+secret, and two small \hl{roots} that point at the current catalogue. Their
+names are worked out from the secret itself, so they sit among the others
+unmarked. Only the roots are ever rewritten; everything else is written once
+and later deleted, never changed.
 
-With one object per file, a 300\,MB video would sit in the folder as a
-single 512\,MiB blob. Everyone could see there's one large file, roughly how
-large, and, since filler is never that big, that it can't be filler. Cut
-into pieces, the same video is 72 objects of exactly the same size as the
-largest filler and as every other big file's pieces. Nothing on disk says
-which pieces belong together, or where one file ends and the next begins.
+\section{Why changes are safe}
 
-It's not magic, and some padding and fluff is still doing the work:
+Saving never edits anything in place. New chunks and pages are written
+first; then one root is switched to point at them, in a single step. Until
+that step, the vault is exactly as it was; after it, the change is complete.
+Pull the plug at any moment and you get the old state or the new one, never
+a mixture. The worst a crash leaves behind is some new objects that nothing
+points to, which \cmd{vault gc} clears.
 
-\begin{itemize}
-  \item \textbf{Small files are still bucketed.} A file under 4\,MiB is one
-        object padded to 64\,KiB, 128\,KiB, 256\,KiB and so on, exactly as
-        before. The last piece of a big file is padded the same way, so no
-        file wastes more than 4\,MiB, where a single padded blob could
-        waste nearly half its size.
-  \item \textbf{Filler is still the cover story.} The random entries
-        \cmd{init} writes are the reason ``objects I can't open'' is
-        unremarkable. By default there are only a few tens of megabytes of
-        them, enough to hide a few files, not gigabytes. \cmd{vault init
-        --filler SIZE} writes more, shaped like a real collection of
-        files, at the cost of that much disk.
-  \item \textbf{Totals still show.} The number of objects times 4\,MiB is
-        a fair estimate of how much you store.
-  \item \textbf{Timing still shows.} Someone who watches the folder change,
-        or reads a sync service's upload log, sees 72 objects appear together
-        and can guess they're one file. The pieces hide a file's size from a
-        snapshot, not from someone watching you add it.
-\end{itemize}
+That's also why versions, snapshots and copies are cheap: they're just more
+pointers to chunks that already exist.
 
 \section{What an attacker learns}
 
@@ -1218,70 +2000,58 @@ It's not magic, and some padding and fluff is still doing the work:
 \thead{SOMEONE WITH A COPY OF YOUR VAULT FOLDER\ldots} & \thead{CAN THEY?} \\ \midrule
 Read any file's contents & \textcolor{vgreendeep}{\faIcon{times}\ no} \\
 Learn file names or folder names & \textcolor{vgreendeep}{\faIcon{times}\ no} \\
-Learn exact file sizes & \textcolor{vgreendeep}{\faIcon{times}\ no} \\
+Learn exact file sizes or how many files there are & \textcolor{vgreendeep}{\faIcon{times}\ no} \\
 Learn when a file was created or changed & \textcolor{vgreendeep}{\faIcon{times}\ no} \\
-Tell real entries from decoy or filler & \textcolor{vgreendeep}{\faIcon{times}\ no} \\
+Tell real data from decoy data or filler & \textcolor{vgreendeep}{\faIcon{times}\ no} \\
 Alter a file without it being detected & \textcolor{vgreendeep}{\faIcon{times}\ no} \\
-Swap one file's contents for another's & \textcolor{vgreendeep}{\faIcon{times}\ no} \\
-Tell which pieces make up one file, from a single copy & \textcolor{vgreendeep}{\faIcon{times}\ no} \\
-Count files, and see roughly how much you store & \textcolor{vamberdeep}{\faIcon{check}\ yes} \\
-See that the folder changed between two copies & \textcolor{vamberdeep}{\faIcon{check}\ yes} \\
-Delete entries & \textcolor{vcoraldeep}{\faIcon{check}\ yes} \\
-Put back an older copy of an entry (roll back) & \textcolor{vcoraldeep}{\faIcon{check}\ yes} \\
+Swap one piece of data for another & \textcolor{vgreendeep}{\faIcon{times}\ no} \\
+Tell which objects make up one file, from a single copy & \textcolor{vgreendeep}{\faIcon{times}\ no} \\
+Count objects, and see roughly how much you store & \textcolor{vamberdeep}{\faIcon{check}\ yes} \\
+See that the folder changed between two copies, and by roughly how much & \textcolor{vamberdeep}{\faIcon{check}\ yes} \\
+Delete objects & \textcolor{vcoraldeep}{\faIcon{check}\ yes} \\
+Put back an older copy of the whole vault (roll back) & \textcolor{vcoraldeep}{\faIcon{check}\ yes} \\
 \end{vtable}
 
 \begin{headsup}
-\textbf{Deletion and rollback aren't detectable.} vault can prove a file is
-exactly what you stored, but not that it's the \emph{latest} thing you stored.
-If the storage isn't under your control, keep an independent backup.
+\textbf{Rollback isn't detectable from the vault alone.} vault can prove a
+file is exactly something you stored, but not that it's the \emph{latest}
+thing you stored. Missing objects \emph{are} noticed (\cmd{vault verify}),
+but a complete older copy of the folder is a perfectly valid vault. If the
+storage isn't under your control, keep an independent backup.
 \end{headsup}
 
-\section{What happens during \texttt{add}}
-
-\begin{steps}
-  \item Pick a random seed. Read your file 4\,MiB at a time and encrypt each
-        piece, the last with random padding, to a hidden temporary file in
-        its \file{objects/} folder. Several pieces are written at once.
-  \item Give each piece the name the seed dictates. They're now safely
-        stored, but nothing refers to them.
-  \item Encrypt a record holding the seed, the same way, into \file{records/}.
-  \item Only then, delete any older version of the same name.
-\end{steps}
-
-Interrupt it anywhere and the worst case is some orphaned encrypted objects
-that nothing points to. You never end up with a record pointing at nothing, or
-without either version.
-
-\begin{squirrel}
-vault's crypto core comes from \emph{Fury}, a larger post-quantum encryption
-toolkit. Peek inside any entry and the first line still reads
-\cmd{fury-encryption.org/v1}. That's the format header, kept on purpose:
-changing working, well-tested cryptographic formats for aesthetic reasons
-is how bugs get in.
-\end{squirrel}
+\begin{headsup}
+\textbf{Watching beats snapshotting.} Someone who sees the folder change over
+time learns more than someone with one copy: when you save, roughly how big
+each change was, and that objects written together probably belong together.
+Padding hides sizes in a single copy, not your rhythm.
+\end{headsup}
 
 \begin{pocket}
 \begin{pocketlist}
-  \item Hybrid post-quantum key wrapping, per-file keys, authenticated streaming encryption.
-  \item Fixed-size records, 4\,MiB pieces, power-of-two tails, 1970 timestamps: metadata stays private.
-  \item Pieces hide a file's size in any one copy of the folder, not from someone watching it change.
-  \item Tampering is caught. Deletion and rollback are not, so keep backups.
+  \item Hybrid post-quantum protection for the root secret; authenticated encryption for every object.
+  \item One kind of object, random names, rounded sizes, 1970 timestamps: metadata stays private.
+  \item Changes are all-or-nothing. A crash never leaves a half-saved file.
+  \item Tampering is caught. Deletion and rollback of the whole folder are not, so keep backups.
 \end{pocketlist}
 \end{pocket}
 
 % ======================================================================
 \chapter{When things go sideways}
-\tagline{every message vault can show you, and what to do about it}
+\tagline{the messages you're most likely to meet, and what to do about them}
 
 \begin{tldr}
 Almost every error is one of four things: wrong passphrase, wrong \cmd{--key}
-or \cmd{--vault}, a name typo, or a file already in the way. Check the table.
-Your data is still fine.
+or \cmd{--vault}, a name typo, or something already in the way. Check the
+tables. Your data is still fine.
 \end{tldr}
 
 \shot{errors}{The usual suspects}
 
-\section{The big table}
+Every error starts \cmd{vault:} and exits with status 1. A mistyped command
+or flag adds one more line: \cmd{run 'vault help' for usage}.
+
+\section{Everyday messages}
 
 \begin{vtable}{>{\ttfamily\footnotesize}p{58mm}Y}
 \thead{MESSAGE} & \thead{WHAT IT MEANS, AND THE FIX} \\ \midrule
@@ -1290,19 +2060,26 @@ not a vault key file & \cmd{--key} points at something that isn't a vault key, o
 open \ldots/key: no such file or directory & No key there yet. Run \cmd{vault genkey}, or point \env{VAULT\_KEY} at yours. \\
 \ldots\ is not a vault; run vault init & Wrong \cmd{--vault} or \env{VAULT\_DIR}, or you haven't run \cmd{init} yet. \\
 \ldots\ is already a vault & You ran \cmd{init} on an existing vault. Nothing was changed. \\
-NAME: not in the vault & Check the exact name with \cmd{vault list}: it's case-sensitive and includes the folder. Or you typed the other passphrase. \\
-\ldots\ already exists & \cmd{get}: the output file exists, so use \cmd{-o}. \cmd{mv}, \cmd{cp}: the new name is taken. \cmd{genkey}: you already have a key. \\
-invalid vault path "\ldots" & Names can't start with \cmd{/} or \cmd{../}, end in \cmd{/}, or contain backslashes or control characters. \\
-\ldots: not a regular file of at most 1\,TiB & You tried to add a device, a socket or a gigantic file. \\
-\ldots\ changed while being added & The file was being written while vault read it. Try again once it's finished. \\
-\ldots\ is a folder; use -r & \cmd{cp} copies a folder only with \cmd{-r}. \\
-cannot put \ldots\ inside itself & You tried to move or copy a folder into itself. \\
-refusing to remove the whole vault & \cmd{rm -r /} (or an empty folder name). Name the folder you mean. \\
-rm cancelled; nothing changed & You didn't answer \texttt{y} to \cmd{rm -r}, or there was no terminal to ask on. \cmd{-f} skips the question. \\
-skipping \ldots: not a regular file & Adding a folder: a symlink or special file was skipped. Everything else went in. \\
+NAME: no such file or directory & Nothing by that name. Check with \cmd{vault list}: names are case-sensitive and include the folder. Or you typed the other passphrase. \\
+NAME: not in the vault & The same, from \cmd{rm}. \\
+\ldots\ already exists & \cmd{get}: the output file exists, so use \cmd{-o}. \cmd{genkey}: you already have a key. \\
+\ldots: already exists (-f replaces it) & \cmd{mv} or \cmd{cp}: the new name is taken. \\
+\ldots: is a file, not a folder & \cmd{add FILE FOLDER} or \cmd{mv OLD NEW/}: a file has the folder's name. \\
+\ldots: is a directory (\ldots\ -r \ldots) & \cmd{get}, \cmd{cp} and \cmd{rm} need \cmd{-r} for a folder. \\
+cannot copy a directory into itself & Just that. Pick a destination outside it. \\
+"..": not a file name & Names inside a vault can't climb out with \file{..}. \\
+refusing to remove the whole vault & \cmd{rm -r /}. Name the folder you mean. \\
+add cancelled; nothing changed & You didn't answer \texttt{y}, or there was no terminal to ask on. \cmd{--yes} skips the question. \\
+rm cancelled; nothing changed & The same for \cmd{rm -r}. \cmd{-f} skips the question. \\
+skipped \ldots\ (not a regular file) & Adding a folder: a symlink or special file was left out. Everything else went in. \\
+\ldots\ has no --dry-run; nothing was done & Only \cmd{gc}, \cmd{backup}, \cmd{recover} and \cmd{upgrade} can rehearse. Nothing happened. \\
+\ldots\ needs a VAULT 3 vault; this one is VAULT 2 & An older vault. See chapter 13. \\
+N: not in the recycle bin & Wrong number. \cmd{vault trash} lists them. \\
+NAME: no such snapshot & \cmd{vault snapshot list} shows the names. \\
+warning: \ldots\ quota \ldots\% used & You set a quota and you're near it. \cmd{vault storage}, then tidy up or raise it. \\
 \end{vtable}
 
-\subsection{Passphrases, the unlock helper, and damage}
+\section{Passphrases and the unlock helper}
 
 \begin{vtable}{>{\ttfamily\footnotesize}p{58mm}Y}
 \thead{MESSAGE} & \thead{WHAT IT MEANS, AND THE FIX} \\ \midrule
@@ -1311,31 +2088,28 @@ passphrase must not be empty & Blank passphrases aren't allowed, for good reason
 decoy passphrase must differ from the passphrase & The decoy can't be the same as the real one. \\
 VAULT\_PASSPHRASE is set but empty & Unset it, or give it a value. \\
 could not read passphrase (set VAULT\_PASSPHRASE\ldots) & No terminal to ask on, typically cron or CI. Set the variable. \\
-\ldots\ is not a private directory of this user & The folder for \cmd{unlock}'s socket belongs to someone else or is open to others. Someone may be up to something; check who made it. Commands still work, asking for the passphrase. \\
+cannot ask for confirmation: \ldots & A yes/no question with no terminal. Use \cmd{--yes} or \cmd{-f} if you mean yes. \\
+\ldots\ is not a private directory of this user & The folder for \cmd{unlock}'s socket belongs to someone else or is open to others. Check who made it. Commands still work, asking for the passphrase. \\
 agent did not start: \ldots & \cmd{unlock} couldn't start its helper. The reason follows; commands still work, asking for the passphrase. \\
 nothing was unlocked & \cmd{vault lock} found nothing to lock. Not an error. \\
-waiting for another vault process to finish & Not an error. Another command is writing; this one continues when it's done. \\
-skipping unreadable record \ldots & A catalogue entry is damaged. Everything else still works; restore \file{records/} from backup to recover that file. \\
-object does not match its catalogue record & The encrypted contents were swapped or damaged. Nothing was written. Restore \file{objects/} from backup. \\
-object size does not match its catalogue record & Same as above: damage or tampering, caught before any output appeared. \\
-cannot find home directory; set VAULT\_KEY & Unusual environments only. Set \env{VAULT\_KEY} and \env{VAULT\_DIR}. \\
-unknown command / wrong number of arguments & A typo in the command itself. The usage text follows. \\
+vault unlock is not supported on this platform\ldots & Windows: every command asks for the passphrase. \\
 \end{vtable}
 
-\subsection{Files, the lock and downloads}
+\section{Locks, mounts and downloads}
 
 \begin{vtable}{>{\ttfamily\footnotesize}p{58mm}Y}
 \thead{MESSAGE} & \thead{WHAT IT MEANS, AND THE FIX} \\ \midrule
-cannot lock the vault: \ldots & The lock file couldn't be opened or locked; the reason follows. Check the vault folder's permissions. \\
+waiting for another vault process to finish\ldots & Not an error. Another command, or a writable mount, has the vault; this one continues when it's free. \\
+the vault is being changed by another vault command\ldots & \cmd{mount} doesn't wait. Try again when the other command finishes. \\
+\ldots\ is not mounted & \cmd{unmount} or \cmd{extend}: nothing is mounted there. \cmd{vault mounts} lists what is. \\
+files are open in the mount; close them\ldots & A normal unmount won't cut off an open file. Close it, or use \cmd{--emergency}. \\
+not every vault was unmounted & \cmd{unmount --all}: at least one refused or didn't answer. The lines above say which, and why. \\
+cannot lock the key in memory\ldots & The system's locked-memory limit is too low for a mount. Raise it (\cmd{ulimit -l}). \\
 \ldots\ changed while being added & The file was being written while vault read it. Nothing was stored; try again when it's finished. \\
-\ldots\ changed after it was stored; not deleting it & \cmd{migrate} stored the file, but it changed before it could be deleted. The original is kept; the vault has the version it read. \\
-\ldots\ already exists & \cmd{get} never overwrites, not even a symlink. Pick another name with \cmd{-o}. \\
-\ldots\ refusing to extract through it & \cmd{get -r} found a symlink (or a file) where a folder should be inside the output folder, and stopped rather than follow it. \\
-cannot lock agent memory \ldots, cannot make the agent undumpable \ldots & \cmd{unlock}'s helper couldn't protect the key in memory, so it refused it. Commands still work, asking for the passphrase. \\
-vault unlock is not supported on this platform\ldots & Windows: every command asks for the passphrase. \\
 download exceeds \ldots\ bytes & A download passed its size limit. Raise it with \cmd{--max-bytes} if you meant it. \\
 redirected to another host: \ldots & \cmd{mirror} only follows redirects within the site it is copying. \\
 mirror incomplete: stored \ldots, skipped \ldots & Some pages failed; the reasons were printed as they happened. Exit status 3. \\
+\ldots\ is not a vault backup & The folder you gave \cmd{vault backup} holds no backup. \\
 \end{vtable}
 
 \section{``My files have vanished!''}
@@ -1346,17 +2120,30 @@ Deep breath. Nine times out of ten, one of these:
   \item \textbf{You typed the other passphrase.} The decoy and real sides are
         separate worlds. Try the other one.
   \item \textbf{You're looking at a different vault.} Check \cmd{--vault} and
-        \env{VAULT\_DIR}. Is this the vault you think it is?
+        \env{VAULT\_DIR}, and run \cmd{vault info}.
   \item \textbf{You're looking in a folder.} \cmd{vault list letters} only
         shows what's under \file{letters/}.
+  \item \textbf{It's in the bin.} \cmd{vault trash}.
+  \item \textbf{It was overwritten.} \cmd{vault history NAME}.
 \end{checks}
 
 \section{Interrupted in the middle of something?}
 
 Power cut, closed laptop, \keycap{Ctrl}+\keycap{C}. It's fine. vault writes
-new data first and removes old data last, so an interruption leaves the vault
-consistent. At worst there's an orphaned encrypted object, or a temporary
-file starting \file{.pending-}. Both are harmless and both are safe to delete.
+new data first and switches over last, so an interruption leaves the vault
+as it was before the command. At worst there are some encrypted objects
+nothing points to, which \cmd{vault gc} removes.
+
+\section{``verify says something's wrong''}
+
+\begin{steps}
+  \item Don't run \cmd{gc} or \cmd{verify --repair} yet.
+  \item Copy the vault folder somewhere, as it is.
+  \item If you have a backup, \cmd{vault backup restore} it to a new folder
+        and \cmd{vault verify --vault} that.
+  \item Otherwise, \cmd{vault recover --scan}, then \cmd{vault recover -o
+        NEW} (chapter 11).
+\end{steps}
 
 \begin{danger}
 \textbf{The one thing that can't be fixed:} a lost key file or a forgotten
@@ -1366,8 +2153,9 @@ passphrase. Nothing in this chapter helps with that. Back up your key.
 \begin{pocket}
 \begin{pocketlist}
   \item Most errors mean a wrong passphrase, key, vault or name.
-  \item ``Missing'' files usually mean the other passphrase or another vault.
+  \item ``Missing'' files: the other passphrase, another vault, the bin, or history.
   \item Interruptions are safe. Lost keys are not.
+  \item Damage: copy the folder, then restore or \cmd{recover}, before any tidying.
 \end{pocketlist}
 \end{pocket}
 
@@ -1378,19 +2166,33 @@ passphrase. Nothing in this chapter helps with that. Back up your key.
 \begin{tcbraster}[raster columns=2,raster equal height=rows,raster column skip=8pt,raster row skip=8pt,
   enhanced,colback=vmist,colframe=vline,boxrule=0.4pt,arc=4pt,left=9pt,right=9pt,top=7pt,bottom=7pt]
 \begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault genkey}\\[2pt]\small Make a key. Asks for a passphrase and an optional decoy.\end{tcolorbox}
-\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault init}\\[2pt]\small Make an empty vault, with filler. \texttt{--filler 2G} for more.\end{tcolorbox}
-\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault add FILE|DIR|URL [FOLDER]}\\[2pt]\small Encrypt in, keeping the name. Replaces an existing name.\end{tcolorbox}
-\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault migrate FILE|DIR [FOLDER]}\\[2pt]\small Like add, then delete the originals. Asks before replacing.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault init [--filler 2G]}\\[2pt]\small Make an empty vault, with filler.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault add FILE|DIR|URL [FOLDER]}\\[2pt]\small Encrypt in, keeping the name. Asks before replacing.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault migrate FILE|DIR [FOLDER]}\\[2pt]\small Like add, then delete the originals.\end{tcolorbox}
 \begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault mirror URL [FOLDER]}\\[2pt]\small Crawl a website in, links rewritten to work offline.\end{tcolorbox}
 \begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault absorb [FOLDER] < TAR}\\[2pt]\small Every file in a tar or .tar.gz from standard input.\end{tcolorbox}
 \begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault ls [FOLDER]}\\[2pt]\small One folder: sub-folders (ending in /) and files.\end{tcolorbox}
-\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault list [FOLDER]}\\[2pt]\small Every file under it, full names. Pipes cleanly.\end{tcolorbox}
-\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault get [-r] NAME [-o OUT]}\\[2pt]\small Decrypt out, or a folder with -r. Never overwrites. Verifies first.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault list [FOLDER]}\\[2pt]\small Everything under it, with sizes and dates. Pipes cleanly.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault get [-r] NAME [-o OUT]}\\[2pt]\small Decrypt out, or a folder with -r. Never overwrites.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault mkdir PATH}\\[2pt]\small Make a folder, and its parents.\end{tcolorbox}
 \begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault mv OLD NEW}\\[2pt]\small Rename or move a file or folder. Instant.\end{tcolorbox}
 \begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault cp [-r] OLD NEW}\\[2pt]\small Copy a file, or a folder with -r. Instant, no extra space.\end{tcolorbox}
-\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault rm [-r] [-f] NAME}\\[2pt]\small Delete a file, or a folder with -r. Frees the space. No undo.\end{tcolorbox}
-\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault unlock [--for 5m] [--idle]}\\[2pt]\small Remember the key, so commands stop asking. Fixed deadline, or since last use.\end{tcolorbox}
-\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault lock}\\[2pt]\small Forget the remembered key now.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault rm [-r] [-f] NAME}\\[2pt]\small To the recycle bin. \texttt{--permanent} skips it.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault trash [restore N|empty]}\\[2pt]\small List the bin, bring something back, or empty it.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault history FILE}\\[2pt]\small Old versions. \texttt{restore FILE N}, \texttt{show FILE N -o OUT}.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault snapshot create NAME}\\[2pt]\small Freeze everything. \texttt{list}, \texttt{diff}, \texttt{restore}, \texttt{delete}.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault unlock [--for 5m] [--idle]}\\[2pt]\small Remember the key, so commands stop asking.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault lock [--all [--emergency]]}\\[2pt]\small Forget the key. \texttt{--all}: unmount everything too.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault mount DIR [--for 1h]}\\[2pt]\small The vault as a folder, until the countdown or a lock.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault unmount DIR|--all}\\[2pt]\small Lock a mount. \texttt{--emergency}: at once.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault mounts \textnormal{/} vault status}\\[2pt]\small What's mounted, time left, whether a key is remembered.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault extend DIR --for 30m}\\[2pt]\small Add time to a mount.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault backup create DEST}\\[2pt]\small A new backup generation. \texttt{list}, \texttt{verify}, \texttt{restore}, \texttt{prune}.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault recover -o NEW}\\[2pt]\small Salvage a damaged vault into a new one.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault storage \textnormal{/} vault gc}\\[2pt]\small Where the space is, and giving it back.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault verify \textnormal{/} vault scrub}\\[2pt]\small Check everything is intact.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault settings [set KEY VALUE]}\\[2pt]\small Compression, history, bin, quotas.\end{tcolorbox}
+\begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault info \textnormal{/} vault doctor}\\[2pt]\small About this vault; about this system.\end{tcolorbox}
 \begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries vault help}\\[2pt]\small Show the command summary.\end{tcolorbox}
 \begin{tcolorbox}{\ttfamily\color{vtealdeep}\bfseries man vault}\\[2pt]\small A manual page for vault and for every command.\end{tcolorbox}
 \end{tcbraster}
@@ -1403,25 +2205,29 @@ passphrase. Nothing in this chapter helps with that. Back up your key.
 \textrm{(prompt)} & VAULT\_PASSPHRASE & asked on the terminal \\
 \textrm{(genkey prompt)} & VAULT\_DECOY\_PASSPHRASE & asked; empty means none \\
 -o OUT & \textrm{---} & the file's own name, here \\
---filler SIZE & \textrm{---} & a few tens of MB, for \cmd{init} \\
---yes & \textrm{---} & ask, for \cmd{migrate} \\
+--filler SIZE & \textrm{---} & a few MB, for \cmd{init} \\
+--yes & \textrm{---} & \cmd{add}, \cmd{migrate}: ask before replacing \\
 -r & \textrm{---} & \cmd{rm}, \cmd{get}, \cmd{cp}: one file; \cmd{ls}: one level \\
---for DURATION & \textrm{---} & \cmd{5m}, for \cmd{unlock} \\
+-f & \textrm{---} & \cmd{rm -r}, \cmd{trash empty}: ask; \cmd{mv}, \cmd{cp}: don't replace \\
+--permanent & \textrm{---} & \cmd{rm}: use the recycle bin \\
+--for DURATION & \textrm{---} & \cmd{unlock}: \cmd{5m}; \cmd{mount}: \cmd{1h} \\
 --idle & \textrm{---} & \cmd{unlock}: count from the unlock, not the last use \\
--f & \textrm{---} & \cmd{rm}: ask before \cmd{-r}, fail if missing \\
+--dry-run & \textrm{---} & \cmd{gc}, \cmd{backup}, \cmd{recover}, \cmd{upgrade}: do it for real \\
+--json & \textrm{---} & plain text \\
 \end{vtable}
 
 \section*{Numbers worth knowing}
 \begin{vtable}{Y>{\raggedleft\arraybackslash}p{40mm}}
 \thead{THING} & \thead{VALUE} \\ \midrule
-Largest file & 1\,TiB \\
-Longest stored name & 1024 bytes \\
-Smallest object on disk & 64\,KiB \\
+Versions kept per file & 10 \\
+Days in the recycle bin & 30 \\
+\cmd{unlock} remembers for & 5 minutes \\
+\cmd{mount} countdown & 1 hour \\
+Chunk size & 1\,MiB (256\,KiB or 4\,MiB at \cmd{init}) \\
 Largest object on disk & 4\,MiB \\
-Folders under \file{records/} and \file{objects/} & 256 each \\
-Filler entries in a new vault & 8 to 32, or more with \cmd{--filler} \\
+Folders under \file{objects/} & 256 \\
 Key file size & 319 bytes \\
-Exit codes & 0 ok, 1 error, 2 no command \\
+Exit codes & 0 ok, 1 error, 2 no command, 3 partial mirror \\
 \end{vtable}
 
 % ======================================================================
@@ -1432,16 +2238,21 @@ Exit codes & 0 ok, 1 error, 2 no command \\
 
 \begin{description}[style=nextline,leftmargin=0pt,font=\displaybold\color{vink},itemsep=4pt]
   \item[Argon2id] A deliberately slow, memory-hard function that turns your passphrase into a key, making guessing expensive.
-  \item[Catalogue] The encrypted list of what's in your vault, stored as one record per file.
+  \item[Catalogue] The encrypted record of what's in your vault: names, folders, dates, versions, the bin and snapshots.
+  \item[Chunk] One piece of a file's contents, 1\,MiB by default, stored as one object.
   \item[Decoy passphrase] A second passphrase that opens a separate, harmless set of files.
-  \item[Entry] One record plus its objects. Real, decoy and filler entries all look identical on disk.
-  \item[Filler] Entries sealed to a key that was immediately destroyed. Nobody can open them. They make the decoy plausible.
+  \item[Filler] Objects of random bytes that open under no key. They make ``data I can't open'' unremarkable.
   \item[FrodoKEM, ML-KEM] Post-quantum key-encapsulation algorithms. vault uses both at once.
+  \item[Generation] One numbered run of \cmd{vault backup create}.
   \item[Key file] The small file holding your identity, encrypted under your passphrase (and decoy).
-  \item[Object] One encrypted piece of a file, 4\,MiB, or padded to a smaller power of two if it's the last piece.
+  \item[Mount] Showing the vault as an ordinary folder for a limited time.
+  \item[Object] One encrypted file in the vault folder: a chunk, a catalogue page, or filler. All look alike.
   \item[Post-quantum] Designed to stay secure against attackers with large quantum computers.
-  \item[Record] The encrypted catalogue entry for one file: its name, size, dates and the seed its objects' names come from.
+  \item[Recycle bin] Where \cmd{rm} puts things, for 30 days by default.
+  \item[Session] The life of one mount, from passphrase to lock.
+  \item[Snapshot] A named, read-only picture of everything one passphrase can see, at one moment.
   \item[Vault] The folder where your encrypted files live.
+  \item[Version] The earlier content of a file, kept when it's replaced.
 \end{description}
 
 % ======================================================================

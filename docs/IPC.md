@@ -15,7 +15,11 @@ clients are rejected; the worker creates it as the first instance (so a
 pipe of that name made by anyone else makes the mount fail) and always
 keeps a spare instance, so the name is never free for another process to
 take. Pipes have no read deadline: a client waits for the reply on a
-thread it abandons after the deadline.
+thread it abandons after the deadline, and the worker cancels a request
+that has not arrived in time (`CancelIoEx` from a timer thread). A reply
+fits the pipe's 32 KiB output buffer, and waiting for the client to read it
+before disconnecting happens on a thread of its own, so a client that
+never reads its reply holds up only that thread, not the worker's loop.
 
 Every connection is read on its own thread (with the deadline), and only
 a complete request reaches the worker's loop, so a slow client cannot

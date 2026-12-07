@@ -23,6 +23,17 @@ signs and publishes them to repo.dixon.cx, using the same build step.
 `build.sh --installers` runs `package.sh` once per Linux architecture in
 `TARGETS` (amd64, arm64, armv7 as `arm`, 386, riscv64; the desktop package
 for amd64 and arm64) and collects the packages in `dist/installers/`.
+Both remap the source tree's and cargo home's paths in the binaries, as
+`build.sh` does.
+
+`repo.sh` builds the commit the tag names (it prints it) from a clean
+export; it does not check who made the tag, and release tags are not
+signed. nfpm reads the RPM signing key from a file, so the private key is
+exported, readable by the user only, for the build and removed when the
+build ends. The Fedora and Arch container images that index the dnf and
+pacman repositories are pinned by digest in the script; the packages
+installed into the Fedora image (`createrepo_c`) are whatever Fedora
+serves that day.
 
 | Package | Contents | Depends | Recommends |
 |---|---|---|---|

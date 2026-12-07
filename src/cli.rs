@@ -88,8 +88,11 @@ pub const USAGE: &str = "Usage:
     vault devices remove NAME       forget an enrolled device
     vault doctor [--json] [--bundle FILE]  what this system protects, and
                                     a support bundle to inspect and save
-    vault init --format 3 [--chunk 256K|1M|4M] [--compress off|fast|balanced|maximum]
-                                    create a VAULT 3 vault (see below)
+    vault init [--chunk 256K|1M|4M] [--compress off|fast|balanced|maximum]
+               [--profile standard|hardened|maximum]
+                                    VAULT 3 (the default) with other settings
+    vault init --format 2           a VAULT 2 vault, which the Go version
+                                    also reads
 
 VAULT 3 (vault info shows a vault's format):
     vault info [--json]             format, vault ID and size (no key needed)
@@ -717,13 +720,6 @@ fn run(cmd: &str, args: &[String]) -> Result<i32> {
             agent::stop(&key);
             say!("key written to {}", key.display());
         }
-        "init" => {
-            want(0, 0)?;
-            let size = util::parse_size(ctx.flags.filler.as_deref().unwrap_or("0"), FILE_LIMIT)?;
-            let dir = ctx.vault_dir()?;
-            Store::init(&dir, size, ctx.pool()?)?;
-            say!("vault created at {}", dir.display());
-        }
         "add" | "migrate" => {
             want(1, 2)?;
             let dest = pos.get(1).map(|d| d.trim_matches('/').to_string()).unwrap_or_default();
@@ -735,7 +731,11 @@ fn run(cmd: &str, args: &[String]) -> Result<i32> {
                 let limits = ctx.net_limits(false)?;
                 let (s, _lock) = ctx.open(true)?;
                 let mut cat = s.catalogue()?;
-                crate::net::add_url(&s, &mut cat, &pos[0], &dest, &limits, &mut report("added"))?;
+                // As for a file, a name already stored is replaced: unless
+                // a redirect chose that name, which nobody asked for.
+                let yes = ctx.flags.yes;
+                let mut replace = |n: &VaultName, redirected: bool| !redirected || yes || confirm_overwrite(&[n.to_string()]);
+                crate::net::add_url(&s, &mut cat, &pos[0], &dest, &limits, &mut replace, &mut report("added"))?;
                 return Ok(0);
             }
             let (s, _lock) = ctx.open(true)?;
@@ -1624,7 +1624,7 @@ fn confirm(intro: &str, names: &[String], question: &str) -> bool {
             say!("    … and {} more", names.len() - i);
             break;
         }
-        say!("    {n}");
+        say!("    {}", util::printable(n));
     }
     match term::confirm(question) {
         Ok(b) => b,

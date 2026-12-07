@@ -21,7 +21,10 @@ and the key are skipped. A stored name that already exists is replaced.
 .PP
 An \fBhttp://\fR or \fBhttps://\fR \fIURL\fR is downloaded with a Chrome user
 agent and stored under the last element of its final (post-redirect) path, or
-the host name if there is none. Only a 200 response is accepted. Certificates
+the host name if there is none. If a redirect chose a name that is already
+stored, the command asks before replacing it (\fB\-\-yes\fR answers yes); in
+a VAULT 3 vault it asks about any name already stored, as it does for a
+file. If the answer is no, nothing is stored and the command fails. Only a 200 response is accepted. Certificates
 are always verified; at most 10 redirects are followed, to http or https
 only. The download is staged in a private temporary file (it must be
 complete before it can be stored), which is removed afterwards whatever
@@ -57,6 +60,14 @@ vault add report.pdf work/2026
 vault add ./photos
 vault add https://example.com/paper.pdf papers
 .fi
+.SH VAULT 3
+In a VAULT 3 vault (the default)
+.B add FILE FOLDER
+always stores the file inside FOLDER, creating it if needed; a stored file
+named FOLDER is refused. A name already stored is replaced only after the
+question "overwrite N file(s)?" is answered yes, or with
+.BR \-\-yes ;
+the earlier content is kept as a version.
 .SH SEE ALSO
 .BR vault (1),
 .BR vault\-migrate (1),

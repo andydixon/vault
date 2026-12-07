@@ -4,11 +4,11 @@
 ; asInvoker). It installs no driver, service or scheduled task, opens no
 ; port and changes no system setting.
 ;
-; WinFsp, the filesystem driver a Windows mount will need, is detected (the
+; WinFsp, the filesystem driver a Windows mount needs, is detected (the
 ; registry value HKLM\SOFTWARE\WOW6432Node\WinFsp InstallDir and the DLL for
 ; this architecture) and its state explained; it is never installed from
-; here. Mounting is not built for Windows yet (docs/PLATFORM_SUPPORT.md), so
-; the command line and Vault Desktop work without it.
+; here. Mounting is built for Windows but untested (docs/PLATFORM_SUPPORT.md);
+; everything else in the command line and Vault Desktop works without WinFsp.
 ;
 ; build.sh --installers runs this with iscc and these definitions:
 ;   iscc /DAppVersion=0.6.1 /DArch=amd64 /DSrcCli=dist\cli\windows-amd64
@@ -124,9 +124,10 @@ begin
     'Mounting and WinFsp', 'What Vault needs to mount a vault as a drive',
     'Read this, then click Next.',
     WinFspStatus() + #13#10#13#10 +
-    'Vault Desktop and the vault command line work without WinFsp. Mounting a vault as a drive is not ' +
-    'available on Windows in this version; when it is, it will need WinFsp, a filesystem driver that you ' +
-    'install yourself, with administrator approval, from its official site:' + #13#10 + WinFspUrl + #13#10#13#10 +
+    'Mounting a vault as a drive needs WinFsp, a filesystem driver that you install yourself, with ' +
+    'administrator approval, from its official site:' + #13#10 + WinFspUrl + #13#10#13#10 +
+    'Everything else in Vault Desktop and the vault command line works without WinFsp. Mounting on ' +
+    'Windows has not been tested.' + #13#10#13#10 +
     'This installer never installs drivers or services and does not need administrator rights. ' +
     'It installs for your account only. The command line program is vault.exe in the installation ' +
     'folder; add that folder to your PATH to use it from any terminal.');

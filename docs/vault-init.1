@@ -13,11 +13,17 @@ vault-init \- create an empty vault
 .IR SIZE ]
 .RB [ \-\-compress
 .IR LEVEL ]
+.RB [ \-\-profile
+.IR NAME ]
 .SH DESCRIPTION
-Creates the vault directory, with \fBrecords/\fR and \fBobjects/\fR each
-sharded into 256 subdirectories. It writes at least \fISIZE\fR bytes of
-unreadable filler so that real files cannot be told apart from it by anyone
-lacking the right passphrase. Filler is always written, even when \fISIZE\fR is 0.
+Creates the vault directory as a VAULT 3 vault: one opaque \fBobjects/\fR
+directory holding directories, snapshots, history and the recycle bin.
+It writes at least \fISIZE\fR bytes of unreadable filler so that real files
+cannot be told apart from it by anyone lacking the right passphrase. Filler
+is always written, even when \fISIZE\fR is 0.
+.PP
+With \fB\-\-format 2\fR it creates a VAULT 2 vault instead, with
+\fBrecords/\fR and \fBobjects/\fR each sharded into 256 subdirectories.
 .SH OPTIONS
 .TP
 .BI \-\-vault " DIR"
@@ -28,15 +34,18 @@ Minimum filler, in bytes, with an optional K, M, G or T suffix (powers of
 1024), e.g. 500M or 2G. Default: 0.
 .TP
 .BR \-\-format " 2|3"
-The on-disk format. Default 2, which the Go version also reads. 3 creates
-a VAULT 3 vault (one opaque objects/ directory; directories, snapshots,
-history and the recycle bin); old programs refuse it.
+The on-disk format. Default 3; old programs, the Go version among them,
+refuse a VAULT 3 vault. 2 creates a VAULT 2 vault, which the Go version
+also reads; the options below are refused with it.
 .TP
 .BI \-\-chunk " SIZE"
 VAULT 3: chunk size, 256K, 1M (default) or 4M.
 .TP
 .BI \-\-compress " LEVEL"
 VAULT 3: off, fast, balanced (default) or maximum.
+.TP
+.BI \-\-profile " NAME"
+VAULT 3: the starting settings, standard (default), hardened or maximum.
 .SH SEE ALSO
 .BR vault (1),
 .BR vault\-genkey (1),

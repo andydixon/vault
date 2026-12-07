@@ -12,6 +12,8 @@ pub mod fuse3;
 pub mod ipc;
 pub mod lock;
 pub mod memory;
+#[cfg(all(feature = "mount", target_os = "macos"))]
+pub mod mnttab;
 #[cfg(feature = "mount")]
 pub mod power;
 pub mod term;

@@ -29,6 +29,12 @@ The crawl is single threaded: one request at a time, in breadth-first order.
 It follows only links on the same host (and port) as
 .IR URL ,
 and only redirects to that host; a redirect elsewhere skips the page.
+A crawl that starts at an
+.B https://
+address stays on https: links to
+.B http://
+addresses are left as they are and not fetched, and a redirect to one
+skips the page.
 Requests are sent with a Chrome user agent string, and certificates are
 always verified.
 .PP

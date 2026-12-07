@@ -158,11 +158,15 @@ buffers and a required device.
 .TP
 .BI \-\-idle\-source " filesystem|system|desktop"
 What counts as use for \-\-idle\-timeout: requests to the mount (the
-default), the login session's idle hint, or only Vault Desktop.
+default), the login session's idle hint, or only Vault Desktop. Only a
+graphical session has an idle hint: on a text console or over ssh
+\fBsystem\fR is reported unsupported and the mount locks when the timeout
+has passed since it was mounted.
 .TP
 .B \-\-lock\-on\-screen\-lock=true|false
 Require (true) or turn off (false) locking when the screen locks or the
-login session is switched. By default it is used where available.
+login session is switched. By default it is used where available. While
+the screen is already locked the mount is refused.
 .TP
 .BI \-\-require\-device " NAME"
 Lock at once when the registered USB device NAME is removed (see
@@ -207,6 +211,12 @@ stays readable to it. The key is locked in the helper's memory; plaintext
 buffers are locked when the locked-memory limit allows (\fBvault doctor\fR
 says whether it does). Anything running as you can read the mount while it
 is mounted.
+.PP
+A writable mount needs a filesystem under the vault that can publish a file
+without ever replacing one (an atomic no-replace rename, or hard links).
+exFAT and FAT volumes on macOS have neither; a vault there is refused for
+writing before the passphrase is used, and can be mounted with
+.BR \-\-read\-only .
 .SH SECURITY KEYS
 With
 .B \-\-require\-device
@@ -227,6 +237,10 @@ built-in kernel protocol client.
 .TP
 .B VAULT_LIBFUSE
 The FUSE library file to load instead of the usual ones.
+.SH VAULT 3
+In a VAULT 3 vault (the default) folder changes are stored at once and a
+file's data when its last handle closes or on fsync; a rename is atomic. A
+deleted file goes to the recycle bin when the bin is enabled.
 .SH SEE ALSO
 .BR vault (1),
 .BR vault\-unlock (1),
