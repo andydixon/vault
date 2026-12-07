@@ -417,6 +417,9 @@ mod tests {
         std::fs::write(i.join("0003:1050:0407.0001/report_descriptor"), [0x06, 0xd0, 0xf1, 0x09, 0x01]).unwrap();
     }
 
+    // Interface directories are named `PORT:CONFIG.INTERFACE`, which is not
+    // a file name Windows accepts; the sysfs reader is Linux's.
+    #[cfg(not(windows))]
     #[test]
     fn enumerates_and_identifies() {
         let t = TempDir::new("usb");
