@@ -25,8 +25,9 @@ Twenty-five findings were fixed in nine commits on branch `review/20261206-harde
 In a follow-up on 2026-12-07 three of the open findings were addressed in two further commits: the
 mount worker not noticing an external unmount (O-01), and `lock --all` and the desktop's "Lock all"
 able to skip a mount and still report success (O-02, O-04). O-01 has a test that only runs on Linux
-and has not been run. Eighteen findings remain open (section 6). The most important are desktop
-operations hanging invisibly on a mounted vault (O-03) and CI never building the desktop crate (O-12).
+and has not been run. Desktop operations hanging invisibly on a mounted vault (O-03) were fixed the same
+day. Seventeen findings remain open (section 6). The most important is CI never building the desktop
+crate (O-12).
 
 Residual risk is concentrated in code that could not be exercised here: real FUSE mounts (the macOS
 mount test fails in this environment before and after the changes; Linux was not available), all
@@ -123,7 +124,7 @@ reproduced or proved by a test; high = full path read; medium = plausible, not e
 | F-25 | documentation | n/a | P3 | high | `docs/` | fixed `ba6730e` |
 | O-01 | mount lifecycle | Medium | P1 | high | `src/mount.rs` | changed `9183d22`, not verified (needs Linux) |
 | O-02 | lock reliability | Medium | P1 | high | `src/mount.rs`, `src/cli.rs` | fixed `9183d22` |
-| O-03 | desktop UX | n/a | P1 | high | `desktop/src/data.rs` | open |
+| O-03 | desktop UX | n/a | P1 | high | `desktop/src/data.rs`, `src/platform/lock.rs` | fixed `317dd81` |
 | O-04 | desktop lock feedback | Medium | P1 | high | `desktop/src/main.rs` | fixed `ffd0466` (one part kept, see text) |
 | O-05 | denial of service | Low | P2 | high | `src/absorb.rs` | open |
 | O-06 | monitors fail open | Low–Medium | P2 | high / medium | `src/sentinel/` | open |
@@ -311,6 +312,14 @@ lock; a writable mount holds it exclusively. The operation shows "Working…" wi
 in memory, cannot be stopped, and runs after the mount ends, when the list has been cleared. Fix: try
 the lock without blocking and say "the vault is mounted read/write; lock it first".
 
+*Follow-up, 2026-12-07 (`317dd81`): fixed.* New `platform::lock::try_lock_vault` never waits; the desktop
+uses it at every lock site and reports "The vault is in use: it is mounted for writing, or another
+vault program is changing it…". The command line still waits, as before. Recovery in the desktop used
+to carry on without a lock when it could not get one; it now refuses a vault in use and goes without a
+lock only where none can be taken. Verified by `a_vault_in_use_elsewhere_is_refused_at_once`, which
+holds the lock from a second process; not checked against a real mount or in the GUI. Consequence: a
+desktop operation started while a command-line `vault` command runs is refused rather than queued.
+
 **O-04 Desktop "Lock all" can skip mounts and report success; task handling.** `main.rs:488-493`
 iterates `mount::list()`, which drops unresponsive helpers and swallows errors; the banner still says
 "Lock requested for all vaults." Emergency lock and Lock all also replace an in-flight task
@@ -471,6 +480,8 @@ gave add 0.44 – 0.51 s both ways and get 0.19 – 0.29 s both ways.
 - Follow-up, 2026-12-07 (`9183d22`, `ffd0466`; O-01, O-02, O-04): format and lint clean; the same test
   command gives 212 passed, 0 failed, 2 ignored (library 179). `tests/mount.rs` is Linux-only and was
   not compiled here. No release build or measurement was repeated.
+- Follow-up, 2026-12-07 (`317dd81`; O-03): format and lint clean; 214 passed, 0 failed, 2 ignored
+  (desktop 8).
 - `cargo build --release --locked`: ok. The earlier reproductions re-run against it all give the new
   behaviour; a 256 MiB add/get round trip compares equal; `vault verify` reports ok.
 - `cargo test --locked --test mount_macos -- --ignored`: **fails** with "macOS did not attach the
@@ -495,7 +506,7 @@ In priority order:
 2. **O-01**: changed on 2026-12-07 but unverified; `cargo test --locked --test mount` on Linux decides
    it. O-02 and O-04 are fixed (see their follow-up notes), short of a run against a real mount and
    the GUI.
-3. **O-03**: non-blocking lock with a clear message in the desktop app.
+3. **O-03**: fixed on 2026-12-07 (see its follow-up note).
 4. **O-12**: add `--workspace` to CI so the desktop crate is built and tested on every platform, then
    the release-chain items.
 5. **O-18**: run `cargo deny --locked check`.
