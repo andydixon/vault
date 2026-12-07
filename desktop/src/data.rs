@@ -77,6 +77,12 @@ pub struct Data {
     recovery_dir: String,
     upgrade_dir: String,
     ops: Vec<Op>,
+    /// Reclaim space was chosen and waits for Confirm or Cancel.
+    confirm_gc: bool,
+    /// This frame only: Enter was pressed in one of the page's fields, and
+    /// the page was just opened (its first field takes the focus).
+    enter: bool,
+    focus: bool,
 }
 
 impl Default for Data {
@@ -95,6 +101,9 @@ impl Default for Data {
             recovery_dir: String::new(),
             upgrade_dir: String::new(),
             ops: Vec::new(),
+            confirm_gc: false,
+            enter: false,
+            focus: false,
         }
     }
 }
@@ -204,8 +213,14 @@ impl Data {
         self.pass.zeroize();
     }
 
+    /// Forgets a confirmation that was asked for and not answered.
+    pub fn cancel_confirmation(&mut self) {
+        self.confirm_gc = false;
+    }
+
     /// Remove running work from the view and request a stop where supported.
     pub fn clear(&mut self) {
+        self.cancel_confirmation();
         for op in self.ops.drain(..) {
             op.cancel.store(true, Ordering::Relaxed);
         }
@@ -268,12 +283,17 @@ impl Data {
         self.ops.insert(0, op);
     }
 
-    pub fn page(&mut self, ui: &mut egui::Ui, page: Page, dir: &str, key: &str) -> bool {
+    /// One data page. `focus` gives its first field the keyboard focus;
+    /// Enter in any of its fields starts the page's primary action. True
+    /// when an operation was started.
+    pub fn page(&mut self, ui: &mut egui::Ui, page: Page, dir: &str, key: &str, focus: bool) -> bool {
         theme::section_label(ui, "Vault folder");
         ui.label(theme::muted(ui, dir));
         ui.add_space(theme::SP[0]);
+        (self.enter, self.focus) = (false, focus);
         if page != Page::Backups {
-            theme::field(ui, "Passphrase", &mut self.pass, true, "");
+            let pass = theme::field(ui, "Passphrase", &mut self.pass, true, "");
+            self.entered(ui, &pass);
             ui.label(theme::muted(ui, "Enter the passphrase for each operation.").small());
             ui.add_space(theme::SP[1]);
         }
@@ -293,6 +313,14 @@ impl Data {
         }
     }
 
+    /// Notes Enter in a field of the page, and focuses the page's first.
+    fn entered(&mut self, ui: &egui::Ui, field: &egui::Response) {
+        self.enter |= theme::submitted(ui, field);
+        if std::mem::take(&mut self.focus) {
+            field.request_focus();
+        }
+    }
+
     fn history_view(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         theme::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -304,12 +332,15 @@ impl Data {
             let keyed = !self.pass.is_empty();
             match self.history_tab {
                 HistoryTab::Versions => {
-                    theme::field(ui, "File path", &mut self.path, false, "e.g. Documents/report.pdf");
-                    theme::field(ui, "Version number", &mut self.version, false, "Required when restoring");
+                    let path = theme::field(ui, "File path", &mut self.path, false, "e.g. Documents/report.pdf");
+                    self.entered(ui, &path);
+                    let number = theme::field(ui, "Version number", &mut self.version, false, "Required when restoring");
+                    self.entered(ui, &number);
                     let has_path = !self.path.trim().is_empty();
                     let version = self.version.trim().parse::<u64>().ok();
                     ui.horizontal_wrapped(|ui| {
-                        if ui.add_enabled(keyed && has_path, theme::primary(ui, "Show versions")).clicked() {
+                        let ready = keyed && has_path;
+                        if (ui.add_enabled(ready, theme::primary(ui, "Show versions")).clicked() || self.enter) && ready {
                             let path = self.path.clone();
                             return Some(Action::new("File versions", move |j| history(j, &path)));
                         }
@@ -325,10 +356,11 @@ impl Data {
                     .inner
                 }
                 HistoryTab::Deleted => {
-                    theme::field(ui, "Item number", &mut self.item, false, "Required when restoring");
+                    let item = theme::field(ui, "Item number", &mut self.item, false, "Required when restoring");
+                    self.entered(ui, &item);
                     let number = self.item.trim().parse::<u64>().ok();
                     ui.horizontal_wrapped(|ui| {
-                        if ui.add_enabled(keyed, theme::primary(ui, "Show deleted files")).clicked() {
+                        if (ui.add_enabled(keyed, theme::primary(ui, "Show deleted files")).clicked() || self.enter) && keyed {
                             return Some(Action::new("Recycle bin", bin));
                         }
                         if ui
@@ -342,17 +374,19 @@ impl Data {
                     .inner
                 }
                 HistoryTab::Snapshots => {
-                    theme::field(ui, "Snapshot name", &mut self.name, false, "Required when creating or restoring");
-                    theme::field(
+                    let name = theme::field(ui, "Snapshot name", &mut self.name, false, "Required when creating or restoring");
+                    self.entered(ui, &name);
+                    let path = theme::field(
                         ui,
                         "Path to restore",
                         &mut self.snapshot_path,
                         false,
                         "Leave empty for the whole snapshot",
                     );
+                    self.entered(ui, &path);
                     let named = !self.name.trim().is_empty();
                     ui.horizontal_wrapped(|ui| {
-                        if ui.add_enabled(keyed, theme::primary(ui, "List snapshots")).clicked() {
+                        if (ui.add_enabled(keyed, theme::primary(ui, "List snapshots")).clicked() || self.enter) && keyed {
                             return Some(Action::new("Snapshots", snapshots));
                         }
                         if ui.add_enabled(keyed && named, egui::Button::new("Take snapshot")).clicked() {
@@ -377,7 +411,7 @@ impl Data {
             ui.label(RichText::new("Integrity check").heading());
             ui.label(theme::muted(ui, "Check encrypted file contents and metadata for damage."));
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(keyed, theme::primary(ui, "Check integrity")).clicked() {
+                if (ui.add_enabled(keyed, theme::primary(ui, "Check integrity")).clicked() || self.enter) && keyed {
                     return Some(Action::new("Integrity check", |j| scrub(j, false)).stoppable());
                 }
                 if ui.add_enabled(keyed, egui::Button::new("Check metadata only")).clicked() {
@@ -403,9 +437,16 @@ impl Data {
                         ui,
                         "Removes this key’s unreferenced data and expires eligible recycle bin items and old versions.",
                     ));
-                    ui.add_enabled(keyed, theme::danger(ui, "Reclaim space"))
-                        .clicked()
-                        .then(|| Action::new("Reclaim space", gc).stoppable())
+                    if !self.confirm_gc {
+                        // Asked about first: what it removes cannot be brought back.
+                        self.confirm_gc = ui.add_enabled(keyed, theme::danger(ui, "Reclaim space")).clicked();
+                        return None;
+                    }
+                    let question =
+                        "Permanently remove unreferenced data, expired recycle bin items and expired old versions? This cannot be undone.";
+                    let answer = theme::confirm(ui, question, keyed)?;
+                    self.confirm_gc = false;
+                    answer.then(|| Action::new("Reclaim space", gc).stoppable())
                 })
                 .body_returned
                 .flatten()
@@ -418,12 +459,13 @@ impl Data {
             ui.label(RichText::new("Encrypted backups").heading());
             ui.label(theme::muted(
                 ui,
-                "Copy the encrypted vault to another folder. Works with Vault 2 and Vault 3 without a passphrase.",
+                "Copy the encrypted vault to another folder. Works with VAULT 2 and VAULT 3 without a passphrase.",
             ));
-            theme::field(ui, "Backup folder", &mut self.backup_dir, false, "");
+            let folder = theme::field(ui, "Backup folder", &mut self.backup_dir, false, "");
+            self.entered(ui, &folder);
             let ready = !self.backup_dir.trim().is_empty();
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(ready, theme::primary(ui, "Back up now")).clicked() {
+                if (ui.add_enabled(ready, theme::primary(ui, "Back up now")).clicked() || self.enter) && ready {
                     let dir = self.backup_dir.clone();
                     return Some(Action::new("Backup", move |j| backup(j, &dir)).keyless());
                 }
@@ -446,18 +488,19 @@ impl Data {
             ui.label(RichText::new("Lifeboat").heading());
             ui.label(theme::muted(
                 ui,
-                "Scan the configured Vault 3 folder in read-only mode. Recovered files go into a new encrypted vault.",
+                "Scan the configured VAULT 3 folder in read-only mode. Recovered files go into a new encrypted vault.",
             ));
-            theme::field(
+            let folder = theme::field(
                 ui,
                 "Recovery folder",
                 &mut self.recovery_dir,
                 false,
                 "Required when recovering files",
             );
+            self.entered(ui, &folder);
             let keyed = !self.pass.is_empty();
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(keyed, theme::primary(ui, "Scan vault")).clicked() {
+                if (ui.add_enabled(keyed, theme::primary(ui, "Scan vault")).clicked() || self.enter) && keyed {
                     return Some(Action::new("Recovery scan", |j| recover(j, None)));
                 }
                 if ui
@@ -475,12 +518,13 @@ impl Data {
 
     fn upgrade_view(&mut self, ui: &mut egui::Ui) -> Option<Action> {
         theme::card(ui, |ui| {
-            ui.label(RichText::new("Upgrade to Vault 3").heading());
+            ui.label(RichText::new("Upgrade to VAULT 3").heading());
             ui.label(theme::muted(
                 ui,
-                "The original Vault 2 folder is retained. If you use another passphrase, run step 2 with it as well.",
+                "The original VAULT 2 folder is retained. If you use another passphrase, run step 2 with it as well.",
             ));
-            theme::field(ui, "New vault folder", &mut self.upgrade_dir, false, "");
+            let folder = theme::field(ui, "New vault folder", &mut self.upgrade_dir, false, "");
+            self.entered(ui, &folder);
             ui.add_space(theme::SP[0]);
             let ready = !self.pass.is_empty() && !self.upgrade_dir.trim().is_empty();
             ui.horizontal_wrapped(|ui| {
@@ -494,7 +538,8 @@ impl Data {
                     } else {
                         egui::Button::new(caption)
                     };
-                    if ui.add_enabled(ready, button).clicked() {
+                    // Enter starts the first step only, which changes nothing.
+                    if (ui.add_enabled(ready, button).clicked() || (step == 0 && self.enter)) && ready {
                         let dir = self.upgrade_dir.clone();
                         let action = Action::new(label, move |j| upgrade_step(j, &dir, step as u8));
                         return Some(if step == 1 { action.stoppable() } else { action });
@@ -709,7 +754,7 @@ fn gc(j: &mut Job) -> R {
     })
     .map_err(s)?;
     Ok(format!(
-        "Removed {} object(s), {}; {} item(s) expired from the bin, {} old version(s). {} object(s) that are not this key's were left untouched.{}",
+        "Removed {} object(s), {}; {} item(s) expired from the recycle bin, {} old version(s). {} object(s) that are not this key's were left untouched.{}",
         r.removed.objects,
         human_size(r.removed.bytes),
         r.expired_trash,
@@ -936,6 +981,93 @@ mod tests {
         assert!(cancel.load(Ordering::Relaxed));
         assert!(data.path.is_empty());
         assert!(data.ops.is_empty());
+    }
+
+    /// One frame of a data page without a window; true when it started an
+    /// operation.
+    fn frame(ctx: &egui::Context, data: &mut Data, page: Page, focus: bool, events: Vec<egui::Event>) -> bool {
+        let input = egui::RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut started = false;
+        ctx.run_ui(input, |ui| {
+            started |= data.page(ui, page, "/nonexistent/vault", "/nonexistent/key", focus)
+        })
+        .drop_without_applying_deltas();
+        started
+    }
+
+    fn enter() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// A page's first field has the keyboard when the page opens, and
+    /// Enter in a field starts the primary action, but only once the form
+    /// is complete.
+    #[test]
+    fn first_field_is_focused_and_enter_starts_the_primary_action() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut data = Data::default();
+        assert!(!frame(&ctx, &mut data, Page::History, true, vec![]));
+        // Typed without clicking anywhere: it lands in the passphrase.
+        assert!(!frame(&ctx, &mut data, Page::History, false, vec![egui::Event::Text("pw".into())]));
+        assert_eq!(data.pass.as_str(), "pw");
+        // File versions needs a path too: Enter does nothing yet.
+        assert!(!frame(&ctx, &mut data, Page::History, false, vec![enter()]));
+        assert!(data.ops.is_empty());
+        assert_eq!(data.pass.as_str(), "pw");
+        // The recycle bin's primary action needs the passphrase only.
+        data.history_tab = HistoryTab::Deleted;
+        assert!(!frame(&ctx, &mut data, Page::History, true, vec![]));
+        assert!(frame(&ctx, &mut data, Page::History, false, vec![enter()]));
+        assert_eq!(data.ops.len(), 1);
+        assert_eq!(data.ops[0].name, "Recycle bin");
+        assert!(data.pass.is_empty(), "the passphrase field is cleared at once");
+        // Without a passphrase Enter starts nothing.
+        assert!(!frame(&ctx, &mut data, Page::History, true, vec![]));
+        assert!(!frame(&ctx, &mut data, Page::History, false, vec![enter()]));
+        assert_eq!(data.ops.len(), 1);
+        // Backups has no passphrase: its folder is the first field.
+        assert!(!frame(&ctx, &mut data, Page::Backups, true, vec![]));
+        assert!(!frame(&ctx, &mut data, Page::Backups, false, vec![egui::Event::Text("b".into())]));
+        assert_eq!(data.backup_dir, "b");
+    }
+
+    /// Every data page lays out in both themes, with a confirmation open.
+    #[test]
+    fn pages_lay_out_without_a_window() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        for mode in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(mode);
+            let mut data = Data {
+                confirm_gc: true,
+                ..Default::default()
+            };
+            for tab in [HistoryTab::Versions, HistoryTab::Deleted, HistoryTab::Snapshots] {
+                data.history_tab = tab;
+                assert!(!frame(&ctx, &mut data, Page::History, true, vec![]));
+            }
+            for page in [Page::Storage, Page::Backups, Page::Recovery, Page::Upgrade] {
+                for _ in 0..2 {
+                    assert!(!frame(&ctx, &mut data, page, true, vec![]));
+                }
+            }
+            ctx.run_ui(egui::RawInput::default(), |ui| data.operations(ui))
+                .drop_without_applying_deltas();
+            // Leaving the page or locking forgets an unanswered confirmation.
+            assert!(data.confirm_gc);
+            data.clear();
+            assert!(!data.confirm_gc);
+        }
     }
 
     /// Stands in for a mount worker: run as a child by the test below, it

@@ -17,8 +17,9 @@
 #                       .dmg and .pkg are notarised and stapled (needs both
 #                       identities)
 #
-# macFUSE is not bundled (its licence and kernel extension are the user's
-# choice; see docs/PACKAGING.md), and mounting is not built for macOS yet.
+# Neither macFUSE nor FUSE-T is bundled (the licence, and macFUSE's kernel
+# extension, are the user's choice; see docs/PACKAGING.md). Mounting needs
+# one of them; it is built for macOS but untested there.
 #
 # UNVERIFIED: written and syntax-checked on Linux; it has not been run on a
 # Mac. See docs/PACKAGING.md.
@@ -68,9 +69,10 @@ Vault $version
 Drag Vault.app to Applications. The command line program, vault, can be
 copied to a folder on your PATH (for example /usr/local/bin).
 
-Mounting a vault is not available on macOS in this version. When it is, it
-will need macFUSE (https://macfuse.github.io/) or FSKit, which you install
-yourself; Vault does not bundle either.
+Mounting a vault needs macFUSE (https://macfuse.github.io/) or FUSE-T
+(https://www.fuse-t.org/), which you install yourself; Vault does not
+bundle either. Everything else works without them. Mounting on macOS has
+not been tested.
 EOF
 
 notarise() {

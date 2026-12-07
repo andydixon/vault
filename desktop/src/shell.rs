@@ -49,7 +49,12 @@ impl Settings {
     }
 
     pub fn save(&self) -> Result<(), String> {
-        let p = Self::path().ok_or("no home directory")?;
+        self.save_to(&Self::path().ok_or("no home directory")?)
+    }
+
+    /// Writes the file with mode 0600 whatever the umask: it names the
+    /// vault folder, the key file and the mount point.
+    fn save_to(&self, p: &std::path::Path) -> Result<(), String> {
         let dir = p.parent().ok_or("no settings directory")?;
         vault::platform::fs::create_private_dir_all(dir).map_err(|e| e.to_string())?;
         let v = serde_json::json!({
@@ -57,10 +62,23 @@ impl Settings {
             "profile": self.profile, "notifications": self.notifications, "discreet": self.discreet,
         });
         let tmp = p.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&v).expect("json")).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+        // Created anew, so a leftover from an interrupted save (or a link
+        // put in its place) is replaced, never written through.
+        let _ = std::fs::remove_file(&tmp);
+        let mut f = vault::platform::fs::create_new_private(&tmp).map_err(|e| e.to_string())?;
+        std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(&v).expect("json")).map_err(|e| e.to_string())?;
+        drop(f);
+        std::fs::rename(&tmp, p).map_err(|e| e.to_string())
     }
 }
+
+/// The tray menu's wording, the same on every platform.
+#[cfg_attr(not(any(target_os = "linux", windows, target_os = "macos")), allow(dead_code))]
+pub const OPEN_LABEL: &str = "Open Vault";
+#[cfg_attr(not(any(target_os = "linux", windows, target_os = "macos")), allow(dead_code))]
+pub const LOCK_ALL_LABEL: &str = "Lock all";
+#[cfg_attr(not(any(target_os = "linux", windows, target_os = "macos")), allow(dead_code))]
+pub const QUIT_LABEL: &str = "Quit";
 
 /// What the tray asks the application to do.
 #[derive(Clone, Debug, PartialEq)]
@@ -199,7 +217,7 @@ pub mod tray {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let any = !st.mounts.is_empty();
             let mut v = vec![
-                (OPEN, props(&[("label", Value::from("Open Vault"))])),
+                (OPEN, props(&[("label", Value::from(super::OPEN_LABEL))])),
                 (SEP1, props(&[("type", Value::from("separator"))])),
             ];
             for (n, (_, label)) in st.mounts.iter().enumerate() {
@@ -207,10 +225,10 @@ pub mod tray {
             }
             v.push((
                 LOCK_ALL,
-                props(&[("label", Value::from("Lock all now")), ("enabled", Value::from(any))]),
+                props(&[("label", Value::from(super::LOCK_ALL_LABEL)), ("enabled", Value::from(any))]),
             ));
             v.push((SEP2, props(&[("type", Value::from("separator"))])));
-            v.push((QUIT, props(&[("label", Value::from("Quit (mounts stay)"))])));
+            v.push((QUIT, props(&[("label", Value::from(super::QUIT_LABEL))])));
             v
         }
 
@@ -506,6 +524,47 @@ pub fn events(before: &[(PathBuf, Option<u64>)], after: &[(PathBuf, Option<u64>)
 mod tests {
     use super::*;
 
+    /// desktop.json and devices.json are owner-only whatever the umask,
+    /// also when they replace a file or a leftover that was not.
+    #[cfg(unix)]
+    #[test]
+    fn settings_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        use vault::sentinel::usb;
+        let d = std::env::temp_dir().join(format!("vault-desktop-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (desktop, devices) = (d.join("vault").join("desktop.json"), d.join("vault").join("devices.json"));
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let settings = Settings {
+            vault_dir: "/v".into(),
+            key: "/k".into(),
+            mountpoint: "/m".into(),
+            profile: "standard".into(),
+            notifications: true,
+            discreet: true,
+        };
+        let entry = usb::Enrolled {
+            name: "key".into(),
+            id: "usb:1050:0407:1".into(),
+            description: "a key".into(),
+        };
+        for round in 0..2 {
+            settings.save_to(&desktop).unwrap();
+            usb::save(&devices, std::slice::from_ref(&entry)).unwrap();
+            for p in [&desktop, &devices] {
+                assert_eq!(mode(p), 0o600, "{} (round {round})", p.display());
+                assert!(!p.with_extension("json.tmp").exists());
+                // Next round: an older, readable file and a stale leftover.
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o644)).unwrap();
+                std::fs::write(p.with_extension("json.tmp"), b"stale").unwrap();
+            }
+        }
+        assert_eq!(usb::load(&devices).unwrap().len(), 1);
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&desktop).unwrap()).unwrap();
+        assert_eq!(saved["key"], "/k");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn notification_events_are_neutral_when_discreet() {
         let a = PathBuf::from("/home/a/Secret Project");
@@ -609,7 +668,7 @@ mod tests {
             (rev, kids)
         };
         let (rev0, items) = labels(&m);
-        assert!(items.iter().any(|(_, l)| l == "Open Vault") && items.iter().any(|(_, l)| l == "Lock all now"));
+        assert!(items.iter().any(|(_, l)| l == "Open Vault") && items.iter().any(|(_, l)| l == "Lock all"));
         let mut updates = m.receive_signal("LayoutUpdated").unwrap();
         t.set_mounts(vec![(PathBuf::from("/home/a/Private"), "Private".into())]);
         assert!(updates.next().is_some(), "LayoutUpdated");
@@ -618,7 +677,7 @@ mod tests {
         let (id, _) = items.iter().find(|(_, l)| l == "Lock Private").expect("mount item").clone();
         m.call_method("Event", &(id, "clicked", zbus::zvariant::Value::from(0i32), 0u32))
             .unwrap();
-        let quit = items.iter().find(|(_, l)| l.starts_with("Quit")).unwrap().0;
+        let quit = items.iter().find(|(_, l)| l == "Quit").unwrap().0;
         m.call_method("Event", &(quit, "clicked", zbus::zvariant::Value::from(0i32), 0u32))
             .unwrap();
         assert_eq!(

@@ -400,12 +400,12 @@ fn create_vault(dir: &Path, key: &Path, pass: Zeroizing<String>, decoy: Zeroizin
     drop((pass, decoy));
     vault::v3::init(dir, 0).map_err(|e| {
         format!(
-            "Could not initialise the Vault 3 folder. The key file was created at {}. {e}",
+            "Could not initialise the VAULT 3 folder. The key file was created at {}. {e}",
             key.display()
         )
     })?;
     Ok(format!(
-        "Created a Vault 3 vault at {} with its key at {}. Keep the key file off the storage that holds the vault.",
+        "Created a VAULT 3 vault at {} with its key at {}. Keep the key file off the storage that holds the vault.",
         dir.display(),
         key.display()
     ))
@@ -453,7 +453,7 @@ impl Page {
             Self::Storage => "Inspect disk usage and check the integrity of vault data.",
             Self::Backups => "Create and verify encrypted copies of your vault.",
             Self::Recovery => "Scan a damaged vault with Lifeboat.",
-            Self::Upgrade => "Move to Vault 3 while keeping the original vault.",
+            Self::Upgrade => "Move to VAULT 3 while keeping the original vault.",
             Self::Operations => "Follow progress and review results.",
             Self::Devices => "Register a hardware tether for your sessions.",
             Self::Diagnostics => "Check the protections available on this computer.",
@@ -477,12 +477,24 @@ type TrayHandle = Arc<tray::Tray>;
 #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 type TrayHandle = ();
 
-/// Set by the tray's Quit: the next close request ends the process
+/// Set by the tray's Quit, on the tray's thread: the UI thread decides,
+/// since operations may be running.
+static QUIT_ASKED: AtomicBool = AtomicBool::new(false);
+/// Set once quitting is decided: the next close request ends the process
 /// instead of hiding the window.
 static QUITTING: AtomicBool = AtomicBool::new(false);
 /// Set by the tray's Open: the window (and on macOS the Dock icon) comes
 /// back on the next logic pass, on the UI thread.
 static SHOW: AtomicBool = AtomicBool::new(false);
+
+/// What Quit says instead of quitting while `running` operations would
+/// be ended by it; `again` is how to insist.
+fn quit_warning(running: usize, again: &str) -> String {
+    match running {
+        1 => format!("1 operation is still running, and quitting ends it. {again} to quit anyway, or wait for it to finish."),
+        n => format!("{n} operations are still running, and quitting ends them. {again} to quit anyway, or wait for them to finish."),
+    }
+}
 
 /// Emergency-locks every mount; the number that could not be locked.
 fn lock_all_now() -> usize {
@@ -568,6 +580,14 @@ struct App {
     /// Mounted paths seen last frame, for clearing data views when a session ends.
     mounted_before: Vec<PathBuf>,
     mounts_observed: bool,
+    /// The page was just opened: its first field takes the keyboard focus.
+    /// Set by `navigate`, moved to `focus` when the page is next drawn.
+    focus_next: bool,
+    focus: bool,
+    /// The registered device whose removal is being confirmed.
+    confirm_remove: Option<String>,
+    /// Quit was refused once because operations were running.
+    quit_warned: bool,
 }
 
 /// The CLI's defaults: $VAULT_DIR / $VAULT_KEY, else under ~/.vault.
@@ -708,6 +728,10 @@ impl App {
             data: data::Data::default(),
             mounted_before: Vec::new(),
             mounts_observed: false,
+            focus_next: true,
+            focus: false,
+            confirm_remove: None,
+            quit_warned: false,
         };
         app.apply_profile(p);
         app
@@ -730,8 +754,8 @@ impl App {
                 std::thread::spawn(move || backend::control(&m, "lock"));
             }
             Action::Quit => {
-                QUITTING.store(true, Ordering::SeqCst);
-                c.send_viewport_cmd(egui::ViewportCommand::Close);
+                QUIT_ASKED.store(true, Ordering::SeqCst);
+                c.request_repaint();
             }
         });
         #[cfg(target_os = "linux")]
@@ -903,7 +927,7 @@ impl App {
                 ui.label(RichText::new("Upgrade available").strong());
                 ui.label(theme::muted(
                     ui,
-                    "Vault 3 adds snapshots, file history and integrity checks. You can keep using this vault as it is.",
+                    "VAULT 3 adds snapshots, file history and integrity checks. You can keep using this vault as it is.",
                 ));
                 if ui.button("Review upgrade…").clicked() {
                     self.navigate(Page::Upgrade);
@@ -915,8 +939,11 @@ impl App {
     fn unlock_card(&mut self, ui: &mut egui::Ui) {
         theme::card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut self.creating, false, "Mount vault");
-                ui.selectable_value(&mut self.creating, true, "Create vault");
+                let mount = ui.selectable_value(&mut self.creating, false, "Mount vault");
+                let create = ui.selectable_value(&mut self.creating, true, "Create vault");
+                if mount.changed() || create.changed() {
+                    self.focus = true;
+                }
             });
             ui.separator();
             ui.add_space(theme::SP[0]);
@@ -932,7 +959,10 @@ impl App {
             }
             let busy = self.task.is_some();
             let response = theme::field(ui, "Passphrase", &mut self.pass, true, "Enter your vault passphrase");
-            let enter = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let enter = theme::submitted(ui, &response);
+            if std::mem::take(&mut self.focus) {
+                response.request_focus();
+            }
             ui.add_space(theme::SP[0]);
             if ui
                 .selectable_label(
@@ -978,7 +1008,7 @@ impl App {
             }
             ui.add_space(theme::SP[0]);
             let note = if SUPPORTED {
-                "Close files to save changes to the vault. Closing this window keeps Vault running from its tray or menu-bar icon, with mounts running; choose Quit there to exit. When a vault locks, unsaved changes are lost."
+                "Close files to save changes to the vault. Closing this window keeps Vault running from its tray or menu-bar icon, with mounts running; choose Quit there to exit. Quitting does not lock mounted vaults; their sessions carry on. When a vault locks, unsaved changes are lost."
             } else {
                 "Mounting is unavailable on this platform. You can use the Vault command line."
             };
@@ -989,6 +1019,9 @@ impl App {
     fn locations(&mut self, ui: &mut egui::Ui, mountpoint: bool) {
         let folder = theme::field(ui, "Vault folder", &mut self.settings.vault_dir, false, "");
         let key = theme::field(ui, "Key file", &mut self.settings.key, false, "");
+        if std::mem::take(&mut self.focus) {
+            folder.request_focus();
+        }
         if folder.changed() || key.changed() {
             self.data.clear();
         }
@@ -1060,8 +1093,9 @@ impl App {
     }
 
     fn create_form(&mut self, ui: &mut egui::Ui) {
-        ui.label(theme::muted(ui, "Creates a Vault 3 vault and key file at the locations above."));
+        ui.label(theme::muted(ui, "Creates a VAULT 3 vault and key file at the locations above."));
         ui.add_space(theme::SP[0]);
+        let mut enter = false;
         for (label, pass) in [
             "Passphrase",
             "Confirm passphrase",
@@ -1071,7 +1105,8 @@ impl App {
         .into_iter()
         .zip(&mut self.new_pass)
         {
-            theme::field(ui, label, pass, true, "");
+            let field = theme::field(ui, label, pass, true, "");
+            enter |= theme::submitted(ui, &field);
         }
         let [p, p2, d, d2] = &self.new_pass;
         let problem = if p.is_empty() {
@@ -1087,10 +1122,8 @@ impl App {
         };
         ui.label(theme::muted(ui, problem.unwrap_or("A decoy passphrase opens a separate set of files.")).small());
         ui.add_space(theme::SP[0]);
-        if ui
-            .add_enabled(problem.is_none() && self.task.is_none(), theme::primary(ui, "Create vault"))
-            .clicked()
-        {
+        let enabled = problem.is_none() && self.task.is_none();
+        if (ui.add_enabled(enabled, theme::primary(ui, "Create vault")).clicked() || enter) && enabled {
             let take = |z: &mut Zeroizing<String>| std::mem::replace(z, Zeroizing::new(String::with_capacity(PASS_CAPACITY)));
             let (pass, decoy) = (take(&mut self.new_pass[0]), take(&mut self.new_pass[2]));
             self.new_pass[1].zeroize();
@@ -1217,8 +1250,12 @@ impl App {
             ui.add_space(theme::SP[1]);
             ui.horizontal_wrapped(|ui| {
                 let label = ui.label(theme::muted(ui, "Registration name"));
-                ui.add(egui::TextEdit::singleline(&mut self.new_device_name).desired_width(160.0))
+                let name = ui
+                    .add(egui::TextEdit::singleline(&mut self.new_device_name).desired_width(160.0))
                     .labelled_by(label.id);
+                if std::mem::take(&mut self.focus) {
+                    name.request_focus();
+                }
                 if ui.button("Refresh").clicked() {
                     self.devices = Refresh::Empty;
                 }
@@ -1252,22 +1289,36 @@ impl App {
                             }
                             ui.label(theme::muted(ui, d.id.as_deref().unwrap_or("No serial number")).small().monospace());
                             if let Some(name) = &d.registered {
-                                if ui
-                                    .add_enabled(self.task.is_none(), egui::Button::new(format!("Remove {name}")))
-                                    .clicked()
+                                // Asked about below, not done at one click.
+                                if self.confirm_remove.as_ref() != Some(name)
+                                    && ui
+                                        .add_enabled(self.task.is_none(), egui::Button::new(format!("Remove {name}")))
+                                        .clicked()
                                 {
-                                    let name = name.clone();
-                                    self.run(ui.ctx(), move || backend::unregister(&name));
+                                    self.confirm_remove = Some(name.clone());
                                 }
                             } else {
                                 let enabled = d.id.is_some() && !self.new_device_name.trim().is_empty() && self.task.is_none();
                                 if ui.add_enabled(enabled, egui::Button::new("Register")).clicked() {
                                     let name = self.new_device_name.trim().to_string();
                                     self.new_device_name.clear();
+                                    let d = d.clone();
                                     self.run(ui.ctx(), move || backend::register(&name, &d));
                                 }
                             }
                         });
+                        if let Some(name) = d.registered.as_ref().filter(|n| self.confirm_remove.as_ref() == Some(n)) {
+                            let question = format!("Remove {name} from the registered devices? New sessions can no longer require it.");
+                            match theme::confirm(ui, &question, self.task.is_none()) {
+                                Some(true) => {
+                                    self.confirm_remove = None;
+                                    let name = name.clone();
+                                    self.run(ui.ctx(), move || backend::unregister(&name));
+                                }
+                                Some(false) => self.confirm_remove = None,
+                                None => {}
+                            }
+                        }
                     }
                 }
             }
@@ -1445,6 +1496,9 @@ impl App {
             p.zeroize();
         }
         self.data.clear_passphrase();
+        self.data.cancel_confirmation();
+        self.confirm_remove = None;
+        self.focus_next = true;
         self.page = page;
         if page == Page::Activity {
             self.activity = vault::activity::tail(200);
@@ -1554,9 +1608,41 @@ impl App {
 }
 
 impl App {
+    /// Everything quitting would end: the operations listed under
+    /// Operations, and a mount, lock or other request in progress.
+    fn running(&self) -> usize {
+        self.data.running() + usize::from(self.task.is_some()) + usize::from(self.locking.is_some())
+    }
+
+    /// Whether to quit now. With operations running the first request only
+    /// says so; asking again quits.
+    fn may_quit(&mut self, running: usize, again: &str) -> bool {
+        if running == 0 || self.quit_warned {
+            return true;
+        }
+        self.quit_warned = true;
+        self.message = Some(Err(quit_warning(running, again)));
+        self.lock_failed = false;
+        false
+    }
+
     /// Closing the window keeps Vault running from its tray (menu-bar)
     /// icon, which can open it again or quit; without a tray, closing quits.
+    /// Quitting while operations run is asked for twice.
     fn hide_or_show(&mut self, ctx: &egui::Context) {
+        let running = self.running();
+        if running == 0 {
+            self.quit_warned = false;
+        }
+        if QUIT_ASKED.swap(false, Ordering::SeqCst) {
+            if self.may_quit(running, "Choose Quit again") {
+                QUITTING.store(true, Ordering::SeqCst);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            } else {
+                // The warning is in the window: bring it back.
+                SHOW.store(true, Ordering::SeqCst);
+            }
+        }
         if SHOW.swap(false, Ordering::SeqCst) {
             #[cfg(target_os = "macos")]
             native::dock::set_visible(true);
@@ -1564,7 +1650,14 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
-        if !ctx.input(|i| i.viewport().close_requested()) || QUITTING.load(Ordering::SeqCst) || self.tray.is_err() {
+        if !ctx.input(|i| i.viewport().close_requested()) || QUITTING.load(Ordering::SeqCst) {
+            return;
+        }
+        if self.tray.is_err() {
+            // Without a tray, closing the window quits.
+            if !self.may_quit(running, "Close the window again") {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
             return;
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1616,6 +1709,7 @@ impl eframe::App for App {
         self.sidebar(ui, sidebar_width, mounts.len());
         self.toolbar(ui, mounts.len());
         let page = self.page;
+        self.focus = std::mem::take(&mut self.focus_next);
         let pad = if ui.available_width() < 600.0 { 18 } else { 32 };
         egui::CentralPanel::default_margins()
             .frame(
@@ -1636,6 +1730,7 @@ impl eframe::App for App {
                             if theme::banner(ui, m) {
                                 self.message = None;
                                 self.lock_failed = false;
+                                self.quit_warned = false;
                             }
                             ui.add_space(theme::SP[1]);
                         }
@@ -1649,7 +1744,7 @@ impl eframe::App for App {
                             Page::Settings => self.settings_page(ui),
                             _ => {
                                 let (dir, key) = (self.settings.vault_dir.clone(), self.settings.key.clone());
-                                if self.data.page(ui, page, &dir, &key) {
+                                if self.data.page(ui, page, &dir, &key, self.focus) {
                                     self.navigate(Page::Operations);
                                 }
                             }
@@ -1732,6 +1827,20 @@ mod tests {
         assert!(vault::keyfile::unlock(&key, b"wrong").is_err());
         assert!(create_vault(&dir, &key, z("pw"), z("")).unwrap_err().contains("already exists"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn quit_names_how_many_operations_it_would_end() {
+        let one = quit_warning(1, "Choose Quit again");
+        assert_eq!(
+            one,
+            "1 operation is still running, and quitting ends it. Choose Quit again to quit anyway, or wait for it to finish."
+        );
+        let three = quit_warning(3, "Close the window again");
+        assert_eq!(
+            three,
+            "3 operations are still running, and quitting ends them. Close the window again to quit anyway, or wait for them to finish."
+        );
     }
 
     #[test]

@@ -16,9 +16,16 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color32 {
 pub const BG: Pair = Pair(rgb(245, 246, 244), rgb(25, 29, 28));
 pub const SIDEBAR: Pair = Pair(rgb(233, 237, 233), rgb(30, 36, 34));
 pub const CARD: Pair = Pair(Color32::WHITE, rgb(33, 39, 37));
-pub const LINE: Pair = Pair(rgb(217, 225, 220), rgb(58, 70, 65));
+/// Separators and other decoration only: too faint to mark a control.
+const LINE: Pair = Pair(rgb(217, 225, 220), rgb(58, 70, 65));
+/// The outline of a field, card, button or checkbox: `LINE`'s hue, at
+/// least 3:1 against the page and the cards (WCAG 2.1 AA, 1.4.11).
+const OUTLINE: Pair = Pair(rgb(138, 143, 140), rgb(96, 116, 107));
 pub const MUTED: Pair = Pair(rgb(76, 92, 87), rgb(164, 184, 175));
 const INK: Pair = Pair(rgb(24, 40, 35), rgb(229, 239, 233));
+/// Placeholder text in a field: the ink faded towards the field's fill,
+/// but no further than 4.5:1 against it.
+const HINT: Pair = Pair(rgb(104, 114, 110), rgb(147, 155, 151));
 const HOVER: Pair = Pair(rgb(224, 234, 227), rgb(46, 61, 55));
 const SELECTED: Pair = Pair(rgb(209, 230, 219), rgb(51, 79, 68));
 const ACCENT: Pair = Pair(rgb(10, 91, 70), rgb(155, 233, 199));
@@ -56,6 +63,7 @@ pub fn apply(ctx: &egui::Context) {
             v.faint_bg_color = g(SIDEBAR);
             v.error_fg_color = g(DANGER);
             v.warn_fg_color = g(WARN);
+            v.weak_text_color = Some(g(HINT));
             v.selection.bg_fill = g(SELECTED);
             v.selection.stroke = egui::Stroke::new(1.0, g(ACCENT));
             let w = &mut v.widgets;
@@ -65,7 +73,7 @@ pub fn apply(ctx: &egui::Context) {
             }
             w.noninteractive.bg_stroke.color = g(LINE);
             w.inactive.weak_bg_fill = g(CARD);
-            w.inactive.bg_stroke = egui::Stroke::new(1.0, g(LINE));
+            w.inactive.bg_stroke = egui::Stroke::new(1.0, g(OUTLINE));
             w.hovered.weak_bg_fill = g(HOVER);
             w.hovered.bg_stroke = egui::Stroke::new(1.0, g(MUTED));
             w.active.weak_bg_fill = g(SELECTED);
@@ -83,7 +91,7 @@ pub fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     let v = ui.visuals();
     egui::Frame::new()
         .fill(CARD.get(v))
-        .stroke(egui::Stroke::new(1.0, LINE.get(v)))
+        .stroke(egui::Stroke::new(1.0, OUTLINE.get(v)))
         .corner_radius(RADIUS)
         .inner_margin(egui::Margin::same(SP[2] as i8))
         .show(ui, |ui| {
@@ -107,7 +115,29 @@ pub fn primary(ui: &egui::Ui, t: &str) -> egui::Button<'static> {
 
 pub fn danger(ui: &egui::Ui, t: &str) -> egui::Button<'static> {
     let v = ui.visuals();
-    filled(t, ERROR_SOFT.get(v), DANGER.get(v)).stroke(egui::Stroke::new(1.0, LINE.get(v)))
+    filled(t, ERROR_SOFT.get(v), DANGER.get(v)).stroke(egui::Stroke::new(1.0, OUTLINE.get(v)))
+}
+
+/// Enter was pressed in this single-line field (which gives up focus).
+pub fn submitted(ui: &egui::Ui, field: &egui::Response) -> bool {
+    field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+}
+
+/// An inline confirmation for an action that cannot be undone: the
+/// question, then Confirm and Cancel. `Some(true)` when confirmed,
+/// `Some(false)` when cancelled (also with Escape).
+pub fn confirm(ui: &mut egui::Ui, question: &str, enabled: bool) -> Option<bool> {
+    ui.label(RichText::new(question).strong());
+    ui.horizontal_wrapped(|ui| {
+        if ui.add_enabled(enabled, danger(ui, "Confirm")).clicked() {
+            return Some(true);
+        }
+        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            return Some(false);
+        }
+        None
+    })
+    .inner
 }
 
 pub enum Status {
@@ -171,7 +201,9 @@ pub fn banner(ui: &mut egui::Ui, m: &Result<String, String>) -> bool {
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            if ui.small_button("Dismiss").clicked() {
+            // On a tinted banner the usual outline is too faint.
+            let outline = egui::Stroke::new(1.0, MUTED.get(ui.visuals()));
+            if ui.add(egui::Button::new("Dismiss").small().stroke(outline)).clicked() {
                 return true;
             }
             ui.label(text.as_str());
@@ -236,13 +268,19 @@ pub fn nav_item(ui: &mut egui::Ui, page: Page, selected: bool, count: usize) -> 
     let badge = if count > 0 { count.to_string() } else { String::new() };
     let label = RichText::new(page.label());
     let label = if selected { label.strong() } else { label };
-    let response = ui.add_sized(
-        [ui.available_width(), 30.0],
-        egui::Button::new(label)
-            .right_text(muted(ui, &badge).small())
-            .selected(selected)
-            .frame_when_inactive(false),
-    );
+    // The selected page is filled and outlined in the accent colour, which
+    // is also its text colour: the fill alone is too close to the sidebar
+    // to tell the state by. Its count is in that colour too.
+    let v = ui.visuals();
+    let count_colour = if selected { ACCENT.get(v) } else { MUTED.get(v) };
+    let mut button = egui::Button::new(label)
+        .right_text(RichText::new(badge).small().color(count_colour))
+        .selected(selected)
+        .frame_when_inactive(selected);
+    if selected {
+        button = button.stroke(egui::Stroke::new(1.0, ACCENT.get(v)));
+    }
+    let response = ui.add_sized([ui.available_width(), 30.0], button);
     if selected {
         let x = response.rect.left() + 2.0;
         let y = response.rect.center().y;
@@ -318,4 +356,149 @@ fn dial(painter: &egui::Painter, centre: egui::Pos2, radius: f32, colour: Color3
     painter.add(egui::Shape::closed_line(points, stroke));
     painter.circle_stroke(centre, radius * 0.42, stroke);
     painter.line_segment([centre, centre + egui::vec2(radius * 0.28, -radius * 0.28)], stroke);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WCAG 2.1 relative luminance of an opaque colour.
+    fn luminance(c: Color32) -> f64 {
+        let lin = |u: u8| {
+            let s = f64::from(u) / 255.0;
+            if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    }
+
+    /// WCAG 2.1 contrast ratio, 1 to 21.
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn contrast_ratio_is_the_wcag_one() {
+        assert!((contrast(Color32::WHITE, Color32::BLACK) - 21.0).abs() < 1e-9);
+        assert!((contrast(Color32::WHITE, Color32::WHITE) - 1.0).abs() < 1e-9);
+        // #767676 on white is the well-known 4.54:1.
+        assert!((contrast(Color32::from_gray(0x76), Color32::WHITE) - 4.54).abs() < 0.01);
+    }
+
+    /// WCAG 2.1 AA: 3:1 for the boundaries of controls and for what shows
+    /// their state (1.4.11), 4.5:1 for text (1.4.3), in both themes.
+    #[test]
+    fn colours_meet_wcag_aa() {
+        const BOUNDARY: f64 = 3.0;
+        const TEXT: f64 = 4.5;
+        let pairs: [(&str, Pair, Pair, f64); 24] = [
+            // Field, card, secondary-button and checkbox outlines, on a
+            // card and on the page (a field's own fill is the page colour).
+            ("outline on a card", OUTLINE, CARD, BOUNDARY),
+            ("outline on the page", OUTLINE, BG, BOUNDARY),
+            ("hovered outline on a card", MUTED, CARD, BOUNDARY),
+            ("hovered outline on the page", MUTED, BG, BOUNDARY),
+            ("focused or pressed outline on a card", ACCENT, CARD, BOUNDARY),
+            ("focused or pressed outline on the page", ACCENT, BG, BOUNDARY),
+            ("Dismiss outline on a success banner", MUTED, OK_SOFT, BOUNDARY),
+            ("Dismiss outline on an error banner", MUTED, ERROR_SOFT, BOUNDARY),
+            // The selected page in the sidebar: its outline against the
+            // sidebar and against its own fill, then its label and count.
+            ("selected page outline on the sidebar", ACCENT, SIDEBAR, BOUNDARY),
+            ("selected page outline on its fill", ACCENT, SELECTED, BOUNDARY),
+            ("selected page label and count", ACCENT, SELECTED, TEXT),
+            ("page label on the sidebar", INK, SIDEBAR, TEXT),
+            ("page label, hovered", INK, HOVER, TEXT),
+            ("page count on the sidebar", MUTED, SIDEBAR, TEXT),
+            ("page count, hovered", MUTED, HOVER, TEXT),
+            // Placeholder instructions in a field, and a tick in its box.
+            ("placeholder in a field", HINT, BG, TEXT),
+            ("placeholder on a card", HINT, CARD, TEXT),
+            ("tick on a card", INK, CARD, BOUNDARY),
+            // The rest of the text.
+            ("text on a card", INK, CARD, TEXT),
+            ("text on the page", INK, BG, TEXT),
+            ("muted text on a card", MUTED, CARD, TEXT),
+            ("muted text on the page", MUTED, BG, TEXT),
+            ("primary button label", ACCENT_TEXT, ACCENT, TEXT),
+            ("danger button label", DANGER, ERROR_SOFT, TEXT),
+        ];
+        let mut failed = Vec::new();
+        for (what, fg, bg, least) in pairs {
+            for (theme, fg, bg) in [("light", fg.0, bg.0), ("dark", fg.1, bg.1)] {
+                let ratio = contrast(fg, bg);
+                if ratio < least {
+                    failed.push(format!("{what} ({theme}): {ratio:.2}:1, needs {least}:1"));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// The inline confirmation answers only when asked to: Confirm (here
+    /// by keyboard) is yes, Cancel or Escape is no, and nothing is neither.
+    #[test]
+    fn confirmation_needs_an_answer() {
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |ctx: &egui::Context, enabled: bool, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut answer = None;
+            ctx.run_ui(input, |ui| answer = confirm(ui, "Remove it?", enabled))
+                .drop_without_applying_deltas();
+            answer
+        };
+        // Tab reaches Confirm first; Enter presses it. The answer may come
+        // a frame after the key.
+        let pressed = |enabled: bool| {
+            let ctx = egui::Context::default();
+            apply(&ctx);
+            assert_eq!(frame(&ctx, enabled, vec![]), None);
+            assert_eq!(frame(&ctx, enabled, vec![key(egui::Key::Tab)]), None);
+            assert_eq!(frame(&ctx, enabled, vec![]), None);
+            let now = frame(&ctx, enabled, vec![key(egui::Key::Enter)]);
+            now.or_else(|| frame(&ctx, enabled, vec![]))
+        };
+        assert_eq!(pressed(true), Some(true));
+        // Disabled (say, while another task runs), Confirm cannot be
+        // reached: the first stop is Cancel.
+        assert_eq!(pressed(false), Some(false));
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        assert_eq!(frame(&ctx, true, vec![]), None);
+        assert_eq!(frame(&ctx, true, vec![key(egui::Key::Escape)]), Some(false));
+    }
+
+    /// The colours checked above are the ones the widgets are given.
+    #[test]
+    fn the_checked_colours_are_the_ones_applied() {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        for (theme, dark) in [(egui::Theme::Light, false), (egui::Theme::Dark, true)] {
+            let style = ctx.style_of(theme);
+            let v = &style.visuals;
+            assert_eq!(v.dark_mode, dark);
+            let g = |p: Pair| p.get(v);
+            // Fields, secondary buttons and checkbox boxes are outlined
+            // with the widget stroke of their state.
+            assert_eq!(v.widgets.inactive.bg_stroke, egui::Stroke::new(1.0, g(OUTLINE)));
+            assert_eq!(v.widgets.hovered.bg_stroke.color, g(MUTED));
+            assert_eq!(v.widgets.active.bg_stroke.color, g(ACCENT));
+            assert_eq!(v.selection.stroke.color, g(ACCENT));
+            assert_eq!(v.selection.bg_fill, g(SELECTED));
+            assert_eq!(v.weak_text_color(), g(HINT));
+            assert_eq!(v.text_edit_bg_color(), g(BG));
+            assert_eq!(v.text_color(), g(INK));
+            // Separators stay faint: they mark no control.
+            assert_eq!(v.widgets.noninteractive.bg_stroke.color, g(LINE));
+        }
+    }
 }
