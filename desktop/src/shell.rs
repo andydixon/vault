@@ -72,6 +72,14 @@ impl Settings {
     }
 }
 
+/// The tray menu's wording, the same on every platform.
+#[cfg_attr(not(any(target_os = "linux", windows, target_os = "macos")), allow(dead_code))]
+pub const OPEN_LABEL: &str = "Open Vault";
+#[cfg_attr(not(any(target_os = "linux", windows, target_os = "macos")), allow(dead_code))]
+pub const LOCK_ALL_LABEL: &str = "Lock all";
+#[cfg_attr(not(any(target_os = "linux", windows, target_os = "macos")), allow(dead_code))]
+pub const QUIT_LABEL: &str = "Quit";
+
 /// What the tray asks the application to do.
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(not(any(target_os = "linux", windows, target_os = "macos")), allow(dead_code))]
@@ -209,7 +217,7 @@ pub mod tray {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let any = !st.mounts.is_empty();
             let mut v = vec![
-                (OPEN, props(&[("label", Value::from("Open Vault"))])),
+                (OPEN, props(&[("label", Value::from(super::OPEN_LABEL))])),
                 (SEP1, props(&[("type", Value::from("separator"))])),
             ];
             for (n, (_, label)) in st.mounts.iter().enumerate() {
@@ -217,10 +225,10 @@ pub mod tray {
             }
             v.push((
                 LOCK_ALL,
-                props(&[("label", Value::from("Lock all now")), ("enabled", Value::from(any))]),
+                props(&[("label", Value::from(super::LOCK_ALL_LABEL)), ("enabled", Value::from(any))]),
             ));
             v.push((SEP2, props(&[("type", Value::from("separator"))])));
-            v.push((QUIT, props(&[("label", Value::from("Quit (mounts stay)"))])));
+            v.push((QUIT, props(&[("label", Value::from(super::QUIT_LABEL))])));
             v
         }
 
@@ -660,7 +668,7 @@ mod tests {
             (rev, kids)
         };
         let (rev0, items) = labels(&m);
-        assert!(items.iter().any(|(_, l)| l == "Open Vault") && items.iter().any(|(_, l)| l == "Lock all now"));
+        assert!(items.iter().any(|(_, l)| l == "Open Vault") && items.iter().any(|(_, l)| l == "Lock all"));
         let mut updates = m.receive_signal("LayoutUpdated").unwrap();
         t.set_mounts(vec![(PathBuf::from("/home/a/Private"), "Private".into())]);
         assert!(updates.next().is_some(), "LayoutUpdated");
@@ -669,7 +677,7 @@ mod tests {
         let (id, _) = items.iter().find(|(_, l)| l == "Lock Private").expect("mount item").clone();
         m.call_method("Event", &(id, "clicked", zbus::zvariant::Value::from(0i32), 0u32))
             .unwrap();
-        let quit = items.iter().find(|(_, l)| l.starts_with("Quit")).unwrap().0;
+        let quit = items.iter().find(|(_, l)| l == "Quit").unwrap().0;
         m.call_method("Event", &(quit, "clicked", zbus::zvariant::Value::from(0i32), 0u32))
             .unwrap();
         assert_eq!(

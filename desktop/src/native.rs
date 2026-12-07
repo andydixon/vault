@@ -15,6 +15,7 @@
 //! not run: unverified.
 
 pub use crate::shell::Action;
+use crate::shell::{LOCK_ALL_LABEL, OPEN_LABEL, QUIT_LABEL};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -58,15 +59,15 @@ fn items() -> Vec<(usize, String)> {
     let mounts = shared()
         .map(|s| s.mounts.lock().unwrap_or_else(|e| e.into_inner()).0.clone())
         .unwrap_or_default();
-    let mut v = vec![(OPEN, "Open Vault".to_string()), (0, String::new())];
+    let mut v = vec![(OPEN, OPEN_LABEL.to_string()), (0, String::new())];
     for (i, (_, label)) in mounts.iter().enumerate() {
         v.push((MOUNT + i, format!("Lock {label}")));
     }
     if !mounts.is_empty() {
-        v.push((LOCK_ALL, "Lock all now".into()));
+        v.push((LOCK_ALL, LOCK_ALL_LABEL.into()));
         v.push((0, String::new()));
     }
-    v.push((QUIT, "Quit".into()));
+    v.push((QUIT, QUIT_LABEL.into()));
     v
 }
 
