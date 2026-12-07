@@ -10,7 +10,10 @@
 //! always kept with a spare instance so the name cannot be taken over.
 //!
 //! Requests arrive whole: each connection is read on its own thread, with
-//! a deadline on Unix, and handed over as a line and a [`Conn`] to answer.
+//! a deadline (on Windows a timer that cancels the read), and handed over
+//! as a line and a [`Conn`] to answer. On Windows a reply is waited out and
+//! the pipe disconnected on a thread of its own, so a client that does not
+//! read cannot hold up whoever answered it.
 
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
@@ -227,31 +230,52 @@ mod imp {
     }
 }
 
+/// A connected server end of the pipe. Unverified.
 #[cfg(windows)]
-pub struct PipeConn(std::fs::File);
+pub struct PipeConn {
+    /// Taken when dropped.
+    pipe: Option<std::fs::File>,
+    /// How long the client has to send its request.
+    deadline: Duration,
+}
 
 #[cfg(windows)]
 impl Write for PipeConn {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        self.0.write(b)
+        match self.pipe.as_mut() {
+            Some(f) => f.write(b),
+            None => Err(io::ErrorKind::BrokenPipe.into()),
+        }
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.0.flush()
+        match self.pipe.as_mut() {
+            Some(f) => f.flush(),
+            None => Ok(()),
+        }
     }
 }
 
 #[cfg(windows)]
 impl Drop for PipeConn {
     fn drop(&mut self) {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::FlushFileBuffers;
-        use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
-        // SAFETY: our own server pipe handle, still open: let the client
-        // read the reply before the instance is disconnected.
-        unsafe {
-            FlushFileBuffers(self.0.as_raw_handle());
-            DisconnectNamedPipe(self.0.as_raw_handle());
-        }
+        let Some(pipe) = self.pipe.take() else { return };
+        // FlushFileBuffers returns only when the client has read the reply
+        // or closed its end. Whoever drops the connection (the session
+        // loop, after answering) must not wait for that, so it happens on
+        // a thread that ends with the client. If the thread cannot start,
+        // the handle is just closed.
+        let _ = std::thread::Builder::new().name("control-reply".into()).spawn(move || {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::FlushFileBuffers;
+            use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
+            // SAFETY: our own server pipe handle, open until `pipe` is
+            // dropped at the end of this closure: let the client read the
+            // reply before the instance is disconnected.
+            unsafe {
+                FlushFileBuffers(pipe.as_raw_handle());
+                DisconnectNamedPipe(pipe.as_raw_handle());
+            }
+        });
     }
 }
 
@@ -270,6 +294,7 @@ mod imp {
         GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
+    use windows_sys::Win32::System::IO::CancelIoEx;
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
         PIPE_WAIT, WaitNamedPipeW,
@@ -323,6 +348,18 @@ mod imp {
     // SAFETY: a pipe handle, usable from any thread.
     unsafe impl Send for H {}
 
+    impl H {
+        fn raw(&self) -> HANDLE {
+            self.0
+        }
+    }
+
+    /// The pipe's buffers, in bytes. A reply must fit the output buffer
+    /// whole (the longest, a `status` line, is under 16 KiB): a write
+    /// within it completes at once, where a larger one would wait for the
+    /// client to read.
+    const BUFFER: u32 = 32 << 10;
+
     pub struct Listener {
         name: Vec<u16>,
         sd: Sd,
@@ -349,7 +386,7 @@ mod imp {
                     mode,
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                     PIPE_UNLIMITED_INSTANCES,
-                    4096,
+                    BUFFER,
                     4096,
                     0,
                     &sa,
@@ -383,7 +420,7 @@ mod imp {
             Ok(l)
         }
 
-        pub(super) fn accept(&self, _: Duration) -> io::Result<Conn> {
+        pub(super) fn accept(&self, deadline: Duration) -> io::Result<Conn> {
             let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the spare instance we own; blocking connect.
             let ok = unsafe { ConnectNamedPipe(next.0, std::ptr::null_mut()) } != 0;
@@ -398,7 +435,11 @@ mod imp {
             // A spare before handing this one out: the name is never free.
             let h = std::mem::replace(&mut *next, self.instance(false)?);
             // SAFETY: a connected handle we own, now owned by the File.
-            Ok(Conn(PipeConn(unsafe { std::fs::File::from_raw_handle(h.0) })))
+            let pipe = unsafe { std::fs::File::from_raw_handle(h.0) };
+            Ok(Conn(PipeConn {
+                pipe: Some(pipe),
+                deadline,
+            }))
         }
     }
 
@@ -411,8 +452,44 @@ mod imp {
     }
 
     impl Conn {
+        /// A pipe read has no deadline of its own: a timer cancels it
+        /// when the client has not sent its line in time, and the
+        /// connection is then dropped unanswered.
         pub(super) fn request(&self, max: usize) -> Option<String> {
-            line(&(self.0).0, max)
+            use std::os::windows::io::AsRawHandle;
+            use std::sync::{Arc, Condvar, Mutex};
+            let pipe = self.0.pipe.as_ref()?;
+            let deadline = self.0.deadline;
+            // Set, under the lock, once the read below has returned.
+            let finished = Arc::new((Mutex::new(false), Condvar::new()));
+            let timer = {
+                let finished = Arc::clone(&finished);
+                let handle = H(pipe.as_raw_handle());
+                std::thread::Builder::new().name("control-deadline".into()).spawn(move || {
+                    let (lock, wake) = &*finished;
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let (guard, _) = wake
+                        .wait_timeout_while(guard, deadline, |done| !*done)
+                        .unwrap_or_else(|e| e.into_inner());
+                    if !*guard {
+                        // SAFETY: the handle is open: the reader cannot
+                        // return, and so cannot close it, before it has
+                        // taken the lock held here, and it joins this
+                        // thread besides. CancelIoEx with no OVERLAPPED
+                        // cancels the pending read on the handle, issued
+                        // by another thread of this process; with none
+                        // pending it does nothing.
+                        unsafe { CancelIoEx(handle.raw(), std::ptr::null()) };
+                    }
+                })
+            };
+            // Without the timer nothing would bound the read.
+            let timer = timer.ok()?;
+            let got = line(pipe, max);
+            *finished.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            finished.1.notify_all();
+            let _ = timer.join();
+            got
         }
     }
 
