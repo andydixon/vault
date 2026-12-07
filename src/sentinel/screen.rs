@@ -5,6 +5,8 @@
 //! session dictionary and event source) and Windows (the terminal-services
 //! session state and the last input time). Unverified on both.
 //!
+//! A screen that is already locked when the mount starts refuses it.
+//!
 //! Before suspend the system notifies `platform::power` (Windows' suspend
 //! callback, macOS's system-power notifications; unverified), which
 //! revokes first; a sleep it misses is still caught on resume by the
@@ -46,7 +48,16 @@ pub fn start(o: &Options, session: Arc<Session>, revoke: Wake) -> Result<Report>
             report.suspend = Status::Active;
         }
     }
-    let screen = o.screen_lock != Want::Off && desktop::screen_locked().is_some();
+    let locked = if o.screen_lock != Want::Off {
+        desktop::screen_locked()
+    } else {
+        None
+    };
+    // Locked already: no further lock event would come.
+    if locked == Some(true) {
+        crate::bail!("{}", super::LOCKED_AT_START);
+    }
+    let screen = locked.is_some();
     if o.screen_lock == Want::Required && !screen {
         crate::bail!("screen-lock monitoring is required but unavailable: the screen lock cannot be seen from this session");
     }

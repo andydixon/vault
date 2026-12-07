@@ -479,10 +479,95 @@ fn logind_events_lock_the_mount() {
             !log.contains("a.txt") && !log.contains(e.m().to_str().unwrap()),
             "the log names no files or paths"
         );
+        // The fake keeps the hint; a locked session refuses the next mount.
+        fake.call("Emit", Some("unlock"));
     }
     // Every sleep inhibitor was released when its worker ended.
     std::thread::sleep(Duration::from_millis(200));
     assert!(fake.call("Inhibitors", None).contains("uint32 0"));
+}
+
+/// A session that is locked already would never report locking again.
+#[test]
+fn locked_screen_refuses_the_mount() {
+    if !fuse_available() {
+        return common::skip("FUSE is not available");
+    }
+    let Some(fake) = FakeLogind::start() else {
+        return common::skip("dbus-daemon or python3-dbus is not available");
+    };
+    let e = Env::new("lockedstart");
+    let bus = [("DBUS_SYSTEM_BUS_ADDRESS", fake.addr.as_str())];
+    fake.call("Emit", Some("lockedhint"));
+    let o = e.vault_env(&["mount", "m"], &bus);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("the screen is locked"), "{err}");
+    assert!(!mounted(&e.m()));
+    // With the monitor turned off nobody asks.
+    let o = e.vault_env(&["mount", "m", "--lock-on-screen-lock=false"], &bus);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(e.vault_env(&["unmount", "m"], &bus).status.success());
+    fake.call("Emit", Some("unlock"));
+    let o = e.vault_env(&["mount", "m"], &bus);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+}
+
+/// Nothing sets the idle hint outside a graphical session: the protection
+/// is reported unsupported, and the idle timeout ends the mount although
+/// the hint says "not idle" throughout.
+#[test]
+fn system_idle_is_unsupported_without_a_desktop() {
+    if !fuse_available() {
+        return common::skip("FUSE is not available");
+    }
+    let Some(fake) = FakeLogind::start() else {
+        return common::skip("dbus-daemon or python3-dbus is not available");
+    };
+    let e = Env::new("idletty");
+    let bus = [("DBUS_SYSTEM_BUS_ADDRESS", fake.addr.as_str())];
+    // A graphical session: active, and the hint keeps the mount alive.
+    let o = e.vault_env(&["mount", "m", "--idle-timeout", "3s", "--idle-source", "system"], &bus);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let st = e.vault_env(&["status", "--security"], &bus);
+    let st = String::from_utf8_lossy(&st.stdout);
+    assert!(st.contains("system-idle            active"), "{st}");
+    assert!(!wait_unmounted(&e.m(), Duration::from_secs(6)), "in use by the hint");
+    assert!(e.vault_env(&["unmount", "m"], &bus).status.success());
+    // A text console.
+    fake.call("Emit", Some("tty"));
+    let o = e.vault_env(&["mount", "m", "--idle-timeout", "3s", "--idle-source", "system"], &bus);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let st = e.vault_env(&["status", "--security"], &bus);
+    let st = String::from_utf8_lossy(&st.stdout);
+    assert!(st.contains("system-idle            unsupported"), "{st}");
+    assert!(
+        wait_unmounted(&e.m(), Duration::from_secs(8)),
+        "the idle timeout did not end the mount"
+    );
+}
+
+/// The watchdog finds a dead mount whose path was given through a
+/// symbolic link: the mount table names the resolved path.
+#[test]
+fn watchdog_detaches_a_dead_mount_reached_through_a_link() {
+    if !fuse_available() {
+        return common::skip("FUSE is not available");
+    }
+    let e = Env::new("linked");
+    std::fs::create_dir_all(e.dir.join("real/m")).unwrap();
+    std::os::unix::fs::symlink(e.dir.join("real"), e.dir.join("link")).unwrap();
+    let o = e.vault(&["mount", "link/m"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let real = std::fs::canonicalize(e.dir.join("real")).unwrap().join("m");
+    assert!(mounted(&real));
+    let pid = worker_pid(&e).expect("worker");
+    let pid = rustix::process::Pid::from_raw(pid.parse().unwrap()).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
+    assert!(
+        wait_unmounted(&real, Duration::from_secs(10)),
+        "the watchdog did not detach the dead mount"
+    );
 }
 
 #[test]

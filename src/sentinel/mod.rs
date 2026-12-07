@@ -35,6 +35,20 @@ pub mod usb;
 #[cfg(feature = "mount")]
 pub mod watchdog;
 
+/// Why a mount is refused when its session's screen is locked already:
+/// the monitors report the screen locking, which would never happen again.
+#[cfg(feature = "mount")]
+pub(crate) const LOCKED_AT_START: &str = "the screen is locked; unlock it before mounting";
+
+/// Whether a logind session of type `kind` can have its `IdleHint` set.
+/// The hint is set by a desktop environment for its graphical session;
+/// nothing sets it for a text console, an ssh login or a session without
+/// a type, where it would read "not idle" for ever.
+#[cfg_attr(not(all(feature = "mount", target_os = "linux")), allow(dead_code))]
+pub(crate) fn idle_hint_possible(kind: &str) -> bool {
+    matches!(kind, "x11" | "wayland" | "mir")
+}
+
 /// Named policy templates; every setting can still be overridden.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
@@ -327,6 +341,17 @@ impl Status {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_graphical_sessions_have_an_idle_hint() {
+        for kind in ["x11", "wayland", "mir"] {
+            assert!(super::idle_hint_possible(kind), "{kind}");
+        }
+        // A text console, ssh (also "tty"), no type, unreadable, unknown.
+        for kind in ["tty", "unspecified", "web", "", "X11", "wayland "] {
+            assert!(!super::idle_hint_possible(kind), "{kind:?}");
+        }
+    }
+
     use super::*;
 
     #[test]

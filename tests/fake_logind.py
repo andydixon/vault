@@ -6,7 +6,8 @@ Run with DBUS_SYSTEM_BUS_ADDRESS pointing at a private bus. It owns
 org.freedesktop.login1, answers what the mount worker asks (GetSessionByPID,
 GetSession, Inhibit, properties) and, on `org.vault.Test.Emit(what)` at /test, sends:
 sleep (PrepareForSleep true), lock (the session's Lock signal), lockedhint
-(LockedHint true), switch (Active false), logout (SessionRemoved).
+(LockedHint true), unlock (LockedHint false), switch (Active false), logout
+(SessionRemoved); tty and x11 set the session's Type.
 `org.vault.Test.Inhibitors()` says how many inhibitor fds are still held open.
 """
 import os
@@ -105,6 +106,10 @@ class Test(dbus.service.Object):
             self.ses.Lock()
         elif what == "lockedhint":
             self.ses.set("LockedHint", dbus.Boolean(True))
+        elif what == "unlock":
+            self.ses.set("LockedHint", dbus.Boolean(False))
+        elif what in ("tty", "x11"):
+            self.ses.set("Type", dbus.String(what))
         elif what == "switch":
             self.ses.set("Active", dbus.Boolean(False))
         elif what == "logout":

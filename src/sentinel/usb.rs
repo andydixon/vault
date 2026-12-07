@@ -13,8 +13,10 @@
 //!
 //! On Linux removal is noticed from kernel uevents (a netlink socket, no
 //! udev daemon needed), confirmed against sysfs, and re-checked at least
-//! once a second in case an event is missed; a device that is present but
-//! deauthorised (`authorized` 0) counts as absent. Elsewhere the device
+//! once a second by the clock, however many events arrive, in case one is
+//! missed; a device that is present but deauthorised (`authorized` 0)
+//! counts as absent, and a netlink socket that fails ends the session as a
+//! failed monitor. Elsewhere the device
 //! list is read twice a second; failing to read it counts as removal.
 //! Reinsertion never unlocks anything.
 
@@ -268,11 +270,65 @@ pub fn uevent_matters(msg: &[u8]) -> bool {
     fields.any(|f| f == b"SUBSYSTEM=usb") || head[at..].windows(4).any(|w| w == b"/usb")
 }
 
+/// How often the device is confirmed against the device list whatever
+/// the events say.
+const RECHECK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// What the tether's event source reported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Event {
+    /// A kernel event; whether it calls for a re-check now.
+    Uevent(bool),
+    /// Nothing within the wait.
+    Quiet,
+    /// The source no longer works.
+    Failed,
+}
+
+/// The tether's loop, apart from its sources: `next` waits at most the
+/// given time for an event, `now` is a clock that only moves forward and
+/// `present` reads the device list. Returns why the session must end.
+///
+/// The device is confirmed whenever an event asks for it and, by the
+/// clock, at least every [`RECHECK`]: events that do not matter never put
+/// the re-check off, however many arrive. An event source that fails ends
+/// the watch: without it only the re-check would be left, and the
+/// documented behaviour of a failed monitor is to revoke.
+fn tether(
+    mut next: impl FnMut(std::time::Duration) -> Event,
+    now: impl Fn() -> std::time::Duration,
+    present: impl Fn() -> bool,
+) -> crate::session::Reason {
+    use crate::session::Reason;
+    let mut checked = now();
+    loop {
+        let wait = RECHECK.saturating_sub(now().saturating_sub(checked));
+        let check = match next(wait) {
+            Event::Failed => {
+                return if present() { Reason::MonitorFailed } else { Reason::DeviceRemoved };
+            }
+            Event::Uevent(matters) => matters,
+            Event::Quiet => false,
+        };
+        if check || now().saturating_sub(checked) >= RECHECK {
+            if !present() {
+                return Reason::DeviceRemoved;
+            }
+            checked = now();
+        }
+    }
+}
+
+/// Called once when the tether ends, with the reason to revoke for:
+/// `DeviceRemoved`, or `MonitorFailed` when the device can no longer be
+/// watched.
+pub type Gone = Box<dyn Fn(crate::session::Reason) + Send>;
+
 /// Watches for removal of `id` until it is gone, then calls `gone` once.
 /// Returns an error if the device is absent now or cannot be watched;
 /// then the protected mount must be refused.
 #[cfg(not(target_os = "linux"))]
-pub fn watch(id: String, gone: Box<dyn Fn() + Send>) -> Result<()> {
+pub fn watch(id: String, gone: Gone) -> Result<()> {
     if !supported() {
         crate::bail!("attached devices cannot be listed on this system");
     }
@@ -285,7 +341,7 @@ pub fn watch(id: String, gone: Box<dyn Fn() + Send>) -> Result<()> {
             while present(&id) {
                 std::thread::sleep(std::time::Duration::from_millis(500));
             }
-            gone();
+            gone(crate::session::Reason::DeviceRemoved);
         })
         .map_err(|e| Error::new(format!("cannot watch devices: {e}")))?;
     Ok(())
@@ -293,12 +349,13 @@ pub fn watch(id: String, gone: Box<dyn Fn() + Send>) -> Result<()> {
 
 /// As above, on Linux, against the sysfs tree at `root`.
 #[cfg(target_os = "linux")]
-pub fn watch(id: String, gone: Box<dyn Fn() + Send>) -> Result<()> {
+pub fn watch(id: String, gone: Gone) -> Result<()> {
     watch_in(PathBuf::from(SYSFS), id, gone)
 }
 
 #[cfg(target_os = "linux")]
-pub fn watch_in(root: PathBuf, id: String, gone: Box<dyn Fn() + Send>) -> Result<()> {
+pub fn watch_in(root: PathBuf, id: String, gone: Gone) -> Result<()> {
+    use rustix::io::Errno;
     use rustix::net::{AddressFamily, SocketType, netlink};
     if !present_in(&root, &id) {
         crate::bail!("the required device is not attached");
@@ -311,21 +368,28 @@ pub fn watch_in(root: PathBuf, id: String, gone: Box<dyn Fn() + Send>) -> Result
         .name("usb-tether".into())
         .spawn(move || {
             let mut buf = vec![0u8; 8192];
-            let timeout = rustix::time::Timespec { tv_sec: 1, tv_nsec: 0 };
-            loop {
+            let start = std::time::Instant::now();
+            let next = |wait: std::time::Duration| {
+                let timeout = rustix::time::Timespec {
+                    tv_sec: wait.as_secs() as _,
+                    tv_nsec: wait.subsec_nanos() as _,
+                };
                 let mut fds = [rustix::event::PollFd::new(&sock, rustix::event::PollFlags::IN)];
-                let ready = rustix::event::poll(&mut fds, Some(&timeout));
-                let mut check = matches!(ready, Ok(0) | Err(_));
-                if matches!(ready, Ok(n) if n > 0)
-                    && let Ok((n, _)) = rustix::net::recv(&sock, &mut buf[..], rustix::net::RecvFlags::DONTWAIT)
-                {
-                    check |= uevent_matters(&buf[..n.min(buf.len())]);
+                match rustix::event::poll(&mut fds, Some(&timeout)) {
+                    Ok(0) | Err(Errno::INTR) => return Event::Quiet,
+                    Ok(_) => {}
+                    Err(_) => return Event::Failed,
                 }
-                if check && !present_in(&root, &id) {
-                    gone();
-                    return;
+                match rustix::net::recv(&sock, &mut buf[..], rustix::net::RecvFlags::DONTWAIT) {
+                    Ok((n, _)) => Event::Uevent(uevent_matters(&buf[..n.min(buf.len())])),
+                    Err(Errno::INTR | Errno::AGAIN) => Event::Quiet,
+                    // The kernel dropped events this socket was too slow
+                    // for: one of them may have been the removal.
+                    Err(Errno::NOBUFS) => Event::Uevent(true),
+                    Err(_) => Event::Failed,
                 }
-            }
+            };
+            gone(tether(next, || start.elapsed(), || present_in(&root, &id)));
         })
         .map_err(|e| Error::new(format!("cannot watch devices: {e}")))?;
     Ok(())
@@ -399,20 +463,97 @@ mod tests {
         assert!(!uevent_matters(b""));
     }
 
+    /// A scripted event source and clock for [`tether`]: each event takes
+    /// the time given with it, unless the wait asked for runs out first.
+    fn run_tether(events: &[(u64, Event)], present_until_ms: u64) -> (crate::session::Reason, u64, Vec<u64>) {
+        use std::cell::{Cell, RefCell};
+        use std::time::Duration;
+        let clock = Cell::new(0u64);
+        let checks = RefCell::new(Vec::new());
+        let mut script = events.iter().copied().peekable();
+        let why = tether(
+            |wait| {
+                let wait = wait.as_millis() as u64;
+                match script.peek().copied() {
+                    Some((ms, e)) if ms <= wait => {
+                        script.next();
+                        clock.set(clock.get() + ms);
+                        e
+                    }
+                    // The wait runs out first.
+                    _ => {
+                        clock.set(clock.get() + wait);
+                        Event::Quiet
+                    }
+                }
+            },
+            || Duration::from_millis(clock.get()),
+            || {
+                checks.borrow_mut().push(clock.get());
+                clock.get() < present_until_ms
+            },
+        );
+        (why, clock.get(), checks.into_inner())
+    }
+
+    #[test]
+    fn steady_events_do_not_starve_the_recheck() {
+        use crate::session::Reason;
+        // An unrelated event every 100 ms, for ever; the device goes at
+        // 2.5 s without an event of its own.
+        let noise = vec![(100, Event::Uevent(false)); 1000];
+        let (why, at, checks) = run_tether(&noise, 2500);
+        assert_eq!(why, Reason::DeviceRemoved);
+        assert_eq!(checks, [1000, 2000, 3000], "confirmed every second by the clock");
+        assert_eq!(at, 3000);
+    }
+
+    #[test]
+    fn a_relevant_event_rechecks_at_once() {
+        use crate::session::Reason;
+        let (why, at, checks) = run_tether(&[(300, Event::Uevent(true))], 0);
+        assert_eq!((why, at), (Reason::DeviceRemoved, 300));
+        assert_eq!(checks, [300]);
+        // Still there: the next re-check is a second after that one.
+        let (why, _, checks) = run_tether(&[(300, Event::Uevent(true))], 1000);
+        assert_eq!(why, Reason::DeviceRemoved);
+        assert_eq!(checks, [300, 1300]);
+    }
+
+    #[test]
+    fn quiet_waits_recheck_every_second() {
+        let (why, _, checks) = run_tether(&[], 1500);
+        assert_eq!(why, crate::session::Reason::DeviceRemoved);
+        assert_eq!(checks, [1000, 2000]);
+    }
+
+    #[test]
+    fn a_failing_source_revokes() {
+        use crate::session::Reason;
+        // The device is still attached: the monitor is what failed.
+        let (why, at, _) = run_tether(&[(100, Event::Uevent(false)), (50, Event::Failed)], u64::MAX);
+        assert_eq!((why, at), (Reason::MonitorFailed, 150));
+        // Gone as well: say so.
+        let (why, _, _) = run_tether(&[(50, Event::Failed)], 0);
+        assert_eq!(why, Reason::DeviceRemoved);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn watch_reports_removal() {
         let t = TempDir::new("usb-watch");
         fake(&t.0, "1-1", "1050", "0407", Some("7"), "03");
         assert!(
-            watch_in(t.0.clone(), "usb:1050:0407:8".into(), Box::new(|| {})).is_err(),
+            watch_in(t.0.clone(), "usb:1050:0407:8".into(), Box::new(|_| {})).is_err(),
             "absent at start"
         );
         let (tx, rx) = std::sync::mpsc::channel();
-        watch_in(t.0.clone(), "usb:1050:0407:7".into(), Box::new(move || tx.send(()).unwrap())).unwrap();
+        watch_in(t.0.clone(), "usb:1050:0407:7".into(), Box::new(move |r| tx.send(r).unwrap())).unwrap();
         assert!(rx.recv_timeout(std::time::Duration::from_millis(1500)).is_err(), "still there");
         std::fs::remove_dir_all(t.0.join("1-1")).unwrap();
-        rx.recv_timeout(std::time::Duration::from_secs(3))
+        let why = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
             .expect("noticed within the re-check interval");
+        assert_eq!(why, crate::session::Reason::DeviceRemoved);
     }
 }

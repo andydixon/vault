@@ -18,7 +18,13 @@
 //!   `SessionRemoved` for it. Always on: a mount never outlives the login
 //!   session it was started from.
 //! - **System idle**: `IdleHint`, polled every two seconds, when the policy
-//!   counts system activity rather than filesystem requests.
+//!   counts system activity rather than filesystem requests. Only a
+//!   graphical session has anything that sets the hint; in any other (a
+//!   text console, ssh) it would read "not idle" for ever, so there it is
+//!   reported unsupported and nothing counts as activity: the idle timeout
+//!   then runs from the mount.
+//! - **Locked already**: a session whose `LockedHint` is set when the mount
+//!   starts is refused, since no further lock event would come.
 //!
 //! Signals are accepted only from the current owner of the logind bus
 //! name (zbus checks the sender against it). If the bus connection drops
@@ -139,6 +145,11 @@ pub fn start(o: &Options, session: Arc<Session>, revoke: Wake) -> Result<Report>
             }
         })?;
         report.screen = Status::Active;
+        // Subscribed first, so a lock between this read and the signals is
+        // not missed. A logind too old to have the hint cannot be asked.
+        if matches!(sess.get_property::<bool>("LockedHint"), Ok(true)) {
+            crate::bail!("{}", super::LOCKED_AT_START);
+        }
     }
 
     if o.policy.lock_on_sleep {
@@ -173,22 +184,30 @@ pub fn start(o: &Options, session: Arc<Session>, revoke: Wake) -> Result<Report>
         if sess.get_property::<bool>("IdleHint").is_err() {
             crate::bail!("the system idle hint is not available");
         }
-        let revoke = Arc::clone(&revoke);
-        let sess = sess.clone();
-        spawn("logind-idle", move || {
-            loop {
-                match sess.get_property::<bool>("IdleHint") {
-                    Ok(false) => session.touch(),
-                    Ok(true) => {}
-                    Err(_) => {
-                        revoke(Reason::MonitorFailed);
-                        return;
+        // A session type that cannot be read is treated as one without a
+        // desktop. Unsupported, not active: with no poller nothing touches
+        // the session, so the idle timeout ends it (fail closed).
+        let kind = sess.get_property::<String>("Type").unwrap_or_default();
+        if super::idle_hint_possible(&kind) {
+            let revoke = Arc::clone(&revoke);
+            let sess = sess.clone();
+            spawn("logind-idle", move || {
+                loop {
+                    match sess.get_property::<bool>("IdleHint") {
+                        Ok(false) => session.touch(),
+                        Ok(true) => {}
+                        Err(_) => {
+                            revoke(Reason::MonitorFailed);
+                            return;
+                        }
                     }
+                    std::thread::sleep(Duration::from_secs(2));
                 }
-                std::thread::sleep(Duration::from_secs(2));
-            }
-        })?;
-        report.system_idle = Status::Active;
+            })?;
+            report.system_idle = Status::Active;
+        } else {
+            report.system_idle = Status::Unsupported;
+        }
     }
     // Keep the connection (and its signal routing) for the process's life.
     std::mem::forget(conn);
