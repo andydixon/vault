@@ -83,6 +83,19 @@ vault rm \-r old/2024          # asks first
 .br
 vault rm \-rf tmp              # no questions
 .RE
+.SH VAULT 3
+In a VAULT 3 vault (the default) a removed file goes to the recycle bin
+and is reported as "moved to the recycle bin";
+.B vault trash
+lists the bin and
+.B vault trash restore
+brings a file back. Removing a folder with
+.B \-r
+asks first, giving the number of files and their size, unless
+.B \-f
+is given. Space is released by
+.BR vault\-gc (1)
+once the bin's retention has passed.
 .SH SEE ALSO
 .BR vault (1),
 .BR vault\-list (1)

@@ -237,6 +237,10 @@ built-in kernel protocol client.
 .TP
 .B VAULT_LIBFUSE
 The FUSE library file to load instead of the usual ones.
+.SH VAULT 3
+In a VAULT 3 vault (the default) folder changes are stored at once and a
+file's data when its last handle closes or on fsync; a rename is atomic. A
+deleted file goes to the recycle bin when the bin is enabled.
 .SH SEE ALSO
 .BR vault (1),
 .BR vault\-unlock (1),

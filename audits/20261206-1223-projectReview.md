@@ -530,3 +530,56 @@ In priority order:
 changed. Visible changes: usage-error text, `--help` exit status, `--dry-run` refusal, the mirror
 collision and budget messages, one desktop error message, and one operation per vault in the desktop
 app.
+
+## 7. Follow-up, 2026-12-07 (branch `review/20261207-followup`)
+
+Verification on this branch, macOS arm64, after merging every change below: `cargo fmt --all --check`
+and `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings` clean;
+`cargo test --locked --workspace --no-fail-fast` passed with no failure (213 library, 30 CLI, 16
+desktop, interoperability and doc tests; `tests/mount.rs` runs only on Linux). `cargo deny --locked
+--workspace check` passed on the supply-chain branch before the merge. Nothing here has run on Linux or
+Windows yet; CI on the pull request is that check. "Unverified" below means exactly that.
+
+| Finding | Status | Evidence |
+|---|---|---|
+| O-01 | Verified on Linux | CI on the earlier pull request (ubuntu-24.04-arm): `outside_unmount_ends_the_worker` passed |
+| O-05 | Fixed | `absorb::tests::oversized_extension_headers_are_refused`; 4 MiB of archive metadata between entries |
+| O-06 (a)–(e) | Changed; Linux wiring unverified | unit tests for the tether loop, idle-source predicate, mount-path resolution; new Linux mount tests not yet run |
+| O-07 | Fixed for `create` and `prune` | `backup_waits_for_destination_lock`, `manifests_are_not_replaced_and_short_blobs_are_rewritten`; `verify`/`restore` take no lock |
+| O-08 | Fixed | agent tests with an injected clock; Go agent interoperability tests pass; a real suspend was not exercised |
+| O-09 (a)–(i) | Fixed, (a) partly | named tests per item; (a): a damaged root slot is reported and stops `gc`/`verify --repair`, but any later commit overwrites the slot (decision open: refuse writes?) |
+| O-10 | Fixed | `https_mirror_stays_on_https`, `add_url_asks_before_replacing`, `mirror_escapes_fragments_and_base`; the CLI prompt wiring for `add URL` has no test |
+| O-11 | Fixed | `v3_names_with_control_characters_are_shown_escaped` |
+| O-12 | Changed; unverified until CI | `--workspace` everywhere, actions pinned by commit, `release-meta.py verify` recomputes hashes (`selftest` passes), cargo home remapped, signing key lifetime narrowed, images pinned by digest |
+| O-13 | Fixed | macOS `unsafe` moved to `src/platform/mnttab.rs`; desktop `native.rs` blocks carry SAFETY comments |
+| O-14 | Fixed in code; look not reviewed by eye | `colours_meet_wcag_aa` (24 pairs), Enter/focus and confirmation tests; Linux tray and Windows code not compiled here |
+| O-15 | Mostly fixed | guide rewritten for VAULT 3 and the desktop; VAULT 3 sections in the `add`, `mv`, `rm`, `list`, `get`, `migrate`, `mount` man pages; `CLAUDE.md` commands corrected. Still missing from usage/man: `history export`, `portable-names`, `--verify-every`, `--verify-deadline` |
+| O-16 | Changed; unverified | Windows pipe code not compiled here |
+| O-17 | Not changed | deliberately left |
+| O-18 | Fixed | five advisories updated in both lockfiles; `deny.toml` allows BSD-2-Clause and ignores the three zbus 5 companion-crate notices with reasons |
+| O-19 | Fixed | `plain_recovery_stays_inside_the_output` |
+| O-20, O-21 | Fixed | installer texts; `settings_files_are_private` |
+
+**New since the report.**
+
+- `vault init` creates VAULT 3 by default; `--format 2` gives a Go-compatible vault (tests
+  `init_defaults_to_vault3`). VAULT 3 `add FILE FOLDER` and `mv OLD NEW/` put the file in the folder
+  (`v3_add_and_mv_into_folders`).
+- **N-01 (High, reliability, fixed for the mount; decision open).** On a filesystem with neither an
+  atomic no-replace rename nor hard links (exFAT and FAT on macOS), every commit in a writable mount
+  failed after the change was already visible: a folder rename reported an I/O error yet showed the
+  new name, and the change was gone after the lock. Reproduced on a scratch exFAT disk image (rename
+  and `mkdir` both returned EIO and both showed; `vault list` after unmount showed neither). Fix: a
+  writable mount probes the filesystem first and refuses with the reason; `--read-only` works
+  (verified on the same image; `the_publish_probe_leaves_nothing_behind`). Not changed: a commit that
+  fails for another reason (a full disk) still leaves the change visible in the mount, and a vault on
+  such a filesystem cannot be written at all on macOS. Allowing it would need a fallback to
+  check-then-rename under the vault lock for the vault's own objects, which the invariants rule out
+  today; that is a decision for the owner.
+- Windows CI: `sentinel::usb::tests::enumerates_and_identifies` is gated off Windows; the upgrade
+  manifest is synced through its writing handle. Both unverified until CI.
+- `vault storage` reports "snapshots only" space in a vault with no snapshots; not investigated.
+
+**Proposals, not implemented.** Signed release tags and a signed `SHA256SUMS`; signing RPMs in a
+separate step so the key is not on disk during compilation; the zbus 6 migration (removes the three
+advisory ignores); refusing writes while a root slot is damaged.

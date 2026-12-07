@@ -29,6 +29,11 @@ Vault directory. Default: $VAULT_DIR, else ~/.vault/store.
 .TP
 .B VAULT_PASSPHRASE
 Passphrase, instead of prompting on the terminal.
+.SH VAULT 3
+In a VAULT 3 vault (the default) a rename is one atomic change, whatever
+the size of the folder. NEW ending in a slash names a folder: it is created
+if absent, OLD goes into it, and a file of that name is refused. A file that
+the move replaces goes to the recycle bin.
 .SH SEE ALSO
 .BR vault (1),
 .BR vault\-cp (1),

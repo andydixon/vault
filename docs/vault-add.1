@@ -60,6 +60,14 @@ vault add report.pdf work/2026
 vault add ./photos
 vault add https://example.com/paper.pdf papers
 .fi
+.SH VAULT 3
+In a VAULT 3 vault (the default)
+.B add FILE FOLDER
+always stores the file inside FOLDER, creating it if needed; a stored file
+named FOLDER is refused. A name already stored is replaced only after the
+question "overwrite N file(s)?" is answered yes, or with
+.BR \-\-yes ;
+the earlier content is kept as a version.
 .SH SEE ALSO
 .BR vault (1),
 .BR vault\-migrate (1),

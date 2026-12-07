@@ -40,6 +40,14 @@ See also \fB\-\-key\fR and \fB\-\-vault\fR in
 .TP
 .B VAULT_PASSPHRASE
 Passphrase, instead of prompting on the terminal.
+.SH VAULT 3
+In a VAULT 3 vault (the default) an earlier version of a file is fetched
+with
+.B vault history show PATH N \-o OUTPUT
+and a file from a snapshot with
+.BR "vault snapshot restore" .
+As everywhere, an existing output file is never replaced: the command fails
+with "OUTPUT already exists".
 .SH SEE ALSO
 .BR vault (1),
 .BR vault\-list (1)

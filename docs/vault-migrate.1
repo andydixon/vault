@@ -37,6 +37,12 @@ Vault directory. Default: $VAULT_DIR, else ~/.vault/store.
 .TP
 .B VAULT_PASSPHRASE
 Passphrase, instead of prompting on the terminal.
+.SH VAULT 3
+In a VAULT 3 vault (the default) a file that replaces a stored one keeps
+the earlier content as a version (see
+.BR "vault history" ),
+and the question before overwriting is the same as for
+.BR vault\-add (1).
 .SH SEE ALSO
 .BR vault (1),
 .BR vault\-add (1)

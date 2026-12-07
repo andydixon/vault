@@ -85,7 +85,7 @@
 \newcommand\shot[3][1.1]{%
   \par\smallskip
   \begin{center}
-    \makebox[\linewidth]{\includegraphics[width=#1\linewidth]{img/#2}}\par\vspace{-6pt}
+    \makebox[\linewidth]{\includegraphics[width=#1\linewidth,height=0.72\textheight,keepaspectratio]{img/#2}}\par\vspace{-6pt}
     {\footnotesize\color{vslate}\faIcon[regular]{camera}\enspace #3}
   \end{center}\par\smallskip}
 
@@ -164,7 +164,7 @@
 
 % ---------------------------------------------------------------- chapter banners
 \newif\ifvappendix
-\newcommand\vaultchaptercount{11}
+\newcommand\vaultchaptercount{16}
 \newcommand\vbanner[3]{% #1 label, #2 big mark, #3 title
   \begin{tikzpicture}[remember picture,overlay]
     \shade[left color=vnavy,right color=vink]
@@ -280,7 +280,7 @@
     \node[anchor=south west] at ([xshift=24mm,yshift=26mm]current page.south west)
       {\coverchip{\faIcon{shield-alt}}{FrodoKEM + ML-KEM}\hspace{2.5mm}%
        \coverchip{\faIcon{user-secret}}{decoy passphrase}\hspace{2.5mm}%
-       \coverchip{\faIcon{microchip}}{one binary, 43 platforms}};
+       \coverchip{\faIcon{desktop}}{command line + desktop app}};
     \node[anchor=south east,font=\scriptsize\labelfont,text=white!55!vslate]
       at ([xshift=-22mm,yshift=14mm]current page.south east) {VERSION \vaultversion\ \ \textbullet\ \ \vaultdate};
     \node[anchor=south west,font=\footnotesize\itshape,text=white!55!vslate]

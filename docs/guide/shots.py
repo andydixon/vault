@@ -7,9 +7,9 @@ sandbox path and file owner are shown as /home/sam and "sam sam", key lines
 are highlighted in amber for the reader, and "moment" frames show a prompt
 with a cursor, exactly as vault prints it before you type.
 
-Needs: cargo (with the pinned toolchain), cargo-zigbuild and zig for the
-build screenshot, python3, and Chrome or Chromium (set CHROME=/path if not
-found).
+Needs: cargo (with the pinned toolchain), python3, and Chrome or Chromium
+(set CHROME=/path if not found). The desktop application's screenshots
+(img/desktop-*.png) are taken from the running application by hand.
 Output: docs/guide/img/*.png
 """
 
@@ -203,6 +203,9 @@ class Term:
 
 
 def shoot(name, *terms):
+    # shots.py NAME... re-shoots only those scenes (the commands still run).
+    if sys.argv[1:] and name not in sys.argv[1:]:
+        return
     chrome = find_chrome()
     fonts = font_dir()
     total_w = sum(t.width for t in terms) + 28 * (len(terms) - 1) + 96
@@ -224,6 +227,16 @@ def shoot(name, *terms):
 
 # ---- scenes ----------------------------------------------------------------
 
+def asked(box, t, command, passphrase, answer="y"):
+    """A command that asks [y/N]: shown with its question highlighted."""
+    t.lines.append(prompt() + '<span class="c">%s</span>' % html.escape(command))
+    for line in box.run_tty(command, passphrase, answer).split("\n"):
+        esc = html.escape(line)
+        if "[y/N]" in line:
+            esc = '<span class="hl">%s</span>' % esc
+        t.lines.append(esc)
+
+
 def main():
     os.makedirs(IMG, exist_ok=True)
     box = Sandbox()
@@ -239,7 +252,7 @@ def main():
     box.write("recipes/curry.txt", "spices\n")
 
     t = Term(box)
-    t.cmd("vault help")
+    t.cmd("vault help | head -34")
     shoot("help", t)
 
     t = Term(box)
@@ -258,8 +271,13 @@ def main():
     t = Term(box)
     t.cmd("vault init")
     t.cmd("ls -A ~/.vault/store/")
-    t.cmd("find ~/.vault/store/records -type f | wc -l")
+    t.cmd("ls ~/.vault/store/objects | wc -l")
+    t.cmd("find ~/.vault/store/objects -type f | wc -l")
     shoot("init", t)
+
+    t = Term(box)
+    t.cmd("vault info")
+    shoot("info", t)
 
     t = Term(box)
     t.cmd("vault add Documents/tax-return-2025.pdf", P)
@@ -280,16 +298,50 @@ def main():
     t.cmd("vault get notes.md", P, highlight=("already exists",))
     shoot("get", t)
 
+    # replacing: add asks first, and the old content becomes a version
+    box.run("echo '# more ideas' >> notes.md")
     t = Term(box)
-    t.cmd("echo '# more ideas' >> notes.md && vault add notes.md", P, highlight=("replaced",))
-    t.cmd("vault mv notes.md ideas/notes.md", P)
-    t.cmd("vault rm letters/bank.txt", P)
-    t.cmd("vault list", P)
-    shoot("mv-rm", t)
+    asked(box, t, "vault add notes.md", P)
+    t.cmd("vault history notes.md", P)
+    shoot("replace", t)
 
-    t = Term(box, title="sam@laptop: ~/.vault/store")
-    t.cmd("cd .vault/store && ls -l records/*/* | head -5", cwd="~/.vault/store", shown="ls -l records/*/* | head -5")
-    shoot("on-disk", t)
+    # history: a second edit (made to look later than the coalescing window),
+    # one version written out, one restored
+    box.run("vault settings set history.coalesce 0", P)
+    box.run("echo '# even more' >> notes.md && vault add --yes notes.md", P)
+    t = Term(box)
+    t.cmd("vault history notes.md", P)
+    t.cmd("vault history show notes.md 1 -o first-draft.md && cat first-draft.md", P)
+    t.cmd("vault history restore notes.md 1", P)
+    t.cmd("vault history notes.md", P)
+    shoot("history", t)
+    box.run("vault settings set history.coalesce 300", P)
+
+    # cp, mv into a folder, get -r
+    t = Term(box)
+    t.cmd("vault cp -r letters archive/2025", P)
+    t.cmd("vault mv notes.md archive/", P)
+    t.cmd("vault ls archive", P)
+    t.cmd("vault get -r archive -o restored/archive", P)
+    shoot("cp-mv", t)
+
+    # rm: into the recycle bin, and back
+    t = Term(box)
+    t.cmd("vault rm letters/bank.txt", P, highlight=("recycle bin",))
+    listed = t.cmd("vault trash", P)
+    t.cmd("vault trash restore %s" % listed.split()[0], P)
+    t.cmd("vault ls letters", P)
+    shoot("rm", t)
+
+    # snapshot, a careless tidy-up, and the difference
+    t = Term(box)
+    t.cmd('vault snapshot create before-tidy --label "before the big tidy"', P)
+    t.cmd("vault rm -rf archive/2025", P)
+    t.cmd("vault rm letters/landlord.txt", P)
+    t.cmd("vault snapshot list", P)
+    t.cmd("vault snapshot diff before-tidy", P)
+    shoot("snapshot", t)
+    box.run("vault snapshot restore before-tidy", P)
 
     # decoy: fill the decoy side, then show both views side by side
     box.run("vault add recipes", D)
@@ -301,8 +353,8 @@ def main():
     shoot("decoy-views", real, decoy)
 
     t = Term(box)
-    t.cmd("vault get ideas/notes.md -o /tmp/x.md", D, highlight=("not in the vault",))
-    t.cmd("find ~/.vault/store/records -type f | wc -l")
+    t.cmd("vault get tax-return-2025.pdf -o /tmp/x.pdf", D, highlight=("no such file",))
+    t.cmd("vault storage", D, highlight=("not this key",))
     shoot("decoy-hidden", t)
 
     # migrate: one file is already in the vault, so it asks first
@@ -310,24 +362,14 @@ def main():
     box.write("Scans/receipts/april.pdf", os.urandom(51_870))
     box.run("vault add Scans/receipts/march.pdf receipts", P)
     t = Term(box)
-    t.lines.append(prompt() + '<span class="c">vault migrate Scans/receipts</span>')
-    for line in box.run_tty("vault migrate Scans/receipts", P, "y").split("\n"):
-        esc = html.escape(line)
-        if "[y/N]" in line:
-            esc = '<span class="hl">%s</span>' % esc
-        t.lines.append(esc)
+    asked(box, t, "vault migrate Scans/receipts", P)
     t.cmd("ls Scans")
     shoot("migrate", t)
 
-    # rm -r: lists the folder, asks, then frees the space
+    # rm -r: lists the folder, asks, then moves it to the bin
     t = Term(box)
     t.cmd("vault ls", P)
-    t.lines.append(prompt() + '<span class="c">vault rm -r receipts</span>')
-    for line in box.run_tty("vault rm -r receipts", P, "y").split("\n"):
-        esc = html.escape(line)
-        if "[y/N]" in line:
-            esc = '<span class="hl">%s</span>' % esc
-        t.lines.append(esc)
+    asked(box, t, "vault rm -r receipts", P)
     t.cmd("vault ls", P)
     shoot("rm-r", t)
 
@@ -363,10 +405,11 @@ def main():
     # errors
     t = Term(box)
     t.cmd("vault list", "hunter2", highlight=("incorrect",))
-    t.cmd("vault get does-not-exist.txt", P, highlight=("not in",))
-    t.cmd("vault add notes.md ../escape", P, highlight=("invalid",))
+    t.cmd("vault get does-not-exist.txt", P, highlight=("no such file",))
+    t.cmd("vault add notes.md ../escape", P, highlight=("not a file name",))
     t.cmd("vault list --vault ~/Desktop", P, highlight=("not a vault",))
     t.cmd("vault init", highlight=("already",))
+    t.cmd("vault rm --dry-run notes.md", P, highlight=("no --dry-run",))
     shoot("errors", t)
 
     # locking: start a big add, then a second writer while it runs
@@ -376,52 +419,62 @@ def main():
     env = box.env({"VAULT_PASSPHRASE": P})
     a = subprocess.Popen(["bash", "-c", "vault add big-video.mkv"], cwd=box.home, env=env,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    time.sleep(1.5)
+    time.sleep(1.0)
     second.cmd("vault add recipes/curry.txt", P, highlight=("waiting",))
     first.lines.append(prompt() + '<span class="c">vault add big-video.mkv</span>')
     first.lines += [html.escape(box.tidy(l)) for l in a.communicate()[0].rstrip("\n").split("\n")]
     shoot("locking", first, second)
     os.remove(os.path.join(box.home, "big-video.mkv"))
+    box.run("vault rm --permanent big-video.mkv && vault gc", P)
 
     # automation
     t = Term(box)
     t.cmd("export VAULT_PASSPHRASE='correct horse battery staple'", shown="export VAULT_PASSPHRASE=…")
-    t.cmd("vault list ideas", P)
+    t.cmd("vault ls letters", P)
     t.cmd("vault get nope 2>/dev/null; echo \"exit code: $?\"", P)
+    t.cmd("vault info --json", P)
     shoot("scripting", t)
-
-    # cp, folder mv, get -r
-    t = Term(box)
-    t.cmd("vault cp -r letters archive/2025", P)
-    t.cmd("vault mv ideas/notes.md archive/", P)
-    t.cmd("vault ls archive", P)
-    t.cmd("vault get -r archive -o restored/archive", P)
-    shoot("cp-mv", t)
 
     # unlock: one passphrase, then commands stop asking until lock
     t = Term(box)
     t.cmd("vault unlock", P)
     t.cmd("vault ls")
-    t.cmd("vault get archive/notes.md -o /tmp/notes.md")
+    t.cmd("vault status")
     t.cmd("vault lock")
     t.moment("vault ls", "Enter passphrase:")
     shoot("unlock", t)
 
-    # building, into a temporary OUT so an existing dist/ is left alone
-    rel = tempfile.mkdtemp(prefix="vault-release-")
-    targets = "linux/amd64 linux/arm64 linux/armv7 windows/amd64"
-    t = Term(box, title="sam@laptop: ~/src/vault")
-    out = subprocess.run(["./build.sh"], cwd=REPO, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         text=True, env=dict(os.environ, TARGETS=targets, OUT=rel)).stdout
-    sums = subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=rel,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
-    t.lines.append(prompt("~/src/vault") + '<span class="c">export TARGETS="%s"</span>' % targets)
-    t.lines.append(prompt("~/src/vault") + '<span class="c">OUT=/tmp/release ./build.sh</span>')
-    t.lines += [html.escape(l.replace(rel, "/tmp/release")) for l in out.rstrip("\n").split("\n")]
-    t.lines.append(prompt("~/src/vault") + '<span class="c">cd /tmp/release &amp;&amp; sha256sum -c SHA256SUMS</span>')
-    t.lines += [html.escape(l) for l in sums.rstrip("\n").split("\n")]
-    shoot("build", t)
-    shutil.rmtree(rel, ignore_errors=True)
+    # storage, and what gc would give back
+    t = Term(box)
+    t.cmd("vault storage", P)
+    t.cmd("vault gc --dry-run", P)
+    shoot("storage", t)
+
+    # backups: two generations, the second copying only what changed
+    t = Term(box)
+    t.cmd("vault backup create /media/usb/vault-backup".replace("/media/usb", box.root),
+          shown="vault backup create /media/usb/vault-backup")
+    box.run("vault add --yes recipes", P)
+    t.cmd("vault backup create /media/usb/vault-backup".replace("/media/usb", box.root),
+          shown="vault backup create /media/usb/vault-backup")
+    t.cmd("vault backup list /media/usb/vault-backup".replace("/media/usb", box.root),
+          shown="vault backup list /media/usb/vault-backup")
+    t.cmd("vault backup verify /media/usb/vault-backup".replace("/media/usb", box.root),
+          shown="vault backup verify /media/usb/vault-backup")
+    shoot("backup", t)
+
+    # on disk: random names, rounded sizes, 1970
+    t = Term(box, title="sam@laptop: ~/.vault/store")
+    t.cmd("cd .vault/store && ls -l objects/*/* | head -6", cwd="~/.vault/store", shown="ls -l objects/*/* | head -6")
+    shoot("on-disk", t)
+
+    # an older vault: what an upgrade would involve
+    box.run("vault init --format 2 --vault ~/old-vault")
+    box.run("vault add notes.md --vault ~/old-vault && vault add Documents/letters --vault ~/old-vault", P)
+    t = Term(box)
+    t.cmd("vault info --vault ~/old-vault")
+    t.cmd("vault upgrade --dry-run --vault ~/old-vault -o ~/new-vault", P)
+    shoot("upgrade", t)
 
     shutil.rmtree(box.root, ignore_errors=True)
 
