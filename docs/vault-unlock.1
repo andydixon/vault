@@ -22,7 +22,8 @@ passphrase prompt. By default the deadline is fixed when you unlock and
 using the key does not extend it; with \fB\-\-idle\fR it is \fIDURATION\fR
 after the last command that used the key. Running
 .B unlock
-again replaces the helper with a fresh one.
+again replaces the helper with a fresh one. Time the machine spends asleep
+counts: a key unlocked for five minutes is gone after a longer suspend.
 .PP
 .B lock
 tells the helper to wipe the key and exit at once.
@@ -31,7 +32,8 @@ The key reaches the helper over a pipe and is never written to disk. Its
 memory is locked against swapping and excluded from core dumps; on Linux the
 helper is also not debuggable. It answers only on a Unix socket inside
 \fI$XDG_RUNTIME_DIR/vault-UID\fR (or the temporary directory), a directory
-that must belong to this user with mode 0700. Rebooting ends it too.
+that must belong to this user with mode 0700, and closes any connection
+from another user unanswered. Rebooting ends it too.
 If the helper cannot lock its memory, disable core dumps or (on Linux) make
 itself undebuggable, it refuses the key and
 .B unlock

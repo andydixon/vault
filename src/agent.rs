@@ -9,7 +9,12 @@
 //! Protocol: the client connects and sends one byte, `g` (get: the agent
 //! replies with the 2-byte big-endian suite ID and 32-byte seed) or `q`
 //! (quit: the agent wipes the key and closes). Every request has a
-//! two-second deadline. The socket is
+//! two-second deadline, and a connection from another user is closed
+//! unanswered (the peer's credentials are checked, as well as the modes of
+//! the socket and its directory). The deadline is kept on the clock that
+//! counts time asleep (`platform::clock`, as mount sessions do), so a key
+//! unlocked for five minutes is not served after a night's suspend. The
+//! socket is
 //! `$XDG_RUNTIME_DIR` (else the temp dir) `/vault-UID/agent-` + the first 8
 //! bytes of SHA-256(absolute key path) in hex, exactly as Go computes it,
 //! so a Go client can use a Rust agent and the other way round.
@@ -32,6 +37,11 @@ const QUIT: u8 = b'q';
 const REPLY: usize = 2 + crate::crypto::kem::SEED_SIZE;
 #[cfg_attr(not(unix), allow(dead_code))]
 const TIMEOUT: Duration = Duration::from_secs(2);
+/// The agent looks at its clock at least this often. Waiting for a client
+/// does not count time asleep, so this bounds how long the key stays in
+/// memory after a deadline that passed during a suspend.
+#[cfg_attr(not(unix), allow(dead_code))]
+const TICK: Duration = Duration::from_secs(1);
 /// How long `unlock` waits for a starting agent to say it is ready.
 #[cfg_attr(not(unix), allow(dead_code))]
 const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -269,11 +279,11 @@ mod imp {
         if crate::platform::ipc::read_stdin_exact(secret.as_mut_slice()).is_err() {
             return report(&mut out, "no key received");
         }
-        {
-            let s = secret.as_slice();
-            if let Err(e) = Identity::from_suite_seed(u16::from_be_bytes([s[0], s[1]]), &s[2..]) {
-                return report(&mut out, &e);
-            }
+        // Checked without deriving the identity, whose keys would lie in
+        // ordinary memory; the seed's size is fixed by the read above.
+        let suite = u16::from_be_bytes([secret.as_slice()[0], secret.as_slice()[1]]);
+        if suite != crate::crypto::kem::SUITE_ID {
+            return report(&mut out, &format!("unknown suite id {suite:#06x}"));
         }
         // A socket left by an agent that died stops bind. Remove it only if
         // nothing answers on it, so a concurrent unlock's live agent is not
@@ -308,26 +318,30 @@ mod imp {
             }
         }
         report(&mut out, "ok");
-        serve(&l, &mut secret, ttl, mode == "idle");
+        serve(&l, &mut secret, ttl, mode == "idle", &crate::session::SystemClock);
         secret.clear();
         drop(secret);
         cleanup();
     }
 
-    /// Serves until the deadline. The listener is polled with a timeout, so
-    /// expiry never waits for another client; each request is bounded by
-    /// two seconds and by the time left.
-    fn serve(l: &UnixListener, secret: &mut LockedBuf, ttl: Duration, idle: bool) {
+    /// Serves until the deadline, by `clock`'s time since boot including
+    /// time asleep. The listener is polled with a timeout, so expiry never
+    /// waits for another client; each request is bounded by two seconds
+    /// and by the time left.
+    pub(super) fn serve(l: &UnixListener, secret: &mut LockedBuf, ttl: Duration, idle: bool, clock: &dyn crate::session::Clock) {
         use rustix::event::{PollFd, PollFlags, Timespec, poll};
-        let mut deadline = std::time::Instant::now() + ttl;
+        let now = || clock.now().boot;
+        let mut deadline = now().saturating_add(ttl);
         loop {
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let left = deadline.saturating_sub(now());
             if left.is_zero() {
                 return;
             }
+            // The poll's own clock stops while the machine sleeps.
+            let wait = left.min(TICK);
             let t = Timespec {
-                tv_sec: left.as_secs() as i64,
-                tv_nsec: left.subsec_nanos() as _,
+                tv_sec: wait.as_secs() as i64,
+                tv_nsec: wait.subsec_nanos() as _,
             };
             let mut fds = [PollFd::new(l, PollFlags::IN)];
             match poll(&mut fds, Some(&t)) {
@@ -336,8 +350,22 @@ mod imp {
                 Err(rustix::io::Errno::INTR) => continue,
                 Err(_) => return,
             }
-            let Ok((c, _)) = l.accept() else { continue };
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let c = match l.accept() {
+                Ok((c, _)) => c,
+                // The client went away again.
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) => continue,
+                // Out of descriptors and the like: do not spin.
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
+            // The socket and its directory are private already; a peer of
+            // another user is closed unanswered all the same.
+            if !crate::platform::ipc::same_user(&c) {
+                continue;
+            }
+            let left = deadline.saturating_sub(now());
             if left.is_zero() {
                 return;
             }
@@ -355,10 +383,10 @@ mod imp {
             }
             match op[0] {
                 GET => {
-                    if std::time::Instant::now() < deadline {
+                    if now() < deadline {
                         let _ = (&c).write_all(secret.as_slice());
                         if idle {
-                            deadline = std::time::Instant::now() + ttl;
+                            deadline = now().saturating_add(ttl);
                         }
                     }
                 }
@@ -416,6 +444,127 @@ mod tests {
         }
         let args: Vec<_> = c.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args, [AGENT_CMD, "/x/sock", "5m0s", "idle"]);
+    }
+
+    /// A clock the test moves: only the time since boot including sleep,
+    /// which is what a suspend advances.
+    struct FakeClock(std::sync::Mutex<Duration>);
+
+    impl crate::session::Clock for FakeClock {
+        fn now(&self) -> crate::session::Times {
+            let boot = *self.0.lock().unwrap();
+            crate::session::Times {
+                boot,
+                awake: Duration::from_secs(1),
+            }
+        }
+    }
+
+    impl FakeClock {
+        fn sleep(&self, d: Duration) {
+            *self.0.lock().unwrap() += d;
+        }
+    }
+
+    /// An agent on a socket of its own, serving a known secret by `clock`.
+    struct TestAgent {
+        dir: PathBuf,
+        clock: std::sync::Arc<FakeClock>,
+        done: std::sync::mpsc::Receiver<()>,
+    }
+
+    const SECRET: [u8; REPLY] = [0xa5; REPLY];
+
+    impl TestAgent {
+        fn start(tag: &str, ttl: Duration, idle: bool) -> TestAgent {
+            use std::os::unix::net::UnixListener;
+            let dir = std::env::temp_dir().join(format!("vault-ag-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir(&dir).unwrap();
+            let l = UnixListener::bind(dir.join("s")).unwrap();
+            l.set_nonblocking(true).unwrap();
+            let clock = std::sync::Arc::new(FakeClock(std::sync::Mutex::new(Duration::from_secs(1000))));
+            let (tx, done) = std::sync::mpsc::channel();
+            let c = std::sync::Arc::clone(&clock);
+            std::thread::spawn(move || {
+                let mut secret = crate::platform::memory::LockedBuf::new(REPLY).unwrap();
+                secret.as_mut_slice().copy_from_slice(&SECRET);
+                imp::serve(&l, &mut secret, ttl, idle, &*c);
+                let _ = tx.send(());
+            });
+            TestAgent { dir, clock, done }
+        }
+
+        /// What a `g` request gets: the key, or nothing.
+        fn get(&self) -> Option<Vec<u8>> {
+            use std::io::{Read, Write};
+            let mut c = std::os::unix::net::UnixStream::connect(self.dir.join("s")).ok()?;
+            c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            c.write_all(&[GET]).ok()?;
+            let mut b = Vec::new();
+            c.read_to_end(&mut b).ok()?;
+            (!b.is_empty()).then_some(b)
+        }
+
+        fn ended_within(&self, limit: Duration) -> bool {
+            self.done.recv_timeout(limit).is_ok()
+        }
+    }
+
+    impl Drop for TestAgent {
+        fn drop(&mut self) {
+            // Ends a server that is still waiting.
+            self.clock.sleep(Duration::from_secs(1 << 30));
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_fixed_agent_expires_by_time_including_sleep() {
+        let a = TestAgent::start("fixed", Duration::from_secs(300), false);
+        assert_eq!(a.get().as_deref(), Some(&SECRET[..]));
+        a.clock.sleep(Duration::from_secs(200));
+        assert_eq!(
+            a.get().as_deref(),
+            Some(&SECRET[..]),
+            "using the key does not extend a fixed deadline"
+        );
+        // Asleep for eight hours: only the clock that counts sleep moved.
+        a.clock.sleep(Duration::from_secs(8 * 3600));
+        assert_eq!(a.get(), None, "the key was served after its deadline");
+        assert!(a.ended_within(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn an_expired_agent_ends_without_being_asked() {
+        let a = TestAgent::start("tick", Duration::from_secs(300), false);
+        assert!(!a.ended_within(Duration::from_millis(300)));
+        a.clock.sleep(Duration::from_secs(301));
+        assert!(
+            a.ended_within(TICK + Duration::from_secs(4)),
+            "the agent kept the key past its deadline"
+        );
+    }
+
+    #[test]
+    fn an_idle_agent_counts_from_the_last_use() {
+        let a = TestAgent::start("idle", Duration::from_secs(300), true);
+        for _ in 0..3 {
+            a.clock.sleep(Duration::from_secs(200));
+            assert_eq!(a.get().as_deref(), Some(&SECRET[..]));
+        }
+        a.clock.sleep(Duration::from_secs(301));
+        assert_eq!(a.get(), None);
+        assert!(a.ended_within(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn quit_ends_the_agent() {
+        use std::io::Write;
+        let a = TestAgent::start("quit", Duration::from_secs(300), false);
+        let mut c = std::os::unix::net::UnixStream::connect(a.dir.join("s")).unwrap();
+        c.write_all(&[QUIT]).unwrap();
+        assert!(a.ended_within(Duration::from_secs(5)));
     }
 
     #[test]
