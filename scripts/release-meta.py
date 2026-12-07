@@ -8,7 +8,9 @@ library only (no extra tools):
   release-meta.py manifest OUT key=value ...    build manifest JSON for one artefact
   release-meta.py version OUT                   version information JSON
   release-meta.py matrix DIST                   DIST/manifests/platform-matrix.md
-  release-meta.py verify DIST                   check the JSON in DIST/manifests
+  release-meta.py verify DIST                   check the JSON in DIST/manifests and each
+                                                artefact's recorded SHA-256 and size
+  release-meta.py selftest                      check `verify` against temporary files
 
 Dates come from SOURCE_DATE_EPOCH when set, so output is reproducible.
 """
@@ -174,14 +176,22 @@ def version_info():
     }
 
 
+def artefact_digest(art):
+    """The SHA-256 and size a manifest records for the artefact at `art`: a
+    file's own, or for a bundle (Vault.app) those of its files' relative names
+    and contents."""
+    files = sorted(f for f in art.rglob("*") if f.is_file()) if art.is_dir() else [art]
+    h = hashlib.sha256()
+    for f in files:
+        h.update(str(f.relative_to(art)).encode() + b"\0" if art.is_dir() else b"")
+        h.update(f.read_bytes())
+    return h.hexdigest(), sum(f.stat().st_size for f in files)
+
+
 def manifest(out, pairs):
     m = dict(kv.split("=", 1) for kv in pairs)
     art = Path(m.pop("path"))
-    files = sorted(f for f in art.rglob("*") if f.is_file()) if art.is_dir() else [art]
-    h = hashlib.sha256()
-    for f in files:  # a bundle (Vault.app) hashes as its files' names and contents
-        h.update(str(f.relative_to(art)).encode() + b"\0" if art.is_dir() else b"")
-        h.update(f.read_bytes())
+    sha256, size = artefact_digest(art)
     v = version_info()
     doc = {
         "name": m.pop("name"),
@@ -195,8 +205,8 @@ def manifest(out, pairs):
         "features": [f for f in m.pop("features", "").split(",") if f],
         "rustc": v["rustc"],
         "built_with": m.pop("method"),
-        "sha256": h.hexdigest(),
-        "size": sum(f.stat().st_size for f in files),
+        "sha256": sha256,
+        "size": size,
         "build_date": v["build_date"],
         "sbom": m.pop("sbom"),
         # Compiling and linking proves nothing about running: see docs/PLATFORMS.md.
@@ -260,13 +270,61 @@ def verify(dist):
             else:
                 print(f"ok  {f.relative_to(dist)} ({len(doc['components'])} components)")
         elif "sha256" in doc:
-            p = Path(dist) / doc["path"]
-            if not p.exists():
+            # Paths in a manifest are relative to DIST and stay inside it.
+            p = Path(dist) / str(doc.get("path"))
+            if Path(dist).resolve() not in p.resolve().parents:
+                print(f"manifest names a path outside {dist}: {f}: {doc.get('path')}", file=sys.stderr)
+                bad += 1
+            elif not p.exists():
                 print(f"manifest names a missing artefact: {f}: {doc['path']}", file=sys.stderr)
                 bad += 1
+            elif (got := artefact_digest(p)) != (doc["sha256"], doc.get("size")):
+                print(f"artefact does not match its manifest: {f}: {doc['path']}: recorded sha256 {doc['sha256']} "
+                      f"size {doc.get('size')}, found sha256 {got[0]} size {got[1]}", file=sys.stderr)
+                bad += 1
             else:
-                print(f"ok  {f.relative_to(dist)}")
+                print(f"ok  {f.relative_to(dist)} (sha256 and size match {doc['path']})")
     return 1 if bad else 0
+
+
+def selftest():
+    """`verify` accepts artefacts that match their manifests (a file and a
+    bundle) and rejects a changed, a missing and an outside one."""
+    import contextlib, io, tempfile
+
+    def run(dist):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return verify(dist)
+
+    def record(dist, name, path):
+        sha256, size = artefact_digest(dist / path)
+        write_json(dist / "manifests" / f"{name}.json", {"path": path, "sha256": sha256, "size": size})
+
+    with tempfile.TemporaryDirectory() as tmp:
+        dist = Path(tmp) / "dist"
+        (dist / "manifests").mkdir(parents=True)
+        (dist / "cli").mkdir()
+        (dist / "cli" / "vault").write_bytes(b"binary")
+        (dist / "Vault.app" / "Contents").mkdir(parents=True)
+        (dist / "Vault.app" / "Contents" / "Info.plist").write_bytes(b"plist")
+        record(dist, "cli", "cli/vault")
+        record(dist, "desktop", "Vault.app")
+        assert run(dist) == 0, "matching artefacts were rejected"
+        (dist / "cli" / "vault").write_bytes(b"binarY")  # same size, other contents
+        assert run(dist) == 1, "a changed file was accepted"
+        record(dist, "cli", "cli/vault")
+        (dist / "Vault.app" / "Contents" / "Info.plist").rename(dist / "Vault.app" / "Contents" / "Other.plist")
+        assert run(dist) == 1, "a renamed file in a bundle was accepted"
+        record(dist, "desktop", "Vault.app")
+        assert run(dist) == 0
+        (dist / "cli" / "vault").unlink()
+        assert run(dist) == 1, "a missing artefact was accepted"
+        (dist / "manifests" / "cli.json").unlink()
+        (Path(tmp) / "outside").write_bytes(b"x")
+        write_json(dist / "manifests" / "out.json", {"path": "../outside", "sha256": artefact_digest(Path(tmp) / "outside")[0], "size": 1})
+        assert run(dist) == 1, "an artefact outside DIST was accepted"
+    print("ok  release-meta.py verify self-test")
+    return 0
 
 
 def main(a):
@@ -282,6 +340,8 @@ def main(a):
         matrix(a[2])
     elif len(a) == 3 and a[1] == "verify":
         return verify(a[2])
+    elif len(a) == 2 and a[1] == "selftest":
+        return selftest()
     else:
         print(__doc__, file=sys.stderr)
         return 2
