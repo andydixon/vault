@@ -171,24 +171,29 @@ impl Data {
                 .num_columns(2)
                 .spacing([theme::SP[1], theme::SP[0]])
                 .show(ui, |ui| {
-                    ui.label(theme::muted(ui, "Passphrase"));
+                    let l = ui.label(theme::muted(ui, "Passphrase"));
                     ui.add(
                         egui::TextEdit::singleline(&mut *self.pass)
                             .password(true)
                             .desired_width(f32::INFINITY),
-                    );
+                    )
+                    .labelled_by(l.id);
                     ui.end_row();
-                    ui.label(theme::muted(ui, "File or folder in the vault"));
-                    ui.add(egui::TextEdit::singleline(&mut self.path).desired_width(f32::INFINITY));
+                    let l = ui.label(theme::muted(ui, "File or folder in the vault"));
+                    ui.add(egui::TextEdit::singleline(&mut self.path).desired_width(f32::INFINITY))
+                        .labelled_by(l.id);
                     ui.end_row();
-                    ui.label(theme::muted(ui, "Number (version, bin item)"));
-                    ui.add(egui::TextEdit::singleline(&mut self.number).desired_width(120.0));
+                    let l = ui.label(theme::muted(ui, "Number (version, bin item)"));
+                    ui.add(egui::TextEdit::singleline(&mut self.number).desired_width(120.0))
+                        .labelled_by(l.id);
                     ui.end_row();
-                    ui.label(theme::muted(ui, "Snapshot name"));
-                    ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(f32::INFINITY));
+                    let l = ui.label(theme::muted(ui, "Snapshot name"));
+                    ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(f32::INFINITY))
+                        .labelled_by(l.id);
                     ui.end_row();
-                    ui.label(theme::muted(ui, "Folder outside the vault"));
+                    let l = ui.label(theme::muted(ui, "Folder outside the vault"));
                     ui.add(egui::TextEdit::singleline(&mut self.dest).desired_width(f32::INFINITY))
+                        .labelled_by(l.id)
                         .on_hover_text("Backup destination, recovery output or the new VAULT 3 vault of an upgrade.");
                     ui.end_row();
                 });
