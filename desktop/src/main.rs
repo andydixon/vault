@@ -206,7 +206,16 @@ mod backend {
         }
         opts.check()?;
         check_mount_inputs(dir, key)?;
-        let id = vault::keyfile::unlock(key, pass.as_bytes()).map_err(|e| e.to_string())?;
+        let id = vault::keyfile::unlock(key, pass.as_bytes()).map_err(|e| match e {
+            vault::keyfile::Error::IncorrectPassphrase => "Wrong passphrase for this key file.".to_string(),
+            vault::keyfile::Error::NotAKeyFile => {
+                format!(
+                    "{} is not a vault key file. Choose the vault’s key file under Edit locations.",
+                    key.display()
+                )
+            }
+            e => format!("Cannot read the key file ({e})."),
+        })?;
         drop(pass);
         prepare_mountpoint(mnt, dir, key)?;
         let hidden = vault::mount::start(dir, mnt, &id, &opts).map_err(s)?;
@@ -691,6 +700,11 @@ impl App {
             Err(e) => *shortcut.lock().unwrap_or_else(|e| e.into_inner()) = Err(format!("no session bus ({e})")),
         }
         let p = profile(&settings.profile);
+        // First run: open on Create vault when the configured folder holds no vault.
+        let no_vault = Path::new(&settings.vault_dir)
+            .join(vault::store::MARKER_NAME)
+            .symlink_metadata()
+            .is_err();
         let mut app = App {
             settings,
             page: Page::Vaults,
@@ -719,7 +733,7 @@ impl App {
             tray,
             #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
             shortcut,
-            creating: false,
+            creating: no_vault,
             locations_open: false,
             probe: None,
             detected: None,
@@ -909,10 +923,12 @@ impl App {
         let mounted = mounts
             .iter()
             .any(|r| r.mountpoint == Path::new(&self.settings.mountpoint) && r.phase == "mounted");
+        let checked = self.detected.as_ref().is_some_and(|(p, _)| *p == self.settings.vault_dir);
         let format_label = match format {
             Some(vault::v3::Format::V2) => "VAULT 2",
             Some(vault::v3::Format::V3 { .. }) => "VAULT 3",
-            None => "Format unverified",
+            None if checked => "No vault at this folder",
+            None => "Checking format…",
         };
         theme::vault_overview(ui, name, format_label, mounted, !self.mounts_observed);
         if mounted && ui.button("View active session").clicked() {
@@ -1153,8 +1169,17 @@ impl App {
                 ui,
                 &format!("{how} · {} profile · {}", row.profile, row.mountpoint.display()),
             ));
-            if row.phase != "mounted" {
-                ui.label(theme::muted(ui, &format!("Phase: {}", row.phase)));
+            match row.phase.as_str() {
+                "mounted" => {}
+                "locking" => {
+                    ui.label(theme::muted(ui, "Locking now."));
+                }
+                "revoked" => {
+                    ui.label(theme::muted(ui, "Locked; unmounting."));
+                }
+                p => {
+                    ui.label(theme::muted(ui, &format!("State: {p}")));
+                }
             }
             ui.add_space(theme::SP[1]);
             if let Some(left) = row.left {
